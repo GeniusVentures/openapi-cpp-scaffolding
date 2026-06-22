@@ -18,23 +18,23 @@
 namespace genius::os
 {
 
-// -- DllHandle type (Windows) --
-using DllHandle = HMODULE;
+// -- DllHandle type (normalized to void* on all platforms for ABI consistency) --
+using DllHandle = void*;
 
 // -- Shared library loading (Windows) --
 inline DllHandle LoadDll(const char* path)
 {
-    return LoadLibraryA(path);
+    return static_cast<DllHandle>(LoadLibraryA(path));
 }
 
-inline void UnloadDll(DllHandle handle)
+inline bool UnloadDll(DllHandle handle)
 {
-    FreeLibrary(handle);
+    return FreeLibrary(static_cast<HMODULE>(handle)) != 0;
 }
 
 inline void* GetSymbol(DllHandle handle, const char* name)
 {
-    return reinterpret_cast<void*>(GetProcAddress(handle, name));
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), name));
 }
 
 inline bool IsSharedLibrary(const std::string& filename)

@@ -7,6 +7,7 @@
 #define GENIUS_OS_PLATFORM_HPP
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include <dlfcn.h>
@@ -25,9 +26,9 @@ inline DllHandle LoadDll(const char* path)
     return dlopen(path, RTLD_NOW | RTLD_GLOBAL);
 }
 
-inline void UnloadDll(DllHandle handle)
+inline bool UnloadDll(DllHandle handle)
 {
-    dlclose(handle);
+    return dlclose(handle) == 0;
 }
 
 inline void* GetSymbol(DllHandle handle, const char* name)
@@ -43,18 +44,19 @@ inline bool IsSharedLibrary(const std::string& filename)
     return (len > extLen && filename.compare(len - extLen, extLen, kDylibExtension) == 0);
 }
 
-// -- Executable path --
+// -- Executable path (two-pass: query required size, then allocate) --
 inline std::string GetExecutableDir()
 {
-    char buf[PATH_MAX];
-    uint32_t size = sizeof(buf);
-    if (_NSGetExecutablePath(buf, &size) == 0)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);          // query required length
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0)
     {
-        std::string path(buf);
-        auto pos = path.rfind('/');
+        buf.resize(std::strlen(buf.c_str()));      // strip trailing NULs
+        const auto pos = buf.rfind('/');
         if (pos != std::string::npos)
         {
-            return path.substr(0, pos);
+            return buf.substr(0, pos);
         }
     }
     return ".";

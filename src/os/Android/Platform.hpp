@@ -25,9 +25,9 @@ inline DllHandle LoadDll(const char* path)
     return dlopen(path, RTLD_NOW | RTLD_GLOBAL);
 }
 
-inline void UnloadDll(DllHandle handle)
+inline bool UnloadDll(DllHandle handle)
 {
-    dlclose(handle);
+    return dlclose(handle) == 0;
 }
 
 inline void* GetSymbol(DllHandle handle, const char* name)

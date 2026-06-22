@@ -56,15 +56,6 @@ std::string GetExecutableDir()
 }
 
 ///
-/// Check if a file or directory exists.
-///
-bool PathExists(const std::string& path)
-{
-    struct stat s;
-    return stat(path.c_str(), &s) == 0;
-}
-
-///
 /// Read a file into a string. Returns empty string on failure.
 ///
 std::string ReadFile(const std::string& path);
@@ -133,6 +124,18 @@ void LoadJwtSecret()
         out << g_jwtSecret;
         out.close();
         SPDLOG_INFO("JWT secret generated and saved to {}", secretPath);
+
+        // WR-04: restrict JWT secret file permissions to owner-only (0600).
+        // Uses std::filesystem for cross-platform portability (no OS ifdefs).
+        std::error_code permEc;
+        std::filesystem::permissions(secretPath,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace,
+            permEc);
+        if (permEc)
+        {
+            SPDLOG_WARN("Failed to restrict JWT secret file permissions: {}", permEc.message());
+        }
     }
     else
     {
@@ -476,7 +479,7 @@ int main(int argc, char* argv[])
         std::string dir = g_exeDir;
         for (int i = 0; i < 10; ++i)
         {
-            if (PathExists(dir + "/plugins"))
+            if (genius::os::PathExists(dir + "/plugins"))
             {
                 pluginDir = dir + "/plugins";
                 break;

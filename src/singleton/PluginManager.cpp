@@ -98,12 +98,22 @@ void PluginManager::LoadAllPlugins(const std::string& pluginDir)
     SPDLOG_INFO("Scanning for plugins in: {}", pluginDir);
 
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(pluginDir, ec))
+    auto it = std::filesystem::directory_iterator(pluginDir, ec);
+    if (ec)
+    {
+        SPDLOG_ERROR("Plugin directory '{}' cannot be iterated: {}",
+                     pluginDir, ec.message());
+        return;
+    }
+    const auto end = std::filesystem::directory_iterator();
+    for (; it != end; it.increment(ec))
     {
         if (ec)
         {
             break;
         }
+
+        const auto& entry = *it;
 
         if (!entry.is_regular_file() && !entry.is_symlink())
         {
@@ -120,6 +130,7 @@ void PluginManager::LoadAllPlugins(const std::string& pluginDir)
         DllHandle handle = LoadDll(fullPath.c_str());
         if (handle == nullptr)
         {
+            SPDLOG_WARN("Failed to load plugin '{}': dlopen returned null", fullPath);
             continue;
         }
 
@@ -127,21 +138,25 @@ void PluginManager::LoadAllPlugins(const std::string& pluginDir)
             GetSymbol(handle, "CreatePlugin"));
         if (createFn == nullptr)
         {
+            SPDLOG_WARN("Plugin '{}' missing CreatePlugin symbol - skipping", fullPath);
+            UnloadDll(handle);
             continue;
         }
 
         IPlugin* rawPlugin = createFn();
         if (rawPlugin == nullptr)
         {
+            SPDLOG_WARN("Plugin '{}' CreatePlugin() returned null - skipping", fullPath);
+            UnloadDll(handle);
             continue;
         }
 
         auto plugin = std::shared_ptr<IPlugin>(rawPlugin);
         RegisterPlugin(plugin, plugin->GetPriority(), plugin->GetUrlPaths());
-        auto it = m_plugins.find(plugin->GetName());
-        if (it != m_plugins.end())
+        auto pluginIt = m_plugins.find(plugin->GetName());
+        if (pluginIt != m_plugins.end())
         {
-            it->second.dlHandle = static_cast<void*>(handle);
+            pluginIt->second.dlHandle = static_cast<void*>(handle);
         }
     }
 }
@@ -198,7 +213,19 @@ void PluginManager::ShutdownAll()
     {
         if (kv.second.dlHandle != nullptr)
         {
-            handles.push_back(static_cast<DllHandle>(kv.second.dlHandle));
+            // CR-04: refuse to dlclose if the plugin shared_ptr is still
+            // referenced elsewhere — unmapping code under a live vtable
+            // crashes the process.
+            if (kv.second.plugin.use_count() != 1)
+            {
+                SPDLOG_ERROR("Plugin '{}' still has {} external reference(s) - refusing to unload.",
+                             kv.first, kv.second.plugin.use_count() - 1);
+                kv.second.dlHandle = nullptr;  // skip dlclose for this one
+            }
+            else
+            {
+                handles.push_back(static_cast<DllHandle>(kv.second.dlHandle));
+            }
         }
     }
 
@@ -211,7 +238,10 @@ void PluginManager::ShutdownAll()
 
     for (auto handle : handles)
     {
-        UnloadDll(handle);
+        if (!UnloadDll(handle))
+        {
+            SPDLOG_WARN("Plugin library failed to unload - likely still referenced; process may crash on exit.");
+        }
     }
 }
 
