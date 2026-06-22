@@ -1012,7 +1012,8 @@
           "permissions": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]*:[a-z0-9][a-z0-9_-]*$"
             }
           }
         },
@@ -1038,7 +1039,8 @@
           "permissions": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]*:[a-z0-9][a-z0-9_-]*$"
             }
           }
         },
@@ -1077,7 +1079,8 @@
           "permissions": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]*:[a-z0-9][a-z0-9_-]*$"
             }
           }
         },
@@ -1107,9 +1110,10 @@
           "permissions": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]*:[a-z0-9][a-z0-9_-]*$"
             },
-            "description": "Flattened list of all permission strings from all roles assigned to this user. Uses {domain}:{action} format (e.g. 'identity:read', 'hrm:write'). This is a convenience field — the same data is available via user.roles[].permissions[]."
+            "description": "Flattened list of all permission strings from all roles assigned to this user. Format is exactly '{domain}:{action}' where both segments match ^[a-z0-9][a-z0-9_-]*$ (e.g. 'identity:read', 'hrm:write', '2fa:verify'). Case-sensitive; no whitespace; ':' may not appear in either segment. This is a convenience field — the same data is available via user.roles[].permissions[]."
           }
         },
         "required": [
