@@ -133,6 +133,8 @@ RocksDBEngine::RocksDBEngine(rocksdb::DB* db) noexcept
     , m_writeOptions()
 {
     m_writeOptions.sync = true;
+    // Read corruption must surface as an error, not as garbage values.
+    m_readOptions.verify_checksums = true;
 }
 
 RocksDBEngine::~RocksDBEngine() = default;
@@ -185,18 +187,38 @@ bool RocksDBEngine::Put(
     return status.ok();
 }
 
+outcome::result<std::optional<std::string>>
+RocksDBEngine::GetDetailed(const std::string& key) noexcept
+{
+    std::string value;
+    rocksdb::Status status = m_db->Get( m_readOptions, key, &value );
+
+    if ( status.IsNotFound() )
+    {
+        return std::optional<std::string>{};
+    }
+
+    if ( !status.ok() )
+    {
+        SPDLOG_ERROR( "RocksDBEngine::Get: failed for key '{}': {}",
+                      key, status.ToString() );
+        return MapRocksDbStatus( status );
+    }
+
+    return std::optional<std::string>{ std::move( value ) };
+}
+
 bool RocksDBEngine::Get(
     const std::string& key,
     std::string& value_out) noexcept
 {
-    rocksdb::Status status = m_db->Get( m_readOptions, key, &value_out );
-
-    if ( status.IsNotFound() )
+    auto valueR = GetDetailed( key );
+    if ( !valueR.has_value() || !valueR.value().has_value() )
     {
         return false;
     }
-
-    return status.ok();
+    value_out = std::move( valueR.value().value() );
+    return true;
 }
 
 bool RocksDBEngine::Delete(const std::string& key) noexcept
@@ -209,8 +231,8 @@ bool RocksDBEngine::Delete(const std::string& key) noexcept
     return status.ok();
 }
 
-std::vector<std::pair<std::string, std::string>>
-RocksDBEngine::Scan(const std::string& prefix) noexcept
+outcome::result<std::vector<std::pair<std::string, std::string>>>
+RocksDBEngine::ScanDetailed(const std::string& prefix) noexcept
 {
     std::vector<std::pair<std::string, std::string>> results;
 
@@ -236,7 +258,25 @@ RocksDBEngine::Scan(const std::string& prefix) noexcept
             iter->value().ToString() );
     }
 
+    if ( !iter->status().ok() )
+    {
+        SPDLOG_ERROR( "RocksDBEngine::Scan: iteration failed for prefix '{}': {}",
+                      prefix, iter->status().ToString() );
+        return MapRocksDbStatus( iter->status() );
+    }
+
     return results;
+}
+
+std::vector<std::pair<std::string, std::string>>
+RocksDBEngine::Scan(const std::string& prefix) noexcept
+{
+    auto resultsR = ScanDetailed( prefix );
+    if ( !resultsR.has_value() )
+    {
+        return {};
+    }
+    return std::move( resultsR.value() );
 }
 
 bool RocksDBEngine::WriteBatch(
