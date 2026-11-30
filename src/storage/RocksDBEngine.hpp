@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,16 @@ public:
     bool Get(const std::string& key, std::string& value_out) noexcept override;
 
     ///
+    /// Retrieve the value for a given key, distinguishing a miss from a read
+    /// failure. Concrete-class extension only — not part of IStorageEngine.
+    /// @param  key  The storage key to look up
+    /// @return The stored value, a disengaged optional on a miss, or
+    ///         StorageError on a read failure
+    ///
+    outcome::result<std::optional<std::string>>
+        GetDetailed(const std::string& key) noexcept;
+
+    ///
     /// Delete the value for a given key.
     /// @param  key     The storage key to delete
     /// @return true on success, false on failure
@@ -70,6 +81,16 @@ public:
     ///
     std::vector<std::pair<std::string, std::string>>
         Scan(const std::string& prefix) noexcept override;
+
+    ///
+    /// Scan all keys matching a given prefix, reporting iteration failures.
+    /// Concrete-class extension only — not part of IStorageEngine.
+    /// @param  prefix  The key prefix to scan (e.g. "hrm/employees/")
+    /// @return Vector of (key, value) pairs in lexicographic order, or
+    ///         StorageError when the iteration ends in a failure
+    ///
+    outcome::result<std::vector<std::pair<std::string, std::string>>>
+        ScanDetailed(const std::string& prefix) noexcept;
 
     ///
     /// Execute multiple put and delete operations as an atomic batch.

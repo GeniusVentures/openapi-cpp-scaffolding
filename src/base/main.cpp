@@ -553,7 +553,7 @@ int main(int argc, char* argv[])
     gsmConfig.databasePath = g_exeDir + "/data/db";
     std::filesystem::create_directories(gsmConfig.databasePath);
 
-    auto storageResult = gsm::storage::GsmStorageManager::Create(gsmConfig);
+    auto storageResult = gsm::storage::GsmStorageManager::Create(gsmConfig.databasePath);
     if (!storageResult.has_value())
     {
         SPDLOG_ERROR("Failed to create storage manager at {}", gsmConfig.databasePath);
@@ -563,7 +563,7 @@ int main(int argc, char* argv[])
     serviceLocator.RegisterService(
         gnus::hash::Fnv1a("StorageManager"), storageManager.get());
     serviceLocator.RegisterService(
-        gnus::hash::Fnv1a("StorageEngine"), &storageManager->Engine());
+        gnus::hash::Fnv1a("StorageEngine"), &storageManager->LegacyEngine());
     SPDLOG_INFO("Storage manager initialized at {}", gsmConfig.databasePath);
 
     SPDLOG_INFO("Loading plugins from {}...", pluginDir);

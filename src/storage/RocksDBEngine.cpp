@@ -125,6 +125,65 @@ StorageError MapRocksDbStatus(const rocksdb::Status& status)
     return StorageError::UNKNOWN;
 }
 
+///
+/// Perform a point read into value_out and return the RocksDB status.
+/// Never logs — callers decide how much of a failure to report.
+/// @param  db         The database to read from
+/// @param  options    Read options to apply
+/// @param  key        The key to look up
+/// @param  value_out  Receives the value when the read succeeds
+/// @return The status of the point read
+///
+rocksdb::Status ReadValue(
+    rocksdb::DB* db,
+    const rocksdb::ReadOptions& options,
+    const std::string& key,
+    std::string& value_out)
+{
+    return db->Get( options, key, &value_out );
+}
+
+///
+/// Collect the rows whose keys start with prefix into rows and return the
+/// iterator status. Never logs — callers decide how much of a failure to
+/// report. rows holds the prefix collected before an iteration failure.
+/// @param  db       The database to iterate
+/// @param  options  Read options to apply
+/// @param  prefix   The key prefix to collect
+/// @param  rows     Receives the matching rows in key order
+/// @return The iterator status after the scan loop
+///
+rocksdb::Status ScanPrefixRows(
+    rocksdb::DB* db,
+    const rocksdb::ReadOptions& options,
+    const std::string& prefix,
+    std::vector<std::pair<std::string, std::string>>& rows)
+{
+    std::unique_ptr<rocksdb::Iterator> iter( db->NewIterator( options ) );
+
+    for ( iter->Seek( prefix ); iter->Valid(); iter->Next() )
+    {
+        rocksdb::Slice key = iter->key();
+
+        // Check if the key starts with the prefix
+        if ( key.size() < prefix.size() )
+        {
+            break;
+        }
+
+        if ( rocksdb::Slice( key.data(), prefix.size() ) != rocksdb::Slice( prefix ) )
+        {
+            break;
+        }
+
+        rows.emplace_back(
+            key.ToString(),
+            iter->value().ToString() );
+    }
+
+    return iter->status();
+}
+
 } // anonymous namespace
 
 RocksDBEngine::RocksDBEngine(rocksdb::DB* db) noexcept
@@ -185,16 +244,32 @@ bool RocksDBEngine::Put(
     return status.ok();
 }
 
+outcome::result<std::optional<std::string>>
+RocksDBEngine::GetDetailed(const std::string& key) noexcept
+{
+    std::string value;
+    rocksdb::Status status = ReadValue( m_db.get(), m_readOptions, key, value );
+
+    if ( status.IsNotFound() )
+    {
+        return std::optional<std::string>{};
+    }
+
+    if ( !status.ok() )
+    {
+        SPDLOG_ERROR( "RocksDBEngine::Get: failed for key '{}': {}",
+                      key, status.ToString() );
+        return MapRocksDbStatus( status );
+    }
+
+    return std::optional<std::string>{ std::move( value ) };
+}
+
 bool RocksDBEngine::Get(
     const std::string& key,
     std::string& value_out) noexcept
 {
-    rocksdb::Status status = m_db->Get( m_readOptions, key, &value_out );
-
-    if ( status.IsNotFound() )
-    {
-        return false;
-    }
+    rocksdb::Status status = ReadValue( m_db.get(), m_readOptions, key, value_out );
 
     return status.ok();
 }
@@ -209,32 +284,29 @@ bool RocksDBEngine::Delete(const std::string& key) noexcept
     return status.ok();
 }
 
+outcome::result<std::vector<std::pair<std::string, std::string>>>
+RocksDBEngine::ScanDetailed(const std::string& prefix) noexcept
+{
+    std::vector<std::pair<std::string, std::string>> results;
+
+    rocksdb::Status status = ScanPrefixRows( m_db.get(), m_readOptions, prefix, results );
+
+    if ( !status.ok() )
+    {
+        SPDLOG_ERROR( "RocksDBEngine::Scan: iteration failed for prefix '{}': {}",
+                      prefix, status.ToString() );
+        return MapRocksDbStatus( status );
+    }
+
+    return results;
+}
+
 std::vector<std::pair<std::string, std::string>>
 RocksDBEngine::Scan(const std::string& prefix) noexcept
 {
     std::vector<std::pair<std::string, std::string>> results;
 
-    std::unique_ptr<rocksdb::Iterator> iter( m_db->NewIterator( m_readOptions ) );
-
-    for ( iter->Seek( prefix ); iter->Valid(); iter->Next() )
-    {
-        rocksdb::Slice key = iter->key();
-
-        // Check if the key starts with the prefix
-        if ( key.size() < prefix.size() )
-        {
-            break;
-        }
-
-        if ( rocksdb::Slice( key.data(), prefix.size() ) != rocksdb::Slice( prefix ) )
-        {
-            break;
-        }
-
-        results.emplace_back(
-            key.ToString(),
-            iter->value().ToString() );
-    }
+    ScanPrefixRows( m_db.get(), m_readOptions, prefix, results );
 
     return results;
 }
