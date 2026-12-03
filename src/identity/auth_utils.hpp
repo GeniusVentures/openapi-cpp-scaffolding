@@ -1,6 +1,6 @@
 /**
  * @file       auth_utils.hpp
- * @brief      JWT token creation/validation and PBKDF2 password hashing utilities
+ * @brief      JWT token creation/validation, permission checks, and PBKDF2 password hashing utilities
  * @date       2026-05-29
  * @author     Kenneth L. Hurley
  */
@@ -8,6 +8,7 @@
 #define AUTH_UTILS_HPP
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "singleton/IPlugin.hpp"
@@ -80,6 +81,21 @@ bool ValidateJwtToken(
     const std::string& secret,
     RequestContext&     ctx_out,
     int                 leewaySeconds = 0) noexcept;
+
+///
+/// The admin wildcard permission: granted permission string that stands for
+/// every {domain}:{action} string.
+///
+constexpr std::string_view kAdminWildcardPermission = "*:*";
+
+///
+/// True when the context's flattened permission list grants the requested
+/// {domain}:{action} string: an exact match or the admin wildcard.
+/// @param ctx         Request context carrying the caller's permissions
+/// @param permission  Required {domain}:{action} string
+/// @return true when granted; an empty permission list grants nothing
+///
+bool HasPermission(const RequestContext& ctx, std::string_view permission) noexcept;
 
 ///
 /// Hash a password using PBKDF2-HMAC-SHA256 with a random 16-byte salt.

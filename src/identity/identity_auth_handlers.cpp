@@ -90,7 +90,6 @@ static void StripPasswordFields(json& u) noexcept { u.erase("password_hash"); u.
 // server-side over the stored permission data.
 
 static constexpr const char* kAdminRoleName              = "admin";
-static constexpr const char* kAdminWildcardPermission    = "*:*";
 /// Deterministic id for the seeded/normalized admin role — stable across
 /// restarts so normalized output and the identity/roles seed agree.
 static constexpr const char* kAdminRoleId                = "adminrole00000000000000000000001";
@@ -106,29 +105,6 @@ static constexpr const char* kPermUsersRead              = "identity:users:read"
 static constexpr const char* kPermUsersWrite             = "identity:users:write";
 static constexpr const char* kPermRolesRead              = "identity:roles:read";
 static constexpr const char* kPermRolesWrite             = "identity:roles:write";
-
-/**
- * @brief      True when the caller's flattened role permissions grant the
- *             requested {domain}:{action} (ACL-CONTRACT-01 shape)
- *
- * The token's perms claim is flattened into RequestContext.permissions by
- * auth_utils; the admin wildcard grants every action. An empty permission
- * list grants nothing — the users routes are an admin surface.
- *
- * @param      ctx         Request context carrying the caller's permissions
- * @param      permission  Required {domain}:{action} string
- */
-static bool CallerCan(const RequestContext& ctx, const char* permission)
-{
-    for (const std::string& granted : ctx.permissions)
-    {
-        if (granted == permission || granted == kAdminWildcardPermission)
-        {
-            return true;
-        }
-    }
-    return false;
-}
 
 /// The tenant a stored user row belongs to; pre-stamping rows count as
 /// the default tenant (same rule as the parent-domain list handlers).
@@ -751,7 +727,7 @@ static std::string GenerateUserUuid() noexcept
  */
 static std::string users_create(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& body)
 {
-    if (!CallerCan(ctx, kPermUsersWrite))
+    if (!HasPermission(ctx, kPermUsersWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
     }
@@ -880,7 +856,7 @@ static constexpr unsigned int kUsersListMaxLimit     = 100;
  */
 static std::string users_list(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermUsersRead))
+    if (!HasPermission(ctx, kPermUsersRead))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:read permission"}})";
     }
@@ -1019,7 +995,7 @@ static constexpr char kUsersPathSeparator = '/';
 
 static std::string users_get(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermUsersRead))
+    if (!HasPermission(ctx, kPermUsersRead))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:read permission"}})";
     }
@@ -1058,7 +1034,7 @@ static std::string users_get(const RequestContext& ctx, const std::string& /*met
 
 static std::string users_update(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& body)
 {
-    if (!CallerCan(ctx, kPermUsersWrite))
+    if (!HasPermission(ctx, kPermUsersWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
     }
@@ -1191,7 +1167,7 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
 
 static std::string users_delete(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermUsersWrite))
+    if (!HasPermission(ctx, kPermUsersWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
     }
@@ -1247,7 +1223,7 @@ static std::string users_delete(const RequestContext& ctx, const std::string& /*
 
 static std::string roles_list(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermRolesRead))
+    if (!HasPermission(ctx, kPermRolesRead))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:read permission"}})";
     }
@@ -1276,7 +1252,7 @@ static std::string roles_list(const RequestContext& ctx, const std::string& /*me
 
 static std::string roles_get(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermRolesRead))
+    if (!HasPermission(ctx, kPermRolesRead))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:read permission"}})";
     }
@@ -1346,7 +1322,7 @@ static bool ValidatedRolePatch(const json& patch, json& allowed_out, std::string
 
 static std::string roles_create(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& body)
 {
-    if (!CallerCan(ctx, kPermRolesWrite))
+    if (!HasPermission(ctx, kPermRolesWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
     }
@@ -1392,7 +1368,7 @@ static std::string roles_create(const RequestContext& ctx, const std::string& /*
 
 static std::string roles_update(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& body)
 {
-    if (!CallerCan(ctx, kPermRolesWrite))
+    if (!HasPermission(ctx, kPermRolesWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
     }
@@ -1441,7 +1417,7 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
 
 static std::string roles_delete(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
 {
-    if (!CallerCan(ctx, kPermRolesWrite))
+    if (!HasPermission(ctx, kPermRolesWrite))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
     }
