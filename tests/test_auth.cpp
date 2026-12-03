@@ -416,3 +416,43 @@ TEST(AuthJwtTest, ValidateJwtToken_Leeway_RejectsTokenExpiredBeyondWindow)
     RequestContext ctx;
     EXPECT_FALSE(ValidateJwtToken(token, kTestSecret, ctx, 86400));
 }
+
+// ============================================================================
+// Permission checks: HasPermission grants only an exact match or the admin
+// wildcard; nothing else.
+// ============================================================================
+
+TEST(AuthPermissionTest, HasPermission_ExactMatch_ReturnsTrue)
+{
+    RequestContext ctx;
+    ctx.permissions = {"pos:operate", "orders:read"};
+
+    EXPECT_TRUE(HasPermission(ctx, "pos:operate"));
+    EXPECT_TRUE(HasPermission(ctx, "orders:read"));
+}
+
+TEST(AuthPermissionTest, HasPermission_AdminWildcard_GrantsEverything)
+{
+    RequestContext ctx;
+    ctx.permissions = {std::string(kAdminWildcardPermission)};
+
+    EXPECT_TRUE(HasPermission(ctx, "pos:operate"));
+    EXPECT_TRUE(HasPermission(ctx, "anything:at_all"));
+}
+
+TEST(AuthPermissionTest, HasPermission_EmptyPermissionList_ReturnsFalse)
+{
+    RequestContext ctx;
+
+    EXPECT_FALSE(HasPermission(ctx, "pos:operate"));
+}
+
+TEST(AuthPermissionTest, HasPermission_UnrelatedPermission_ReturnsFalse)
+{
+    RequestContext ctx;
+    ctx.permissions = {"pos:operate"};
+
+    EXPECT_FALSE(HasPermission(ctx, "pos:manage"));
+    EXPECT_FALSE(HasPermission(ctx, "orders:read"));
+    EXPECT_FALSE(HasPermission(ctx, "pos"));
+}
