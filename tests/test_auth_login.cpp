@@ -15,10 +15,13 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <set>
 #include <string>
+#include <utility>
 
+#include "Platform.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "singleton/IServiceLocator.hpp"
@@ -27,6 +30,7 @@
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
 #include "identity/identity_auth_handlers.hpp"
+#include "base/DeploymentMode.hpp"
 #include "base/http_error_status.hpp"
 #include "nlohmann/json.hpp"
 
@@ -70,6 +74,10 @@ protected:
     CServiceLocator m_locator;
     fs::path m_tempPath;
     RequestContext m_ctx;
+    /// D-03/Pitfall 4: the seed path is mode-gated; the pre-existing cases
+    /// depend on the dev/test fixtures. Test mode is registered beside the
+    /// test JwtSecret so mode-gating skips nothing for them.
+    DeploymentMode m_testMode{DeploymentMode::Test};
 
     static inline const std::string kTestSecret = "test-secret-key-for-jwt-signing-32bytes!";
     static constexpr const char* kTestEmail = "admin@test.com";
@@ -95,6 +103,10 @@ protected:
         m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
         m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
         m_locator.RegisterService(Fnv1a("JwtSecret"), const_cast<std::string*>(&kTestSecret));
+        // Pitfall 4: Test mode beside the test JwtSecret — without this the
+        // mode-gated seed path defaults to Production and every seed-dependent
+        // pre-existing case fails.
+        m_locator.RegisterService(Fnv1a("DeploymentMode"), &m_testMode);
 
         // Default caller: the tenant-default admin (wildcard permission).
         // Negative security tests override these to model narrower callers.
@@ -2035,4 +2047,462 @@ TEST_F(AuthLoginTest, UsersUpdate_MaliciousRoleId_KeepsEnvelopeValid)
     EXPECT_EQ(genius::os::HttpStatusForBody(response),
               boost::beast::http::status::ok)
         << "the injected second code must not re-status the response 401";
+}
+
+// ============================================================================
+// D-03 — deployment mode, seed gating, secure production bootstrap
+// ============================================================================
+//
+// P-12a: the AuthLoginTest SetUp seeds a user BEFORE the fixture body runs,
+// so "production seeds nothing" assertions against its engine never see an
+// empty users prefix. The deployment-mode/bootstrap cases below run against
+// genuinely empty storage: EmptyDbAuthTest holds ONLY engine + locator +
+// PluginManager — no user seeding, no pre-populated rows; each test registers
+// the mode it exercises.
+
+/// Test-local engine decorator (B-C iii): forwards every call to the wrapped
+/// engine and can inject a single WriteBatch failure. Records whether a
+/// WriteBatch was ATTEMPTED so a test can prove the bootstrap reached the
+/// batch and failed there rather than being skipped. Plan 03 extends this
+/// with read/put/delete failure flags.
+class FailingEngine : public IStorageEngine
+{
+public:
+    explicit FailingEngine(IStorageEngine& wrapped)
+        : m_wrapped(wrapped)
+    {
+    }
+
+    bool m_failNextWriteBatch = false;  ///< Arm the next WriteBatch to fail
+    bool m_writeBatchAttempted = false; ///< Set when WriteBatch is reached
+
+    bool Put(const std::string& key, const std::string& value) noexcept override
+    {
+        return m_wrapped.Put(key, value);
+    }
+
+    bool Get(const std::string& key, std::string& value_out) noexcept override
+    {
+        return m_wrapped.Get(key, value_out);
+    }
+
+    ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override
+    {
+        return m_wrapped.TryGet(key, value_out);
+    }
+
+    bool Delete(const std::string& key) noexcept override
+    {
+        return m_wrapped.Delete(key);
+    }
+
+    std::vector<std::pair<std::string, std::string>>
+        Scan(const std::string& prefix) noexcept override
+    {
+        return m_wrapped.Scan(prefix);
+    }
+
+    bool WriteBatch(
+        const std::vector<std::pair<std::string, std::string>>& puts,
+        const std::vector<std::string>& deletes) noexcept override
+    {
+        m_writeBatchAttempted = true;
+        if (m_failNextWriteBatch)
+        {
+            m_failNextWriteBatch = false;
+            return false;
+        }
+        return m_wrapped.WriteBatch(puts, deletes);
+    }
+
+    void RegisterChangeCallback(ChangeCallback callback) noexcept override
+    {
+        m_wrapped.RegisterChangeCallback(std::move(callback));
+    }
+
+private:
+    IStorageEngine& m_wrapped;
+};
+
+class EmptyDbAuthTest : public ::testing::Test
+{
+protected:
+    std::unique_ptr<RocksDBEngine> m_engine;
+    PluginManager m_pm;
+    CServiceLocator m_locator;
+    fs::path m_tempPath;
+    RequestContext m_ctx;
+    /// The mode this test exercises — a fixture member so the registered
+    /// pointer outlives the locator call.
+    DeploymentMode m_mode{DeploymentMode::Test};
+    /// Bootstrap credential values the main()-shaped handoff registers —
+    /// the same locator names the server entry point uses (B-C i).
+    std::string m_bootstrapEmail;
+    std::string m_bootstrapPassword;
+
+    /// Test JWT secret — an instance member (registered by pointer), so no
+    /// static-storage std::string initialization can throw.
+    std::string m_testSecret = "test-secret-key-for-jwt-signing-32bytes!";
+    /// Fixture bootstrap credentials (test data, never a real secret).
+    static constexpr const char* kBootstrapEmail    = "bootstrap.admin@test.local";
+    static constexpr const char* kBootstrapPassword = "bootstrap-password-32-chars-test!!";
+    /// Mirrors the handlers' kAdminRoleId (deterministic canonical role id).
+    static constexpr const char* kAdminRoleIdSeed =
+        "adminrole00000000000000000000001";
+
+    void SetUp() override
+    {
+        auto base = fs::current_path();
+        auto timestamp = std::chrono::steady_clock::now()
+            .time_since_epoch().count();
+        m_tempPath = base / ("test_auth_login_empty_" + std::to_string(timestamp));
+        fs::create_directories(m_tempPath);
+
+        auto result = RocksDBEngine::Create(m_tempPath.string());
+        ASSERT_TRUE(result.has_value()) << "Failed to create engine: "
+                                         << result.error().message();
+        m_engine = std::move(result.value());
+
+        m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
+        m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
+        m_locator.RegisterService(Fnv1a("JwtSecret"), &m_testSecret);
+
+        m_ctx.tenantId = "default";
+        m_ctx.permissions = {"*:*"};
+    }
+
+    void TearDown() override
+    {
+        // P-12b: restore environment state on every exit path (ASSERT
+        // failures return mid-body); clearing an unset variable is a no-op.
+        genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL");
+        genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD");
+        m_engine.reset();
+        fs::remove_all(m_tempPath);
+    }
+
+    /// Register the deployment mode this test exercises (the locator allows
+    /// re-registration — the fixture member's address is stable).
+    void RegisterMode(DeploymentMode mode)
+    {
+        m_mode = mode;
+        m_locator.RegisterService(Fnv1a("DeploymentMode"), &m_mode);
+    }
+
+    /// The main()-shaped credential handoff, exactly as production performs
+    /// it (B-C i): getenv-read -> locator-register -> os::ClearEnvVar — all
+    /// before init_identity_overrides. P-12b: environment access goes
+    /// through the os:: seam, never raw setenv/unsetenv.
+    void PerformAdminBootstrapHandoff()
+    {
+        const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+        const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+        m_bootstrapEmail = (email != nullptr) ? email : "";
+        m_bootstrapPassword = (password != nullptr) ? password : "";
+        m_locator.RegisterService(Fnv1a("AdminBootstrapEmail"), &m_bootstrapEmail);
+        m_locator.RegisterService(Fnv1a("AdminBootstrapPassword"), &m_bootstrapPassword);
+        ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL"));
+        ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD"));
+    }
+
+    /// The bootstrap completion marker's storage key (the handlers write
+    /// identity/bootstrap/completed atomically with the account — P-05).
+    static std::string BootstrapMarkerKey()
+    {
+        return KeyBuilder::Build("identity", "bootstrap", "completed").value();
+    }
+};
+
+/// Parse contract: missing (nullptr) and empty BOTH mean Production
+/// (fail-safe default); exact lowercase strings map to their modes;
+/// anything else — including wrong casing — is invalid (nullopt), never a
+/// guess from build type, hostname, address or platform.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_InvalidModeValueRejected)
+{
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode(nullptr));
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode(""));
+    EXPECT_EQ(DeploymentMode::Test, ParseDeploymentMode("test"));
+    EXPECT_EQ(DeploymentMode::Development, ParseDeploymentMode("development"));
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode("production"));
+    EXPECT_FALSE(ParseDeploymentMode("staging").has_value());
+    EXPECT_FALSE(ParseDeploymentMode("PRODUCTION").has_value())
+        << "exact lowercase only — casing must not be forgiven";
+}
+
+/// A fresh database in production mode seeds NOTHING: no admin fixture, no
+/// PIN fixture, no role row — and no bootstrap marker (D-03/A-01).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker))
+        << "nothing at all may be written in production mode";
+}
+
+/// The mode gate gates BOTH directions: Test mode authorization runs the
+/// same admin and PIN fixtures the production-mode case proves absent.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_TestModeSeedsRun)
+{
+    RegisterMode(DeploymentMode::Test);
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto adminKey = KeyBuilder::Build("identity", "users",
+                                      "admin-00000000000000000000000000000001");
+    ASSERT_TRUE(adminKey.has_value());
+    std::string adminRow;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(adminKey.value(), adminRow))
+        << "test mode must seed the admin fixture";
+
+    auto pinIndexKey = KeyBuilder::Build("identity", "users_by_email",
+                                         "pin_user_0000@touchpos.local");
+    ASSERT_TRUE(pinIndexKey.has_value());
+    std::string pinUserId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(pinIndexKey.value(), pinUserId));
+    auto pinKey = KeyBuilder::Build("identity", "users", pinUserId);
+    ASSERT_TRUE(pinKey.has_value());
+    std::string pinRow;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(pinKey.value(), pinRow))
+        << "test mode must seed the touch-pos PIN fixture";
+}
+
+/// Deleting a dev fixture and restarting in production mode does not
+/// recreate it — the roma.gnus.ai recreate-on-restart defect (A-01's
+/// second half).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_RestartDoesNotRecreateDeletedSeedInProduction)
+{
+    RegisterMode(DeploymentMode::Test);
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto pinIndexKey = KeyBuilder::Build("identity", "users_by_email",
+                                         "pin_user_0000@touchpos.local");
+    ASSERT_TRUE(pinIndexKey.has_value());
+    std::string pinUserId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(pinIndexKey.value(), pinUserId));
+    auto pinKey = KeyBuilder::Build("identity", "users", pinUserId);
+    ASSERT_TRUE(pinKey.has_value());
+
+    // Remove the fixture the way an operator removes an account: user row +
+    // email index via the engine.
+    ASSERT_TRUE(m_engine->Delete(pinKey.value()));
+    ASSERT_TRUE(m_engine->Delete(pinIndexKey.value()));
+
+    // Restart in production mode.
+    RegisterMode(DeploymentMode::Production);
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string resurrected;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(pinIndexKey.value(), resurrected))
+        << "production mode must never recreate a deleted dev fixture";
+    for (const auto& entry : m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")))
+    {
+        const json row = json::parse(entry.second);
+        EXPECT_NE("pin_user_0000@touchpos.local", row.value("email", std::string()))
+            << "the deleted PIN user row must stay deleted in production";
+    }
+}
+
+/// The production bootstrap writes account + email index + canonical role
+/// row + completion marker atomically; the fresh administrator actually
+/// authenticates through the live login path (P-02); re-running with the
+/// same env is idempotent (P-05).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapCreatesAdminRoleAndMarkerAtomically)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The email index resolves the account...
+    auto emailKey = KeyBuilder::Build("identity", "users_by_email", kBootstrapEmail);
+    ASSERT_TRUE(emailKey.has_value());
+    std::string adminId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(emailKey.value(), adminId));
+
+    // ...whose row stores a password HASH (never the plaintext) plus the
+    // wildcard role assignment.
+    auto userKey = KeyBuilder::Build("identity", "users", adminId);
+    ASSERT_TRUE(userKey.has_value());
+    std::string userRow;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(userKey.value(), userRow));
+    const json user = json::parse(userRow);
+    ASSERT_TRUE(user.contains("password_hash"));
+    ASSERT_TRUE(user.contains("password_salt"));
+    EXPECT_NE(kBootstrapPassword, user.value("password_hash", std::string()))
+        << "the bootstrap password must never be stored in plaintext";
+    ASSERT_TRUE(user.at("roles").is_array());
+    ASSERT_FALSE(user.at("roles").empty());
+    EXPECT_EQ("*:*",
+              user.at("roles").at(0).at("permissions").at(0).get<std::string>());
+
+    // P-02: the bootstrap wrote the AUTHORITATIVE canonical role row
+    // (production skips the dev/test role seed) — without it the fresh
+    // admin could never resolve live permissions.
+    auto roleKey = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    ASSERT_TRUE(roleKey.has_value());
+    std::string roleRow;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(roleKey.value(), roleRow));
+    const json role = json::parse(roleRow);
+    EXPECT_EQ(kAdminRoleIdSeed, role.value("id", std::string()));
+
+    // P-05: the completion marker exists.
+    std::string marker;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), marker));
+
+    // P-02: the fresh administrator actually authenticates through the live
+    // login path with the wildcard permission.
+    json loginBody;
+    loginBody["email"] = kBootstrapEmail;
+    loginBody["password"] = kBootstrapPassword;
+    const auto login = json::parse(
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", loginBody.dump()));
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    EXPECT_FALSE(login.at("access_token").get<std::string>().empty());
+    bool hasWildcard = false;
+    for (const auto& permission : login.at("permissions"))
+    {
+        if (permission.get<std::string>() == "*:*")
+        {
+            hasWildcard = true;
+        }
+    }
+    EXPECT_TRUE(hasWildcard) << "the bootstrapped admin must carry *:*";
+
+    // Idempotent: re-supply the same env (the handoff cleared it — B-C iv)
+    // and init again; exactly ONE user with that email, one role row, and
+    // the marker is still present.
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    unsigned int usersWithEmail = 0;
+    for (const auto& entry : m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")))
+    {
+        const json row = json::parse(entry.second);
+        if (row.value("email", std::string()) == kBootstrapEmail)
+        {
+            ++usersWithEmail;
+        }
+    }
+    EXPECT_EQ(1u, usersWithEmail) << "the bootstrap must be idempotent";
+    EXPECT_EQ(1u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    std::string markerStill;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), markerStill));
+}
+
+/// The marker — not email absence — is the completion gate (P-05's headline
+/// case): deleting the bootstrapped administrator and restarting with the
+/// credentials explicitly re-supplied does NOT recreate it.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapMarkerPreventsRecreationAfterDeletion)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto emailKey = KeyBuilder::Build("identity", "users_by_email", kBootstrapEmail);
+    ASSERT_TRUE(emailKey.has_value());
+    std::string adminId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(emailKey.value(), adminId));
+
+    // The runbook's account removal: user row + email index via the engine.
+    auto userKey = KeyBuilder::Build("identity", "users", adminId);
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+    ASSERT_TRUE(m_engine->Delete(emailKey.value()));
+
+    // RE-SUPPLY the inputs EXPLICITLY (B-C iv: the handoff cleared them
+    // after the first read — a test that does not re-supply passes
+    // vacuously).
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The deleted administrator was NOT recreated.
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty())
+        << "the marker must prevent recreation of the deleted administrator";
+    std::string indexResurrected;
+    EXPECT_EQ(ReadResult::NotFound,
+              m_engine->TryGet(emailKey.value(), indexResurrected));
+}
+
+/// Production with no bootstrap credentials creates nothing at all — the
+/// handoff registers the (empty) services exactly as the entry point does.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapWithoutEnvCreatesNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL"));
+    ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD"));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker));
+}
+
+/// The handoff closes the inheritance path (P-05/T-23.2-02-08): after the
+/// main()-shaped sequence, BOTH env vars are gone — not just the password
+/// (B-C iv). The probe values are never printed.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_EnvSecretClearedAfterBootstrap)
+{
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", "probe-email@test.local"));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", "probe-value"));
+
+    // The main()-shaped handoff EXACTLY as production performs it:
+    // getenv-read -> locator-register -> os::ClearEnvVar.
+    PerformAdminBootstrapHandoff();
+
+    const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+    const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+    EXPECT_TRUE(email == nullptr || email[0] == '\0')
+        << "the bootstrap email must be consumed and cleared";
+    EXPECT_TRUE(password == nullptr || password[0] == '\0')
+        << "the bootstrap password must be consumed and cleared";
+}
+
+/// A failed bootstrap transaction is all-or-nothing (B-C iii): with the
+/// WriteBatch armed to fail, the bootstrap REACHES the batch (attempt
+/// recorded), nothing is written — user row, email index, canonical role
+/// row and completion marker are ALL absent — and the bootstrap is not
+/// marked complete.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapFailedBatchWritesNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    // The PRODUCTION HANDOFF FIRST so the locator carries the credentials
+    // exactly as the live server would.
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+
+    // Wrap the engine: every call forwards to RocksDB; the next WriteBatch
+    // fails and the attempt is recorded.
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    failingEngine.m_failNextWriteBatch = true;
+
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The bootstrap REACHED the batch and failed there — not skipped.
+    EXPECT_TRUE(failingEngine.m_writeBatchAttempted)
+        << "the bootstrap must have attempted its transaction";
+
+    // All four keys stay absent — the failed batch wrote nothing.
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, failingEngine.TryGet(BootstrapMarkerKey(), marker))
+        << "a failed bootstrap must not be marked complete";
 }

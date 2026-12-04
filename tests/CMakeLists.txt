@@ -80,6 +80,9 @@ target_link_libraries(test_auth_login PRIVATE
 target_include_directories(test_auth_login PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/../jwt-cpp/include"
+    # os::SetEnvVar/os::ClearEnvVar seam (23.2-02, P-12b): the platform
+    # header resolves exactly the way genius_ai_server resolves it.
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/os/${TARGET_PLATFORM}"
 )
 target_link_libraries(test_auth_login PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME test_auth_login COMMAND test_auth_login)
