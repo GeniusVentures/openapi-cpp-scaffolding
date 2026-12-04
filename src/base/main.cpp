@@ -25,6 +25,7 @@
 #include "storage/RocksDBEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "base/http_error_status.hpp"
+#include "base/DeploymentMode.hpp"
 #include "nlohmann/json.hpp"
 #include "identity/auth_utils.hpp"
 #include "logging.hpp"
@@ -45,6 +46,11 @@ std::string g_exeDir;
 
 /// JWT signing secret — loaded from environment or config file.
 std::string g_jwtSecret;
+
+/// Deployment mode (D-03) — loaded from GENIUS_DEPLOYMENT_MODE; Production is
+/// the fail-safe default. Registered in the service locator so plugins
+/// (identity seed gating) consume it exactly like JwtSecret.
+DeploymentMode g_deploymentMode = DeploymentMode::Production;
 
 ///
 /// Get the directory containing the executable.
@@ -153,6 +159,27 @@ void LoadJwtSecret()
     {
         SPDLOG_WARN("Could not persist JWT secret to {}. Using in-memory secret.", secretPath);
     }
+}
+
+///
+/// Load the deployment mode (D-03) from the GENIUS_DEPLOYMENT_MODE
+/// environment variable. The mode is EXPLICIT server-side runtime
+/// configuration — never inferred from build type, hostname, network address
+/// or platform. Missing configuration defaults to Production (fail-safe:
+/// fixture seeds never authorize themselves); an invalid configuration
+/// rejects startup rather than booting silently as a weaker mode.
+///
+void LoadDeploymentMode()
+{
+    auto parsed = ParseDeploymentMode(std::getenv("GENIUS_DEPLOYMENT_MODE"));
+    if (!parsed.has_value())
+    {
+        SPDLOG_ERROR("GENIUS_DEPLOYMENT_MODE must be one of: production, development, test");
+        std::exit(1);
+    }
+    g_deploymentMode = parsed.value();
+    SPDLOG_INFO("Deployment mode: {}", parsed.value() == DeploymentMode::Production
+        ? "production" : (parsed.value() == DeploymentMode::Development ? "development" : "test"));
 }
 
 std::string ReadFile(const std::string& path)
@@ -569,12 +596,17 @@ int main(int argc, char* argv[])
     // Load JWT signing secret (from env var, config file, or generate)
     LoadJwtSecret();
 
+    // Load the explicit deployment mode (D-03: missing -> Production,
+    // invalid -> exit; never inferred from build/host/platform)
+    LoadDeploymentMode();
+
     // Create service locator and register PluginManager
     CServiceLocator serviceLocator;
     PluginManager pluginManager;
     g_pluginManager = &pluginManager;
     serviceLocator.RegisterService(gnus::hash::Fnv1a("PluginManager"), &pluginManager);
     serviceLocator.RegisterService(gnus::hash::Fnv1a("JwtSecret"), &g_jwtSecret);
+    serviceLocator.RegisterService(gnus::hash::Fnv1a("DeploymentMode"), &g_deploymentMode);
 
     // Create and register the RocksDB storage engine (owned here, self-contained
     // in the scaffold). Registered under Fnv1a("StorageEngine") for domain plugins

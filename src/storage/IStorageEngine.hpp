@@ -13,6 +13,18 @@
 #include <vector>
 
 ///
+/// Read triage for TryGet — distinguishes absence from a read failure, which
+/// the boolean Get contract collapses (B-C). Bootstrap completion gates and
+/// other fail-closed readers must skip on NotFound but abort on Error.
+///
+enum class ReadResult
+{
+    Found,    ///< Key present; value_out holds the stored value
+    NotFound, ///< Key absent — no error
+    Error     ///< Read failed — the state is unreadable, not empty
+};
+
+///
 /// Abstract storage engine interface.
 /// Concrete implementations (e.g. RocksDBEngine) provide the persistence layer.
 /// All methods are noexcept — errors are reported via return values.
@@ -49,6 +61,21 @@ public:
     /// @return true if found, false if not found or on error
     ///
     virtual bool Get(const std::string& key, std::string& value_out) noexcept = 0;
+
+    ///
+    /// Retrieve the value for a given key, distinguishing absence from a read
+    /// failure (B-C). DEFAULTED, not pure: engines that only implement Get
+    /// inherit this delegation (Get true -> Found, false -> Error); engines
+    /// with an explicit absent-status (RocksDBEngine) override to map
+    /// NotFound. Fail-closed readers must skip on NotFound but abort on Error.
+    /// @param  key         The storage key to look up
+    /// @param  value_out   Output parameter — receives the stored value on Found
+    /// @return Found, NotFound or Error
+    ///
+    virtual ReadResult TryGet(const std::string& key, std::string& value_out) noexcept
+    {
+        return Get(key, value_out) ? ReadResult::Found : ReadResult::Error;
+    }
 
     ///
     /// Delete the value for a given key.

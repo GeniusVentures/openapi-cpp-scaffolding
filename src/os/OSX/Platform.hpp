@@ -11,6 +11,7 @@
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 namespace genius::os
@@ -65,6 +66,30 @@ inline bool PathExists(const std::string& path)
 {
     struct stat s;
     return stat(path.c_str(), &s) == 0;
+}
+
+///
+/// Set an environment variable for the current process (P-05/P-12b: C++ has
+/// no standard set/unset, and CRT conditionals are forbidden in source —
+/// the platform header is the sanctioned seam).
+/// @param  name   Variable name
+/// @param  value  Value to set
+/// @return true on success
+///
+inline bool SetEnvVar(const char* name, const char* value)
+{
+    return setenv(name, value, 1) == 0;
+}
+
+///
+/// Remove an environment variable from the current process. Consumption sites
+/// call this after reading a secret so no child process can inherit it.
+/// @param  name  Variable name
+/// @return true on success
+///
+inline bool ClearEnvVar(const char* name)
+{
+    return unsetenv(name) == 0;
 }
 
 } // namespace genius::os

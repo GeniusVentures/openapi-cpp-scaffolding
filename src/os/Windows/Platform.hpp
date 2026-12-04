@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 namespace genius::os
@@ -67,6 +68,33 @@ inline bool PathExists(const std::string& path)
 {
     struct stat s;
     return stat(path.c_str(), &s) == 0;
+}
+
+///
+/// Set an environment variable for the current process (P-05/P-12b: C++ has
+/// no standard set/unset, and CRT conditionals are forbidden in source —
+/// the platform header is the sanctioned seam). Windows CRT equivalent of
+/// POSIX setenv.
+/// @param  name   Variable name
+/// @param  value  Value to set
+/// @return true on success
+///
+inline bool SetEnvVar(const char* name, const char* value)
+{
+    return _putenv_s(name, value) == 0;
+}
+
+///
+/// Remove an environment variable from the current process. Consumption sites
+/// call this after reading a secret so no child process can inherit it.
+/// Windows CRT-documented removal form: an empty value deletes the entry.
+/// @param  name  Variable name
+/// @return true on success
+///
+inline bool ClearEnvVar(const char* name)
+{
+    std::string removal = std::string(name) + "=";
+    return _putenv(removal.c_str()) == 0;
 }
 
 } // namespace genius::os

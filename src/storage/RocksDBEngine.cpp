@@ -199,6 +199,23 @@ bool RocksDBEngine::Get(
     return status.ok();
 }
 
+ReadResult RocksDBEngine::TryGet(
+    const std::string& key,
+    std::string& value_out) noexcept
+{
+    rocksdb::Status status = m_db->Get( m_readOptions, key, &value_out );
+
+    if ( status.ok() )
+    {
+        return ReadResult::Found;
+    }
+    if ( status.IsNotFound() )
+    {
+        return ReadResult::NotFound;
+    }
+    return ReadResult::Error;
+}
+
 bool RocksDBEngine::Delete(const std::string& key) noexcept
 {
     rocksdb::Status status = m_db->Delete( m_writeOptions, key );

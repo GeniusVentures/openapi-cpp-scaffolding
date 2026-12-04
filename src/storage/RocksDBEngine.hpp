@@ -57,6 +57,17 @@ public:
     bool Get(const std::string& key, std::string& value_out) noexcept override;
 
     ///
+    /// Retrieve the value for a given key, distinguishing absence from a read
+    /// failure (B-C): RocksDB's IsNotFound maps to NotFound instead of the
+    /// boolean Get's collapsed false, so fail-closed readers can skip on
+    /// absence but abort on a genuine read error.
+    /// @param  key         The storage key to look up
+    /// @param  value_out   Output parameter — receives the stored value on Found
+    /// @return Found, NotFound or Error
+    ///
+    ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override;
+
+    ///
     /// Delete the value for a given key.
     /// @param  key     The storage key to delete
     /// @return true on success, false on failure
