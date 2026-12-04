@@ -52,6 +52,17 @@ std::string g_jwtSecret;
 /// (identity seed gating) consume it exactly like JwtSecret.
 DeploymentMode g_deploymentMode = DeploymentMode::Production;
 
+/// Production administrator bootstrap email (P-05) — consumed from
+/// GENIUS_ADMIN_EMAIL once at startup, delivered to the identity plugin
+/// through the locator, then cleared from the environment. Empty when the
+/// variable was not set.
+std::string g_adminBootstrapEmail;
+
+/// Production administrator bootstrap password (P-05) — consumed from
+/// GENIUS_ADMIN_PASSWORD once at startup, delivered to the identity plugin
+/// through the locator, then cleared from the environment. Never logged.
+std::string g_adminBootstrapPassword;
+
 ///
 /// Get the directory containing the executable.
 /// Delegates to the platform abstraction layer (os/${GENIUS_PLATFORM}/Platform.hpp).
@@ -180,6 +191,46 @@ void LoadDeploymentMode()
     g_deploymentMode = parsed.value();
     SPDLOG_INFO("Deployment mode: {}", parsed.value() == DeploymentMode::Production
         ? "production" : (parsed.value() == DeploymentMode::Development ? "development" : "test"));
+}
+
+///
+/// Consume the production administrator bootstrap credentials (P-05, B-C i).
+/// main() — NOT the identity handler — reads GENIUS_ADMIN_EMAIL and
+/// GENIUS_ADMIN_PASSWORD, registers both values in the service locator under
+/// typed names, then clears them from the process environment via the os/
+/// seam. The identity plugin resolves the credentials from the locator only;
+/// children spawned later (the tunnel SubprocessManager worker) never
+/// inherit the values.
+///
+void ConsumeAdminBootstrapSecrets(CServiceLocator& locator)
+{
+    const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+    const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+    if (email != nullptr && email[0] != '\0')
+    {
+        g_adminBootstrapEmail = email;
+    }
+    if (password != nullptr && password[0] != '\0')
+    {
+        g_adminBootstrapPassword = password;
+    }
+    locator.RegisterService(
+        gnus::hash::Fnv1a("AdminBootstrapEmail"), &g_adminBootstrapEmail);
+    locator.RegisterService(
+        gnus::hash::Fnv1a("AdminBootstrapPassword"), &g_adminBootstrapPassword);
+
+    // P-05: consumed — clear both from the environment before any plugin
+    // initialization or child-process spawn can inherit them.
+    genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL");
+    genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD");
+
+    if (g_deploymentMode == DeploymentMode::Production &&
+        (g_adminBootstrapEmail.empty() || g_adminBootstrapPassword.empty()))
+    {
+        SPDLOG_INFO("Production bootstrap requires GENIUS_ADMIN_EMAIL and "
+                     "GENIUS_ADMIN_PASSWORD to create the initial administrator — "
+                     "no administrator will be created this boot.");
+    }
 }
 
 std::string ReadFile(const std::string& path)
@@ -607,6 +658,11 @@ int main(int argc, char* argv[])
     serviceLocator.RegisterService(gnus::hash::Fnv1a("PluginManager"), &pluginManager);
     serviceLocator.RegisterService(gnus::hash::Fnv1a("JwtSecret"), &g_jwtSecret);
     serviceLocator.RegisterService(gnus::hash::Fnv1a("DeploymentMode"), &g_deploymentMode);
+
+    // P-05: consume the production bootstrap credentials from the
+    // environment and clear them BEFORE any plugin initialization or
+    // child-process spawn — the identity plugin reads them from the locator.
+    ConsumeAdminBootstrapSecrets(serviceLocator);
 
     // Create and register the RocksDB storage engine (owned here, self-contained
     // in the scaffold). Registered under Fnv1a("StorageEngine") for domain plugins

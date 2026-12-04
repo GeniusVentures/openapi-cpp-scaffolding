@@ -14,6 +14,7 @@
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
+#include "base/DeploymentMode.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "nlohmann/json.hpp"
@@ -1483,16 +1484,247 @@ static std::string roles_delete(const RequestContext& ctx, const std::string& /*
 }
 
 // ============================================================================
-// init_identity_overrides — called from generated Initialize()
+// Deployment-mode-gated seeds + secure production bootstrap (D-03)
 // ============================================================================
 
-void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
-{
-    s_storage = locator.GetService<IStorageEngine>(Fnv1a("StorageEngine"));
-    auto* s = locator.GetService<std::string>(Fnv1a("JwtSecret"));
-    if (s) s_jwtSecret = *s;
-    if (!s_storage) return;
+/// Bootstrap completion marker key segments (P-05): the marker at
+/// identity/bootstrap/completed is written IN THE SAME WriteBatch as the
+/// administrator account, so deleting or renaming the admin and restarting
+/// with the bootstrap credentials still supplied can never recreate it. The
+/// marker — not email absence — is the completion gate.
+static constexpr const char* kBootstrapMarkerEntity = "bootstrap";
+static constexpr const char* kBootstrapMarkerId     = "completed";
 
+/**
+ * @brief      Build the authoritative canonical admin role row (P-02)
+ *
+ * The one identity/roles record shape every writer uses: the dev/test seed
+ * and the production bootstrap write the same row when absent, so a freshly
+ * bootstrapped administrator resolves live permissions exactly like a
+ * seeded one.
+ *
+ * @return     The canonical admin role document
+ */
+static json CanonicalAdminRoleRow()
+{
+    json r;
+    r["id"]              = kAdminRoleId;
+    r["name"]            = kAdminRoleName;
+    r["permissions"]     = json::array({kAdminWildcardPermission});
+    r["tenant_id"]       = kRoleDefaultTenantId;
+    r["organization_id"] = kRoleDefaultOrganizationId;
+    r["created_at"]      = kRoleDefaultTimestamp;
+    r["updated_at"]      = kRoleDefaultTimestamp;
+    r["scope"]           = kRoleDefaultScope;
+    return r;
+}
+
+/**
+ * @brief      Validate a stored canonical admin role row before relying on it
+ *
+ * A row that does not parse, or that is missing any field the live
+ * consumers (roles list, assignment resolution, permission flattening) and
+ * the generated Dart client require, is corrupt: the caller fails the
+ * bootstrap loudly rather than overwriting an existing role (P-02).
+ *
+ * @param      stored  Raw stored role document
+ * @return     true when the row parses with every required field present
+ */
+static bool CanonicalRoleRowIsValid(const std::string& stored)
+{
+    try
+    {
+        json r = json::parse(stored);
+        return r.is_object() && r.contains("id") && r.contains("name") &&
+               r.contains("permissions") && r.at("permissions").is_array() &&
+               r.contains("tenant_id") && r.contains("organization_id") &&
+               r.contains("created_at") && r.contains("updated_at") &&
+               r.contains("scope");
+    }
+    catch (const json::exception&)
+    {
+        return false;
+    }
+}
+
+/**
+ * @brief      Stamp the shared administrator credential/authorization fields
+ *
+ * One home for the record shape every password-capable writer in this file
+ * produces: password material from a server-side hash, the wildcard admin
+ * role assignment, active status, default tenancy. Neither the hash value
+ * nor anything derived from it is ever logged.
+ *
+ * @param      u     User document to stamp (id/email/display_name already set)
+ * @param      hash  Server-side password hash for the account
+ */
+static void StampAdminCredential(json& u, const PasswordHash& hash)
+{
+    u["role"]                = "admin";
+    u["roles"]                = DefaultAdminRoles();
+    u["status"]              = kUserStatusActive;
+    u["tenant_id"]           = kRoleDefaultTenantId;
+    u["organization_id"]      = kRoleDefaultOrganizationId;
+    u["password_hash"]       = HexEncode(std::string(hash.hash.begin(), hash.hash.end()));
+    u["password_salt"]        = HexEncode(std::string(hash.salt.begin(), hash.salt.end()));
+    u["password_iterations"] = hash.iterations;
+}
+
+/**
+ * @brief      One-time secure production administrator bootstrap (D-03/P-02/P-05)
+ *
+ * Runs ONLY in production mode; no fixture credentials are ever created
+ * there. The administrator comes exclusively from the bootstrap credentials
+ * the server entry point consumed from the environment and registered in
+ * the locator — this path never reads the environment itself (B-C i).
+ * Completion is gated by a marker key written atomically WITH the account,
+ * so a restart after deletion cannot recreate a removed administrator, and
+ * the canonical admin role row is written in the same transaction when
+ * absent (production skips the dev/test seed, so without it the fresh admin
+ * could never resolve live permissions).
+ *
+ * @param      locator  Service locator carrying the bootstrap credentials
+ */
+static void BootstrapProductionAdministrator(IServiceLocator& locator)
+{
+    // P-05 completion gate: the marker (not email absence) decides. Fail
+    // closed on an unreadable state — no partial writes.
+    auto markerKey = KeyBuilder::Build("identity", kBootstrapMarkerEntity, kBootstrapMarkerId);
+    if (!markerKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap completion marker key");
+        return;
+    }
+    std::string markerValue;
+    const ReadResult markerProbe = s_storage->TryGet(markerKey.value(), markerValue);
+    if (markerProbe == ReadResult::Found)
+    {
+        return;
+    }
+    if (markerProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Bootstrap completion marker unreadable — skipping administrator bootstrap");
+        return;
+    }
+
+    // Credentials come from the locator only (B-C i): the server entry
+    // point consumed the environment and cleared it before plugin init. The
+    // entry point already logged the one informational line when they are
+    // absent, so the no-credentials case stays silent here.
+    auto* bootstrapEmail    = locator.GetService<std::string>(Fnv1a("AdminBootstrapEmail"));
+    auto* bootstrapPassword = locator.GetService<std::string>(Fnv1a("AdminBootstrapPassword"));
+    if (bootstrapEmail == nullptr || bootstrapPassword == nullptr ||
+        bootstrapEmail->empty() || bootstrapPassword->empty())
+    {
+        return;
+    }
+
+    // A user already at the bootstrap email without the marker (the
+    // marker-lost case): name the conflict and skip — never overwrite.
+    auto emailKey = EmailIndexKey(*bootstrapEmail);
+    if (!emailKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap email index key");
+        return;
+    }
+    std::string existingId;
+    const ReadResult emailProbe = s_storage->TryGet(emailKey.value(), existingId);
+    if (emailProbe == ReadResult::Found)
+    {
+        SPDLOG_ERROR("Bootstrap skipped: a user already exists at the bootstrap email");
+        return;
+    }
+    if (emailProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Bootstrap email index unreadable — skipping administrator bootstrap");
+        return;
+    }
+
+    // P-02: the authoritative canonical admin role row must exist for the
+    // fresh administrator to resolve live permissions. Validate an existing
+    // row before relying on it; never overwrite one.
+    auto roleKey = KeyBuilder::Build("identity", "roles", kAdminRoleId);
+    if (!roleKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the canonical admin role key");
+        return;
+    }
+    bool writeRoleRow = false;
+    std::string storedRole;
+    const ReadResult roleProbe = s_storage->TryGet(roleKey.value(), storedRole);
+    if (roleProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Canonical admin role row unreadable — skipping administrator bootstrap");
+        return;
+    }
+    if (roleProbe == ReadResult::Found)
+    {
+        if (!CanonicalRoleRowIsValid(storedRole))
+        {
+            SPDLOG_ERROR("Canonical admin role row is corrupt — skipping administrator bootstrap");
+            return;
+        }
+    }
+    else
+    {
+        writeRoleRow = true;
+    }
+
+    // Server-side hash — this seed path is the only password-capable writer.
+    const PasswordHash hash = HashPassword(*bootstrapPassword);
+    if (hash.salt.empty())
+    {
+        SPDLOG_ERROR("Failed to hash the bootstrap password — skipping administrator bootstrap");
+        return;
+    }
+    json u;
+    u["id"]           = GenerateUserUuid();
+    u["email"]        = *bootstrapEmail;
+    u["display_name"] = *bootstrapEmail;
+    StampAdminCredential(u, hash);
+    u["created_at"] = GetCurrentTimestamp();
+    u["updated_at"] = GetCurrentTimestamp();
+    auto userKey = KeyBuilder::Build("identity", "users", u["id"].get<std::string>());
+    if (!userKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap user key");
+        return;
+    }
+
+    // ONE atomic transaction (P-02 + P-05): account + email index + (role
+    // row when absent) + completion marker succeed or fail together. A
+    // false batch result leaves all of them absent.
+    std::vector<std::pair<std::string, std::string>> puts{
+        {userKey.value(), u.dump()},
+        {emailKey.value(), u["id"].get<std::string>()},
+        {markerKey.value(), GetCurrentTimestamp()}};
+    if (writeRoleRow)
+    {
+        puts.emplace_back(roleKey.value(), CanonicalAdminRoleRow().dump());
+    }
+    if (!s_storage->WriteBatch(puts, {}))
+    {
+        SPDLOG_ERROR("Failed to bootstrap administrator account");
+        return;
+    }
+    SPDLOG_INFO("Bootstrapped administrator account");
+    if (writeRoleRow)
+    {
+        SPDLOG_INFO("Bootstrapped canonical admin role");
+    }
+}
+
+/**
+ * @brief      Seed the dev/test identity fixtures (D-03)
+ *
+ * Runs ONLY in Development/Test mode — the explicit authorization for
+ * fixture credentials. Production never calls this: it creates no known
+ * credentials (the administrator comes exclusively from the secure
+ * bootstrap). Every write's result is checked and no log line carries a
+ * credential value or a credential-bearing identifier.
+ */
+static void SeedDevelopmentFixtures()
+{
     // Seed admin if DB empty
     if (s_storage->Scan(KeyBuilder::MakePrefix("identity", "users")).empty())
     {
@@ -1500,23 +1732,33 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         if (!hr.salt.empty())
         {
             json u; u["id"]="admin-00000000000000000000000000000001"; u["email"]="admin";
-            u["display_name"]="Admin"; u["tenant_id"]="default"; u["organization_id"]="default";
-            u["role"]="admin"; u["roles"]=DefaultAdminRoles(); u["status"]="active"; u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
-            u["password_hash"]=HexEncode(std::string(hr.hash.begin(),hr.hash.end()));
-            u["password_salt"]=HexEncode(std::string(hr.salt.begin(),hr.salt.end()));
-            u["password_iterations"]=hr.iterations;
+            u["display_name"]="Admin";
+            StampAdminCredential(u, hr);
+            u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
             auto uk = KeyBuilder::Build("identity","users",u["id"].get<std::string>());
             auto ek = KeyBuilder::Build("identity","users_by_email","admin");
             if (uk.has_value() && ek.has_value())
             {
-                s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{});
-                SPDLOG_INFO("Seeded admin user (email: admin, password: admin)");
+                if (s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{}))
+                {
+                    SPDLOG_INFO("Seeded admin user (email: {})", u["email"].get<std::string>());
+                }
+                else
+                {
+                    SPDLOG_ERROR("Failed to seed the admin user fixture");
+                }
             }
         }
     }
 
-    // Seed touch-pos PIN quick-login user if absent (dev PIN 0000). Seeded
-    // independently of the empty-DB check so existing dev databases get it too.
+    // Seed touch-pos PIN quick-login user if absent. Seeded independently of
+    // the empty-DB check so existing dev databases get it too.
+    //
+    // Phase 25 SCAF-01 handoff (owner directive): this fixture's PHYSICAL
+    // RELOCATION to its owning product module is Phase 25's scoped work —
+    // do not front-run it here. This phase's deliverable is the mode gate
+    // (dev/test only) and the never-log rule; the fixture stays in the
+    // scaffold until the touch-pos setup applier receives it.
     {
         std::string existingPinUser;
         auto pk = KeyBuilder::Build("identity", "users_by_email", "pin_user_0000@touchpos.local");
@@ -1526,17 +1768,24 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
             if (!hr.salt.empty())
             {
                 json u; u["id"]=GenerateUserUuid(); u["email"]="pin_user_0000@touchpos.local";
-                u["display_name"]="Pin User"; u["tenant_id"]="default"; u["organization_id"]="default";
-                u["role"]="admin"; u["roles"]=DefaultAdminRoles(); u["status"]="active"; u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
-                u["password_hash"]=HexEncode(std::string(hr.hash.begin(),hr.hash.end()));
-                u["password_salt"]=HexEncode(std::string(hr.salt.begin(),hr.salt.end()));
-                u["password_iterations"]=hr.iterations;
+                u["display_name"]="Pin User";
+                StampAdminCredential(u, hr);
+                u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
                 auto uk = KeyBuilder::Build("identity","users",u["id"].get<std::string>());
                 auto ek = KeyBuilder::Build("identity","users_by_email","pin_user_0000@touchpos.local");
                 if (uk.has_value() && ek.has_value())
                 {
-                    s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{});
-                    SPDLOG_INFO("Seeded touch-pos PIN user (email: pin_user_0000@touchpos.local, PIN: 0000)");
+                    if (s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{}))
+                    {
+                        // The fixture's EMAIL CONTAINS the PIN value, so
+                        // logging it would leak the credential (P-05) —
+                        // identifiers only, never the email or the PIN.
+                        SPDLOG_INFO("Seeded touch-pos PIN user (dev/test fixture)");
+                    }
+                    else
+                    {
+                        SPDLOG_ERROR("Failed to seed the touch-pos PIN user fixture");
+                    }
                 }
             }
         }
@@ -1555,16 +1804,45 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         if (rk.has_value() && !s_storage->Get(rk.value(), existingRole) &&
             s_storage->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty())
         {
-            json r; r["id"]=kAdminRoleId; r["name"]=kAdminRoleName;
-            r["permissions"]=json::array({kAdminWildcardPermission});
-            r["tenant_id"]="default"; r["organization_id"]="default";
-            r["created_at"]="2026-01-01T00:00:00Z"; r["updated_at"]="2026-01-01T00:00:00Z";
-            r["scope"]="tenant";
-            if (s_storage->Put(rk.value(), r.dump()))
+            if (s_storage->Put(rk.value(), CanonicalAdminRoleRow().dump()))
             {
                 SPDLOG_INFO("Seeded admin role (id: {}, scope: tenant, permission: *:*)", kAdminRoleId);
             }
+            else
+            {
+                SPDLOG_ERROR("Failed to seed the canonical admin role");
+            }
         }
+    }
+}
+
+// ============================================================================
+// init_identity_overrides — called from generated Initialize()
+// ============================================================================
+
+void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
+{
+    s_storage = locator.GetService<IStorageEngine>(Fnv1a("StorageEngine"));
+    auto* s = locator.GetService<std::string>(Fnv1a("JwtSecret"));
+    if (s) s_jwtSecret = *s;
+    if (!s_storage) return;
+
+    // D-03: deployment mode is resolved from the locator exactly like the
+    // JWT secret — never from the environment here. An absent service means
+    // Production (fail-safe: the seed path never authorizes itself).
+    DeploymentMode mode = DeploymentMode::Production;
+    if (auto* registeredMode = locator.GetService<DeploymentMode>(Fnv1a("DeploymentMode")))
+    {
+        mode = *registeredMode;
+    }
+
+    if (mode == DeploymentMode::Production)
+    {
+        BootstrapProductionAdministrator(locator);
+    }
+    else
+    {
+        SeedDevelopmentFixtures();
     }
 
     pm->RegisterHandler("POST", "/api/v1/auth/login",    "auth_login",         auth_login,         "Identity", kOverrideHandlerPriority);
