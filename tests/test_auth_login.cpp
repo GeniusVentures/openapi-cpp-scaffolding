@@ -41,6 +41,62 @@ using namespace gnus::hash;
 namespace fs = std::filesystem;
 
 // ============================================================================
+// 23.2-05 InfraGates substrate — BOTH infrastructure plugins reach this
+// fixture through their registration entry points (Initialize). Each
+// plugin .cpp is compiled into its OWN plugin-named namespace: the two
+// files each define file-scope statics under the same names (g_storage,
+// g_config, ...) so they cannot share one scope. The dlopen C-ABI entry
+// point (EXPORT_PLUGIN's extern "C" CreatePlugin) cannot exist twice in
+// one binary — this test never dlopens the plugins, so each include maps
+// the export to a plain uniquely-named function; Initialize is the entry
+// point the fixture actually drives. Their support classes are
+// pre-included at GLOBAL scope so the plugin code binds to the SAME
+// types the separately compiled support TUs define (tests/CMakeLists.txt
+// adds those TUs to this target).
+// ============================================================================
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
+
+#include <spdlog/spdlog.h>
+
+// Guard-set at GLOBAL scope BEFORE the plugin includes below (their
+// in-namespace include of this header must be a no-op, or the header's
+// real EXPORT_PLUGIN would clobber the test override mid-include).
+#include "singleton/PluginRegistration.hpp"
+#include "archive/S3Client.hpp"
+#include "archive/StreamingWorker.hpp"
+#include "tunnel/BinaryDiscovery.hpp"
+#include "tunnel/CloudflareClient.hpp"
+#include "tunnel/SubprocessManager.hpp"
+
+#undef EXPORT_PLUGIN
+#define EXPORT_PLUGIN(ClassName) \
+    IPlugin* TestCreate_##ClassName() { return new ClassName(); }
+namespace archive_plugin_test
+{
+#include "archive/archive_plugin.cpp"
+} // namespace archive_plugin_test
+
+namespace tunnel_plugin_test
+{
+#include "tunnel/tunnel_plugin.cpp"
+} // namespace tunnel_plugin_test
+#undef EXPORT_PLUGIN
+
+/// The plugin classes, for the fixture's registration helper.
+using ArchivePlugin = archive_plugin_test::ArchivePlugin;
+using TunnelPlugin = tunnel_plugin_test::TunnelPlugin;
+
+// ============================================================================
 // Stub handler — mimics auto-generated at priority 100
 // ============================================================================
 
@@ -287,6 +343,99 @@ protected:
 
     /// The caller context the middleware would build from an access token:
     /// userId + sessionId (plus every claim ValidateJwtToken extracts).
+    /// PutLiveRole with an explicit scope and organization (23.2-05): the
+    /// assignment gate reads the LIVE record's scope, so the gate fixtures
+    /// must pin scope/organization per case instead of relying on the
+    /// default "tenant"/"default" stamp.
+    void PutLiveRoleScoped(const std::string& roleId,
+                           const std::vector<std::string>& permissions,
+                           const std::string& scope,
+                           const std::string& organizationId)
+    {
+        json role;
+        role["id"]              = roleId;
+        role["name"]            = "role-" + roleId;
+        role["permissions"]     = permissions;
+        role["tenant_id"]       = "default";
+        role["organization_id"] = organizationId;
+        role["created_at"]      = "2026-01-01T00:00:00Z";
+        role["updated_at"]      = "2026-01-01T00:00:00Z";
+        role["scope"]           = scope;
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), role.dump()));
+    }
+
+    /// Seed a CALLER user record plus its live role row and point m_ctx at
+    /// it (23.2-05): the assignment gate resolves the caller's OWN live
+    /// roles for provenance (B-G), so positive-control callers must be
+    /// establishable. The test still sets m_ctx.permissions itself (the
+    /// route grants plus every delegated permission — the ceiling reads
+    /// the flattened claim, the provenance reads these live rows).
+    void SeedCaller(const std::string& callerId,
+                    const std::string& organizationId,
+                    const std::string& callerRoleId,
+                    const std::vector<std::string>& callerPermissions,
+                    const std::string& callerScope)
+    {
+        PutLiveRoleScoped(callerRoleId, callerPermissions, callerScope, organizationId);
+        json user;
+        user["id"]              = callerId;
+        user["email"]           = callerId + "@caller.test";
+        user["display_name"]    = callerId;
+        user["tenant_id"]       = "default";
+        user["organization_id"] = organizationId;
+        user["status"]          = "active";
+        json embedded;
+        embedded["id"]          = callerRoleId;
+        embedded["name"]        = "role-" + callerRoleId;
+        embedded["permissions"] = callerPermissions;
+        user["roles"]           = json::array({embedded});
+        user["role_ids"]        = json::array({callerRoleId});
+        user["created_at"]      = "2026-01-01T00:00:00Z";
+        user["updated_at"]      = "2026-01-01T00:00:00Z";
+        auto key = KeyBuilder::Build("identity", "users", callerId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), user.dump()));
+        m_ctx.userId         = callerId;
+        m_ctx.organizationId = organizationId;
+    }
+
+    /// 23.2-05 InfraGates: register BOTH infrastructure plugins on the
+    /// fixture's PluginManager through their real registration entry
+    /// points (Initialize) with the locator carrying the storage engine —
+    /// their admin routes then dispatch through m_pm.Route exactly as the
+    /// server dispatches them.
+    void InitInfrastructurePlugins()
+    {
+        auto archive = std::make_shared<ArchivePlugin>();
+        m_pm.RegisterPlugin(archive, archive_plugin_test::kArchivePluginPriority,
+            {"/api/v1/admin/archive/configure",
+             "/api/v1/admin/archive/status",
+             "/api/v1/admin/archive/pause",
+             "/api/v1/admin/archive/resume",
+             "/api/v1/admin/archive/test"});
+        ASSERT_TRUE(archive->Initialize(m_locator));
+
+        auto tunnel = std::make_shared<TunnelPlugin>();
+        m_pm.RegisterPlugin(tunnel, tunnel_plugin_test::kTunnelPluginPriority,
+            {"/api/v1/admin/tunnel/configure",
+             "/api/v1/admin/tunnel/status",
+             "/api/v1/admin/tunnel/start",
+             "/api/v1/admin/tunnel/stop",
+             "/api/v1/admin/tunnel/restart",
+             "/api/v1/admin/tunnel/logs",
+             "/api/v1/admin/tunnel/setup"});
+        ASSERT_TRUE(tunnel->Initialize(m_locator));
+    }
+
+    /// The normalized login-index key for an email (the A-20 one-home key
+    /// — the same representation production writers and login use).
+    static std::string TestEmailIndexKey(const std::string& email)
+    {
+        return KeyBuilder::Build("identity", "users_by_email", email).value();
+    }
+
     RequestContext CtxFromAccessToken(const std::string& accessToken)
     {
         RequestContext ctx;
@@ -3438,4 +3587,555 @@ TEST_F(AuthLoginTest, RealHandler_Containment_CorruptSessionRecordDeniedNotCrash
         CtxFromAccessToken(login.at("access_token").get<std::string>());
     EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
         << "a corrupt session record must deny, never crash";
+}
+
+// ============================================================================
+// 23.2-05 — AssignmentGate: the ONE role-assignment authority gate
+// (A-02/A-03, P-01). Every case dispatches through m_pm.Route against the
+// real handlers on fresh RocksDB; negative cases override m_ctx.permissions
+// to model narrow callers and prove the denial leaves the user record and
+// the email index byte-identical (B-G: no partial write).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_UsersWriteOnlyCannotSelfPromote)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Fixture setup as the wildcard admin: a stored role carrying a
+    // permission the narrow caller will NOT hold (A-02's escalation path).
+    json roleBody;
+    roleBody["name"]        = "powerful-role";
+    roleBody["permissions"] = json::array({"identity:roles:write"});
+    roleBody["scope"]       = "tenant";
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", roleBody.dump()));
+    ASSERT_FALSE(created.contains("error")) << created.dump();
+    const std::string powerfulRoleId = created.value("id", std::string());
+    ASSERT_FALSE(powerfulRoleId.empty()) << created.dump();
+
+    // The narrow caller: users-write ONLY.
+    m_ctx.permissions = {"identity:users:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey(kTestEmail);
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    json body;
+    body["role_ids"] = json::array({powerfulRoleId});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    // The denial left NO partial write: record and login index
+    // byte-identical to their pre-request snapshots.
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_CrossTenantRoleBindDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A role row of ANOTHER tenant, carrying exactly the permissions the
+    // caller holds — only the tenant-ownership rule can deny (P-01).
+    json foreignRole;
+    foreignRole["id"]              = "foreigntenantrole00000000000001";
+    foreignRole["name"]            = "foreign-role";
+    foreignRole["permissions"]      = json::array({"identity:users:write", "identity:roles:write"});
+    foreignRole["tenant_id"]       = "other-tenant";
+    foreignRole["organization_id"]  = "";
+    foreignRole["scope"]            = "tenant";
+    const auto roleKey = KeyBuilder::Build("identity", "roles", "foreigntenantrole00000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Put(roleKey.value(), foreignRole.dump()));
+
+    m_ctx.permissions = {"identity:users:write", "identity:roles:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({"foreigntenantrole00000000000001"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "a denied foreign-tenant bind must not touch the user record";
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_EmptyOrganizationOnOrgScopedGrantDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // An organization-scoped role carrying an EMPTY organization id: the
+    // grant's organization provenance cannot be established (B-G's
+    // scope-validation rule — deny, never grant at an assumed org).
+    PutLiveRoleScoped("orgscope-noorg-role", {"identity:users:write"},
+                      "organization", "");
+
+    m_ctx.permissions = {"identity:users:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({"orgscope-noorg-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_WildcardCallerCanAssign)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Positive control (A-03: the seeded wildcard admin is unaffected): the
+    // same role shape the escalation case uses, assigned by the wildcard
+    // caller, succeeds.
+    json roleBody;
+    roleBody["name"]        = "wildcard-assignable";
+    roleBody["permissions"] = json::array({"identity:roles:write"});
+    roleBody["scope"]       = "tenant";
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", roleBody.dump()));
+    ASSERT_FALSE(created.contains("error")) << created.dump();
+    const std::string roleId = created.value("id", std::string());
+    ASSERT_FALSE(roleId.empty()) << created.dump();
+
+    json body;
+    body["role_ids"] = json::array({roleId});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    ASSERT_TRUE(data.at("roles").is_array()) << response;
+    ASSERT_FALSE(data.at("roles").empty()) << response;
+    EXPECT_EQ(roleId, data.at("roles").at(0).value("id", std::string())) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SameTenantDifferentOrganizationDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01 organization rule: a role of the SAME tenant but another
+    // organization, carrying only permissions the caller holds.
+    PutLiveRoleScoped("crossorg-role", {"identity:users:write"}, "tenant", "org-b");
+    m_ctx.permissions    = {"identity:users:write"};
+    m_ctx.organizationId = "org-a";
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey(kTestEmail);
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    json body;
+    body["role_ids"] = json::array({"crossorg-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_CrossTenantTargetKeepsNotFoundEnvelope)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The user row moves to another tenant, then the admin PATCHes it: the
+    // established cross-tenant contract answers NOT_FOUND — the gated path
+    // introduces no new cross-tenant oracle (B-G: never both envelopes).
+    OverwriteUserField("user-test-001", "tenant_id", "other-tenant");
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({kAdminRoleIdSeed});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("NOT_FOUND", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("Entity not found",
+              data.at("error").at("message").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SecondClaimOnSameEmailRejected)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // S-05 pin (B-J d): the login index is the uniqueness constraint — a
+    // second create claiming the same email answers the EXISTING CONFLICT
+    // envelope, and the first account is untouched.
+    json firstBody;
+    firstBody["email"]        = "dup@test.com";
+    firstBody["display_name"] = "Dup One";
+    const auto first =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", firstBody.dump()));
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const std::string firstId = first.value("id", std::string());
+    ASSERT_FALSE(firstId.empty()) << first.dump();
+
+    const auto userKey = KeyBuilder::Build("identity", "users", firstId);
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey("dup@test.com");
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    const auto second =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", firstBody.dump()));
+    ASSERT_TRUE(second.contains("error")) << second.dump();
+    EXPECT_EQ("CONFLICT", second.at("error").at("code").get<std::string>()) << second.dump();
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "the first user record must be untouched by the rejected claim";
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter)
+        << "the login index must still resolve to the FIRST account";
+}
+
+// ============================================================================
+// 23.2-05 — RolesCeiling: the delegation ceiling over the roles writers
+// (A-03, P-01) — every grant is bounded by what the caller holds, the
+// POST-PATCH effective role is what is evaluated, and the canonical admin
+// role is spelling-proof.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CeilingBlocksUnheldPermissionGrant)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A narrow role writer (roles:write only) submits roles_create whose
+    // permission array includes a permission it does NOT hold.
+    m_ctx.permissions = {"identity:roles:write"};
+
+    const auto scanBefore =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+
+    json body;
+    body["name"]        = "over-grant";
+    body["scope"]       = "tenant";
+    body["permissions"] = json::array({"identity:users:write"});
+    const std::string response = m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    // No role row was written (Pitfall 5: the ceiling denies the GRANT,
+    // not just the delta).
+    const auto scanAfter =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size())
+        << "a refused roles_create must not leave a role row behind";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CanonicalAdminRoleDeleteRejectedIncludingHyphenatedVariant)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A-03: the hyphenated spelling maps to the SAME storage key after
+    // KeyBuilder::StripHyphens — the normalized protection must reject it
+    // exactly like the raw form.
+    const std::string hyphenated = "adminrole-00000000-00000000-0000001";
+    ASSERT_EQ(kAdminRoleIdSeed, KeyBuilder::StripHyphens(hyphenated))
+        << "precondition: the variant normalizes to the canonical id";
+
+    const std::string rawUrl = std::string("/api/v1/roles/") + kAdminRoleIdSeed;
+    const auto rawResponse   = json::parse(m_pm.Route(m_ctx, "DELETE", rawUrl, ""));
+    ASSERT_TRUE(rawResponse.contains("error")) << rawResponse.dump();
+    EXPECT_EQ("CONFLICT", rawResponse.at("error").at("code").get<std::string>())
+        << rawResponse.dump();
+
+    const std::string hyphenUrl = "/api/v1/roles/" + hyphenated;
+    const auto hyphenResponse   = json::parse(m_pm.Route(m_ctx, "DELETE", hyphenUrl, ""));
+    ASSERT_TRUE(hyphenResponse.contains("error")) << hyphenResponse.dump();
+    EXPECT_EQ("CONFLICT", hyphenResponse.at("error").at("code").get<std::string>())
+        << hyphenResponse.dump();
+
+    // The admin role survives both attempts.
+    const auto key = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    std::string stored;
+    ASSERT_TRUE(key.has_value());
+    EXPECT_TRUE(m_engine->Get(key.value(), stored));
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CanonicalAdminRoleUpdateRejectedHyphenated)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string hyphenated = "adminrole-00000000-00000000-0000001";
+    ASSERT_EQ(kAdminRoleIdSeed, KeyBuilder::StripHyphens(hyphenated));
+
+    json body;
+    body["name"] = "hijacked";
+
+    const std::string hyphenUrl = "/api/v1/roles/" + hyphenated;
+    const auto hyphenResponse =
+        json::parse(m_pm.Route(m_ctx, "PATCH", hyphenUrl, body.dump()));
+    ASSERT_TRUE(hyphenResponse.contains("error")) << hyphenResponse.dump();
+    EXPECT_EQ("CONFLICT", hyphenResponse.at("error").at("code").get<std::string>())
+        << hyphenResponse.dump();
+
+    const std::string rawUrl = std::string("/api/v1/roles/") + kAdminRoleIdSeed;
+    const auto rawResponse =
+        json::parse(m_pm.Route(m_ctx, "PATCH", rawUrl, body.dump()));
+    ASSERT_TRUE(rawResponse.contains("error")) << rawResponse.dump();
+    EXPECT_EQ("CONFLICT", rawResponse.at("error").at("code").get<std::string>())
+        << rawResponse.dump();
+
+    // The admin role row is untouched — name unchanged.
+    const auto key = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    std::string stored;
+    ASSERT_TRUE(key.has_value());
+    ASSERT_TRUE(m_engine->Get(key.value(), stored));
+    const auto storedJson = json::parse(stored);
+    EXPECT_NE("hijacked", storedJson.value("name", std::string())) << stored;
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_NarrowRoleWriterOwnRoleEditSucceeds)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Pitfall 5 positive control: a narrow role writer holding
+    // identity:roles:write AND every permission the role carries, same
+    // organization, supported scope covered by its own live scope — the
+    // edit succeeds (the gate does not over-deny legitimate work).
+    SeedCaller("caller-edit-001", "org-a", "caller-edit-role",
+               {"identity:roles:write", "identity:users:read"}, "tenant");
+    m_ctx.permissions = {"identity:roles:write", "identity:users:read"};
+    PutLiveRoleScoped("target-edit-role", {"identity:users:read"},
+                      "organization", "org-a");
+
+    json body;
+    body["name"] = "renamed-in-scope";
+    const std::string response =
+        m_pm.Route(m_ctx, "PATCH", "/api/v1/roles/target-edit-role", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    EXPECT_EQ("renamed-in-scope", data.value("name", std::string())) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_ScopeOnlyExpansionDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01: a location-scoped caller holding every role permission submits
+    // roles_update changing ONLY the scope (location -> organization; zero
+    // permission delta). The POST-PATCH effective role is evaluated and
+    // the expansion is denied.
+    SeedCaller("caller-loc-001", "default", "caller-loc-role",
+               {"identity:roles:write", "identity:users:read"}, "location");
+    m_ctx.permissions = {"identity:roles:write", "identity:users:read"};
+    PutLiveRoleScoped("target-loc-role", {"identity:users:read"},
+                      "location", "default");
+
+    const auto roleKey = KeyBuilder::Build("identity", "roles", "target-loc-role");
+    ASSERT_TRUE(roleKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(roleKey.value(), recordBefore));
+
+    json body;
+    body["scope"] = "organization";
+    const std::string response =
+        m_pm.Route(m_ctx, "PATCH", "/api/v1/roles/target-loc-role", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(roleKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "the denied scope expansion must leave the role row byte-identical";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_UnsupportedScopeValueDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // B-G scope establishment: a role whose effective scope is not in the
+    // contract vocabulary {tenant, organization, location} cannot be
+    // established -> deny, with no row written.
+    m_ctx.permissions = {"identity:roles:write"};
+
+    const auto scanBefore =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+
+    json createBody;
+    createBody["name"]        = "galaxy-scope";
+    createBody["scope"]       = "galaxy";
+    createBody["permissions"] = json::array({"identity:roles:read"});
+    const std::string createResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/roles", createBody.dump());
+    const auto createData = json::parse(createResponse);
+    ASSERT_TRUE(createData.contains("error")) << createResponse;
+    EXPECT_EQ("FORBIDDEN", createData.at("error").at("code").get<std::string>())
+        << createResponse;
+
+    const auto scanAfter =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size())
+        << "no role row may be written for an unestablishable scope";
+
+    // The ABSENT scope is equally unestablishable on update: a stored row
+    // with no scope key cannot be edited into shape by a narrow caller.
+    json scopeless;
+    scopeless["id"]              = "scopelessrole0000000000000001";
+    scopeless["name"]            = "scopeless";
+    scopeless["permissions"]     = json::array({"identity:roles:read"});
+    scopeless["tenant_id"]       = "default";
+    scopeless["organization_id"]  = "";
+    const auto scopelessKey =
+        KeyBuilder::Build("identity", "roles", "scopelessrole0000000000000001");
+    ASSERT_TRUE(scopelessKey.has_value());
+    const std::string scopelessBefore = scopeless.dump();
+    ASSERT_TRUE(m_engine->Put(scopelessKey.value(), scopelessBefore));
+
+    json updateBody;
+    updateBody["permissions"] = json::array({"identity:roles:read"});
+    const std::string updateResponse = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/roles/scopelessrole0000000000000001", updateBody.dump());
+    const auto updateData = json::parse(updateResponse);
+    ASSERT_TRUE(updateData.contains("error")) << updateResponse;
+    EXPECT_EQ("FORBIDDEN", updateData.at("error").at("code").get<std::string>())
+        << updateResponse;
+
+    std::string scopelessAfter;
+    ASSERT_TRUE(m_engine->Get(scopelessKey.value(), scopelessAfter));
+    EXPECT_EQ(scopelessBefore, scopelessAfter)
+        << "the scope-less role row must be byte-identical after the denial";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_InScopePositiveControlSucceeds)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01 positive control: an organization-scoped caller of org-a
+    // assigns an organization-scoped role of the SAME organization whose
+    // permissions it holds — the gate does not over-deny in-scope work.
+    SeedCaller("caller-inscope-001", "org-a", "caller-inscope-role",
+               {"identity:users:write", "identity:users:read"}, "organization");
+    m_ctx.permissions = {"identity:users:write", "identity:users:read"};
+    PutLiveRoleScoped("target-inscope-role", {"identity:users:read"},
+                      "organization", "org-a");
+
+    json body;
+    body["role_ids"] = json::array({"target-inscope-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    ASSERT_TRUE(data.at("roles").is_array() && !data.at("roles").empty())
+        << response;
+    EXPECT_EQ("target-inscope-role",
+              data.at("roles").at(0).value("id", std::string())) << response;
+}
+
+// ============================================================================
+// 23.2-05 — InfraGates (A-06): archive and tunnel admin routes demand
+// infrastructure authority. One negative + one positive-control dispatch
+// test per plugin, through m_pm.Route with the plugins registered via
+// their real Initialize entry points (the fixture substrate above).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_TunnelAdminDeniedWithoutTunnelPermission)
+{
+    InitInfrastructurePlugins();
+
+    // A narrow caller with no infrastructure grant — the mutating
+    // configure route must answer the FORBIDDEN envelope.
+    m_ctx.permissions = {"identity:users:read"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/tunnel/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_TunnelAdminProceedsWithTunnelWritePermission)
+{
+    InitInfrastructurePlugins();
+
+    // Positive control: the same route with the tunnel write grant
+    // PROCEEDS PAST THE GATE — the empty body's deeper validation error is
+    // the proof the gate passed.
+    m_ctx.permissions = {"infrastructure:tunnel:write"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/tunnel/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_NE("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminDeniedWithoutArchivePermission)
+{
+    InitInfrastructurePlugins();
+
+    m_ctx.permissions = {"identity:users:read"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/archive/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminProceedsWithArchiveWritePermission)
+{
+    InitInfrastructurePlugins();
+
+    m_ctx.permissions = {"infrastructure:archive:write"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/archive/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_NE("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
 }

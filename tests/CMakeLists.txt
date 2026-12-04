@@ -65,20 +65,35 @@ add_test(NAME test_auth COMMAND test_auth)
 # Auth login handler integration tests (login, logout, me, refresh against real RocksDB)
 # P-12c: every target that compiles identity_auth_handlers.cpp also compiles
 # SessionStore.cpp — the handlers' session mutations live there.
+# 23.2-05 InfraGates: test_auth_login.cpp compiles the archive and tunnel
+# plugin .cpp files into unnamed namespaces (their registration entry
+# points — Initialize — register the admin routes on the fixture's
+# PluginManager), so this target also compiles the plugins' support TUs
+# and links their dependencies (Boost.Beast/Asio headers, OpenSSL::SSL
+# for the S3/Cloudflare clients, Boost::filesystem/system for
+# boost::process in SubprocessManager).
 add_executable(test_auth_login
     test_auth_login.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/auth_utils.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/SessionStore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/identity_auth_handlers.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/S3Client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/StreamingWorker.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/BinaryDiscovery.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/CloudflareClient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/SubprocessManager.cpp"
 )
 target_link_libraries(test_auth_login PRIVATE
     component_factory
     storage
     GTest::gtest_main
     OpenSSL::Crypto
+    OpenSSL::SSL
     spdlog::spdlog
     Boost::headers
+    Boost::filesystem
+    Boost::system
 )
 target_include_directories(test_auth_login PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
