@@ -1,6 +1,7 @@
 /**
  * @file       auth_utils.cpp
- * @brief      JWT token creation/validation and PBKDF2 password hashing implementations
+ * @brief      JWT token creation/validation, PBKDF2 password hashing, and the
+ *             identity-owned session-validity + live-permission helpers
  * @date       2026-05-29
  * @author     Kenneth L. Hurley
  */
@@ -13,6 +14,9 @@
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+
+#include "identity/SessionStore.hpp"
+#include "storage/KeyBuilder.hpp"
 
 // Suppress picojson tautological comparison warnings in jwt-cpp headers
 #pragma clang diagnostic push
@@ -166,6 +170,285 @@ bool ValidateJwtToken(
         ctx_out.authenticated  = true;
 
         return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+// ============================================================================
+// Session validity + live-permission resolution (D-05 items 4/10, A-04/A-05/A-17)
+// ============================================================================
+
+/**
+ * @brief      Collect the DISTINCT resolvable role ids from a user document
+ *
+ * The id source (D-06): the role_ids array when it is non-empty, ELSE each
+ * roles[i]["id"] — user docs embed role OBJECTS ({"id","name","permissions"}
+ * per DefaultAdminRoles); role_ids is the separate authoritative list. Ids
+ * are deduplicated in first-seen order BEFORE any per-id Get, and non-string
+ * or empty entries contribute nothing.
+ *
+ * @param      user   Parsed user document
+ *
+ * @return     Distinct role ids in first-seen order (possibly empty)
+ */
+static std::vector<std::string> CollectRoleIds(const nlohmann::json& user)
+{
+    std::vector<std::string> ids;
+    const auto appendDistinct = [&ids](const std::string& id)
+    {
+        if (!id.empty() && std::find(ids.begin(), ids.end(), id) == ids.end())
+        {
+            ids.push_back(id);
+        }
+    };
+
+    // Authoritative list first: a non-empty role_ids array is the id source.
+    if (user.contains("role_ids") && user.at("role_ids").is_array() &&
+        !user.at("role_ids").empty())
+    {
+        for (const auto& id : user.at("role_ids"))
+        {
+            if (id.is_string())
+            {
+                appendDistinct(id.get<std::string>());
+            }
+        }
+        return ids;
+    }
+
+    // Embedded display shape: role OBJECTS carrying their own id.
+    if (user.contains("roles") && user.at("roles").is_array())
+    {
+        for (const auto& role : user.at("roles"))
+        {
+            if (role.is_object() && role.contains("id") && role.at("id").is_string())
+            {
+                appendDistinct(role.at("id").get<std::string>());
+            }
+        }
+    }
+    return ids;
+}
+
+/**
+ * @brief      THE live-role fetch loop (A-05) — one home, no second loop
+ *
+ * For each DISTINCT role id, point-Gets the LIVE identity/roles record.
+ * A MISSING record (revoked/deleted) is skipped: it contributes nothing and
+ * the remaining grants stand. An unreadable or unparseable record fails
+ * closed (ok = false) — authorization state that cannot be read grants
+ * nothing. A parsed role object without a permissions array contributes
+ * nothing (roles_create may legally write a grant-less role); the merged
+ * result keeps first-seen order with duplicates removed, matching the
+ * ACL-CONTRACT-01 flattening this replaces.
+ *
+ * @param      roleIds   Distinct role ids (from CollectRoleIds)
+ * @param      storage   Engine owning the identity keys
+ * @param      ok        Set false on a corrupt/unreadable role record
+ *
+ * @return     Merged live permission strings (valid only when ok is true)
+ */
+static std::vector<std::string> LivePermissionsFromRoleIds(
+    const std::vector<std::string>& roleIds,
+    IStorageEngine&                 storage,
+    bool&                           ok)
+{
+    std::vector<std::string> permissions;
+    ok = true;
+    for (const std::string& id : roleIds)
+    {
+        auto key = KeyBuilder::Build("identity", "roles", id);
+        if (!key.has_value())
+        {
+            // Unbuildable key — the same posture as the write-side by-id
+            // resolution: the id can name no record, so it contributes
+            // nothing.
+            continue;
+        }
+        std::string stored;
+        const ReadResult probe = storage.TryGet(key.value(), stored);
+        if (probe == ReadResult::NotFound)
+        {
+            // Revoked/deleted role — gone from the effective grant set.
+            continue;
+        }
+        if (probe == ReadResult::Error)
+        {
+            // A read failure is never absence (P-03) — fail closed.
+            ok = false;
+            return {};
+        }
+        try
+        {
+            const nlohmann::json role = nlohmann::json::parse(stored);
+            if (!role.is_object())
+            {
+                // A non-object at a role key is a corrupt row — fail closed.
+                ok = false;
+                return {};
+            }
+            if (!role.contains("permissions") || !role.at("permissions").is_array())
+            {
+                // Legal grant-less role shape — contributes nothing.
+                continue;
+            }
+            for (const auto& grant : role.at("permissions"))
+            {
+                if (grant.is_string() &&
+                    std::find(permissions.begin(), permissions.end(),
+                              grant.get<std::string>()) == permissions.end())
+                {
+                    permissions.push_back(grant.get<std::string>());
+                }
+            }
+        }
+        catch (const nlohmann::json::exception&)
+        {
+            // Corrupt role record — fail closed (A-17 deny path).
+            ok = false;
+            return {};
+        }
+    }
+    return permissions;
+}
+
+/**
+ * @brief      Session + account validity with ONE user read (P-10)
+ *
+ * The shared read core of both exported helpers: the session record at
+ * identity/refresh_tokens/<userId> must exist, parse, and carry a session_id
+ * string-equal to the token's sid claim (plain equality — the sid is not a
+ * secret; it must already sit inside a signature-valid JWT, D-06); the user
+ * record must then exist, parse, and carry status == "active". userOut
+ * receives the parsed user document so the permission resolution shares
+ * this single read. Every anomaly throws or returns false at the caller —
+ * corrupt data denies, never crashes (A-17).
+ *
+ * @param      ctx      Caller context (userId + sessionId from the token)
+ * @param      storage  Engine owning the identity keys
+ * @param      userOut  Receives the parsed user document on success
+ *
+ * @return     true when session and account are valid; false otherwise
+ */
+static bool SessionAndUserAreValid(const RequestContext& ctx,
+                                   IStorageEngine&       storage,
+                                   nlohmann::json&       userOut)
+{
+    if (ctx.userId.empty() || ctx.sessionId.empty())
+    {
+        // Pre-upgrade tokens carry no sid — a one-time re-login (D-15a).
+        return false;
+    }
+
+    auto recordKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
+    if (!recordKey.has_value())
+    {
+        return false;
+    }
+    std::string recordStr;
+    const ReadResult recordProbe = storage.TryGet(recordKey.value(), recordStr);
+    if (recordProbe != ReadResult::Found)
+    {
+        // NotFound: logged out / deleted / never logged in. Error: a read
+        // failure is never absence (P-03). Both deny.
+        return false;
+    }
+    const nlohmann::json record = nlohmann::json::parse(recordStr);
+    if (!record.is_object() || !record.contains("session_id") ||
+        !record.at("session_id").is_string() ||
+        record.at("session_id").get<std::string>() != ctx.sessionId)
+    {
+        // Corrupt or legacy record, or a superseded session — deny.
+        return false;
+    }
+
+    auto userKey = KeyBuilder::Build("identity", "users", ctx.userId);
+    if (!userKey.has_value())
+    {
+        return false;
+    }
+    std::string userStr;
+    const ReadResult userProbe = storage.TryGet(userKey.value(), userStr);
+    if (userProbe != ReadResult::Found)
+    {
+        // Deleted user / unreadable row — deny.
+        return false;
+    }
+    userOut = nlohmann::json::parse(userStr);
+    if (!userOut.is_object() || !userOut.contains("status") ||
+        !userOut.at("status").is_string() ||
+        userOut.at("status").get<std::string>() != kUserStatusActive)
+    {
+        // Disabled/locked/invited, or a missing status field — status is
+        // spec-required and every writer emits it, so a missing field is a
+        // corrupt row: fail closed on the anomaly.
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> ResolveLivePermissions(const nlohmann::json& user,
+                                                IStorageEngine&       storage) noexcept
+{
+    try
+    {
+        bool ok = false;
+        std::vector<std::string> permissions =
+            LivePermissionsFromRoleIds(CollectRoleIds(user), storage, ok);
+        if (!ok)
+        {
+            // Corrupt/unreadable role record — no grant survives.
+            return {};
+        }
+        return permissions;
+    }
+    catch (...)
+    {
+        return {};
+    }
+}
+
+bool ValidateSessionAndResolvePermissions(const RequestContext&     ctx,
+                                           IStorageEngine&           storage,
+                                           std::vector<std::string>& permissionsOut) noexcept
+{
+    try
+    {
+        nlohmann::json user;
+        if (!SessionAndUserAreValid(ctx, storage, user))
+        {
+            return false;
+        }
+        bool ok = false;
+        std::vector<std::string> fresh =
+            LivePermissionsFromRoleIds(CollectRoleIds(user), storage, ok);
+        if (!ok)
+        {
+            // Corrupt live role record — fail closed.
+            return false;
+        }
+        // REPLACE, never append (P-10): a stale wildcard in the token's
+        // perms claim cannot survive a revoked live grant.
+        permissionsOut = std::move(fresh);
+        return true;
+    }
+    catch (...)
+    {
+        // Corrupt stored record (A-17) — deny, never crash.
+        return false;
+    }
+}
+
+bool ValidateActiveSession(const RequestContext& ctx,
+                           IStorageEngine&       storage) noexcept
+{
+    try
+    {
+        nlohmann::json user; // parsed and discarded — the ONE shared user read
+        return SessionAndUserAreValid(ctx, storage, user);
     }
     catch (...)
     {

@@ -1,6 +1,7 @@
 /**
  * @file       auth_utils.hpp
- * @brief      JWT token creation/validation and PBKDF2 password hashing utilities
+ * @brief      JWT token creation/validation, PBKDF2 password hashing, and the
+ *             identity-owned session-validity + live-permission helpers
  * @date       2026-05-29
  * @author     Kenneth L. Hurley
  */
@@ -10,7 +11,10 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "singleton/IPlugin.hpp"
+#include "storage/IStorageEngine.hpp"
 
 ///
 /// Payload typ claim values (D-05): the credential-type discriminator minted
@@ -99,6 +103,94 @@ bool ValidateJwtToken(
     const std::string& secret,
     RequestContext&     ctx_out,
     int                 leewaySeconds = 0) noexcept;
+
+///
+/// Resolve a user document's effective permissions from the LIVE role
+/// records (A-05) — the permission-only entry of the live-resolution owner
+/// shared with ValidateSessionAndResolvePermissions. Used by the mint paths
+/// (login/refresh), which already hold the parsed user document from their
+/// own credential/status reads, so no second user read is paid.
+///
+/// Role ids come from the user doc's role_ids array when that array is
+/// non-empty, else from each roles[i]["id"] (user docs embed role OBJECTS;
+/// role_ids is the separate authoritative list). Each DISTINCT id is
+/// resolved by a point-Get of the live identity/roles record:
+///   - a MISSING role record (revoked/deleted) contributes NOTHING — the
+///     remaining grants stand;
+///   - an UNREADABLE or unparseable role record fails CLOSED: the result is
+///     empty (authorization state that cannot be read grants nothing);
+///   - a user whose resolvable id set is EMPTY (id-less legacy assignments —
+///     embedded roles with names+permissions but no id and no role_ids)
+///     resolves to EMPTY permissions: authenticated, zero effective grants,
+///     never embedded-grant restoration.
+///
+/// The user-doc role embeds are DISPLAY data only — never an authorization
+/// source (the stale-embed flatten this replaces carried revoked grants).
+/// Cost: one O(1) point-Get per DISTINCT role id, no scans.
+///
+/// @param  user     Parsed user document (role ids read from role_ids/roles)
+/// @param  storage Engine owning the identity keys
+/// @return Freshly resolved permission strings (first-seen order); empty on
+///         every failure path — fail closed
+///
+std::vector<std::string> ResolveLivePermissions(
+    const nlohmann::json& user,
+    IStorageEngine&       storage) noexcept;
+
+///
+/// Validate the caller's session AND replace permissionsOut with the LIVE
+/// role permissions — the middleware's ONE per-request helper (P-10
+/// single-read shape; D-05 item 10). Performs exactly ONE user-record read,
+/// shared by session validity and permission resolution. Fails closed on
+/// every validity path:
+///   - ctx.userId or ctx.sessionId empty -> false (pre-upgrade tokens carry
+///     no sid — a one-time re-login, D-15a);
+///   - the session record (identity/refresh_tokens/<userId>) absent,
+///     unreadable, corrupt, or carrying a session_id not string-equal to the
+///     token's sid claim -> false (plain equality — the sid is not a secret;
+///     it must already sit inside a signature-valid JWT, D-06);
+///   - the user record absent, unreadable, corrupt, or missing status ->
+///     false (status is spec-required; a missing field is corrupt — deny);
+///   - user status != "active" (disabled/locked/invited) -> false;
+///   - a corrupt live role record -> false.
+///
+/// On success permissionsOut is ASSIGNED from the fresh live-role result —
+/// REPLACED, never appended, so a stale wildcard in the token's perms claim
+/// cannot survive a revoked live grant. A missing (revoked) role record
+/// contributes nothing; an id-less legacy assignment resolves to EMPTY
+/// permissions (authenticated, zero grants until an admin re-assigns
+/// resolvable roles).
+///
+/// HONEST BOUND (B-I): a successful check costs 2 + R point reads (session
+/// record + user record + one per DISTINCT role id), with R data-dependent —
+/// the role schema carries NO maxItems cap, so none is claimed. Each read
+/// is a RocksDB point-Get, O(1) per role id, no scans.
+///
+/// @param  ctx             Caller context (userId + sessionId from the token)
+/// @param  storage         Engine owning the identity keys
+/// @param  permissionsOut  Receives the fresh live-role permissions (REPLACE)
+/// @return true when the session is live, the account is active, and the
+///         live roles are readable; false otherwise (never throws)
+///
+bool ValidateSessionAndResolvePermissions(
+    const RequestContext&     ctx,
+    IStorageEngine&           storage,
+    std::vector<std::string>& permissionsOut) noexcept;
+
+///
+/// Validity-only overload: the same session-record and user-record reads as
+/// ValidateSessionAndResolvePermissions (including the active-status check),
+/// for paths that must not touch permissions — no role-record reads are
+/// paid. Cost: 2 point reads (session + user).
+///
+/// @param  ctx      Caller context (userId + sessionId from the token)
+/// @param  storage  Engine owning the identity keys
+/// @return true when the session record matches the token's sid and the
+///         account is present, parseable, and active; false otherwise
+///
+bool ValidateActiveSession(
+    const RequestContext& ctx,
+    IStorageEngine&       storage) noexcept;
 
 ///
 /// Hash a password using PBKDF2-HMAC-SHA256 with a random 16-byte salt.
