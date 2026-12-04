@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -201,6 +202,92 @@ protected:
         auto key = KeyBuilder::Build("identity", "users", userId);
         ASSERT_TRUE(key.has_value());
         ASSERT_TRUE(m_engine->Put(key.value(), rawValue));
+    }
+
+    /// Overwrite one field of a stored user row (the record-mutation
+    /// pattern) — how the status-enforcement cases seed the account status
+    /// DIRECTLY (D-05 item 10: enforcement only, no status writer ships).
+    void OverwriteUserField(const std::string& userId, const std::string& field,
+                            const json& value)
+    {
+        auto key = KeyBuilder::Build("identity", "users", userId);
+        ASSERT_TRUE(key.has_value());
+        std::string stored;
+        ASSERT_TRUE(m_engine->Get(key.value(), stored));
+        json user = json::parse(stored);
+        if (value.is_null())
+        {
+            user.erase(field);
+        }
+        else
+        {
+            user[field] = value;
+        }
+        ASSERT_TRUE(m_engine->Put(key.value(), user.dump()));
+    }
+
+    /// Put a contract-complete LIVE role row (B-J(c)): the resolvable shape
+    /// the live permission resolution reads — identity/roles/<roleId> with
+    /// a permissions array. Since 23.2-04 the id-less embedded snapshots
+    /// reconcile to EMPTY permissions, so every positive grant fixture
+    /// seeds resolvable live role rows.
+    void PutLiveRole(const std::string& roleId,
+                     const std::vector<std::string>& permissions)
+    {
+        json role;
+        role["id"]              = roleId;
+        role["name"]            = "role-" + roleId;
+        role["permissions"]     = permissions;
+        role["tenant_id"]       = "default";
+        role["organization_id"] = "default";
+        role["created_at"]      = "2026-01-01T00:00:00Z";
+        role["updated_at"]      = "2026-01-01T00:00:00Z";
+        role["scope"]           = "tenant";
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), role.dump()));
+    }
+
+    /// Seed a login-able user whose grants resolve from LIVE role rows
+    /// (B-J(c): role_ids + real role records — the resolvable shape). One
+    /// live role row is stored per (id, permissions) pair; the user doc
+    /// carries the authoritative role_ids list plus the embedded display
+    /// copies (the DefaultAdminRoles shape).
+    void SeedUserWithLiveRoles(
+        const std::string& email,
+        const std::string& password,
+        const std::string& userId,
+        const std::vector<std::pair<std::string, std::vector<std::string>>>& roleSpecs)
+    {
+        json roles   = json::array();
+        json roleIds = json::array();
+        for (const auto& [roleId, permissions] : roleSpecs)
+        {
+            PutLiveRole(roleId, permissions);
+            json embedded;
+            embedded["id"]          = roleId;
+            embedded["name"]        = "role-" + roleId;
+            embedded["permissions"] = permissions;
+            roles.push_back(embedded);
+            roleIds.push_back(roleId);
+        }
+        SeedUser(email, password, userId, roles);
+        auto userKey = KeyBuilder::Build("identity", "users", userId);
+        ASSERT_TRUE(userKey.has_value());
+        std::string stored;
+        ASSERT_TRUE(m_engine->Get(userKey.value(), stored));
+        json user  = json::parse(stored);
+        user["role_ids"] = roleIds;
+        ASSERT_TRUE(m_engine->Put(userKey.value(), user.dump()));
+    }
+
+    /// The caller context the middleware would build from an access token:
+    /// userId + sessionId (plus every claim ValidateJwtToken extracts).
+    RequestContext CtxFromAccessToken(const std::string& accessToken)
+    {
+        RequestContext ctx;
+        EXPECT_TRUE(ValidateJwtToken(accessToken, kTestSecret, ctx));
+        return ctx;
     }
 
     /// Registers real auth handler at priority 200, overriding stub at 100
@@ -1361,13 +1448,13 @@ TEST_F(AuthLoginTest, UsersList_LegacyRoleName_StableIdAcrossReads)
 TEST_F(AuthLoginTest, RealHandler_Login_IncludesPermissionsFlattenedFromRoles)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("roles@test.com", kTestPassword, "user-roles-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read", "orders:write"})}},
-                 json{{"name", "inventory"},
-                      {"permissions", json::array({"orders:read", "inventory:read"})}},
-             }));
+    // B-J(c): the positive grant fixture seeds RESOLVABLE live role rows
+    // (role records + the authoritative role_ids list) — the id-less
+    // embedded snapshots reconcile to EMPTY permissions since 23.2-04.
+    SeedUserWithLiveRoles(
+        "roles@test.com", kTestPassword, "user-roles-001",
+        {{"posrole00000000000000000000000001", {"orders:read", "orders:write"}},
+         {"posrole00000000000000000000000002", {"orders:read", "inventory:read"}}});
 
     json body;
     body["email"] = "roles@test.com";
@@ -1377,7 +1464,8 @@ TEST_F(AuthLoginTest, RealHandler_Login_IncludesPermissionsFlattenedFromRoles)
     auto data = json::parse(response);
     ASSERT_FALSE(data.contains("error")) << response;
 
-    // Flattened in first-seen order with duplicates removed across roles.
+    // Flattened from the LIVE role rows in first-seen order with duplicates
+    // removed across roles.
     EXPECT_EQ(json::array({"orders:read", "orders:write", "inventory:read"}),
               data.at("permissions"))
         << response;
@@ -1442,11 +1530,10 @@ TEST_F(AuthLoginTest, RealHandler_Login_NumberEmail_ReturnsInvalidRequest)
 TEST_F(AuthLoginTest, RealHandler_Refresh_IncludesPermissionsAndNewToken)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("refresh@test.com", kTestPassword, "user-refresh-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read"})}},
-             }));
+    // B-J(c): resolvable live role row (role record + role_ids).
+    SeedUserWithLiveRoles(
+        "refresh@test.com", kTestPassword, "user-refresh-001",
+        {{"refreshrole0000000000000000000001", {"orders:read"}}});
 
     json loginBody;
     loginBody["email"] = "refresh@test.com";
@@ -1492,11 +1579,11 @@ TEST_F(AuthLoginTest, RealHandler_Refresh_IncludesPermissionsAndNewToken)
 TEST_F(AuthLoginTest, RealHandler_Refresh_AfterRoleRevocation_DropsPermissions)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("revoke@test.com", kTestPassword, "user-revoke-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read", "orders:write"})}},
-             }));
+    // B-J(c): resolvable live role row — the revocation below deletes the
+    // LIVE record, the shape a revoked/deleted role actually leaves behind.
+    SeedUserWithLiveRoles(
+        "revoke@test.com", kTestPassword, "user-revoke-001",
+        {{"revokerole000000000000000000000001", {"orders:read", "orders:write"}}});
 
     json loginBody;
     loginBody["email"] = "revoke@test.com";
@@ -1505,14 +1592,11 @@ TEST_F(AuthLoginTest, RealHandler_Refresh_AfterRoleRevocation_DropsPermissions)
     auto login = json::parse(loginResponse);
     ASSERT_FALSE(login.contains("error")) << loginResponse;
 
-    // Revoke every role in storage AFTER the token was minted.
-    auto userKey = KeyBuilder::Build("identity", "users", "user-revoke-001");
-    ASSERT_TRUE(userKey.has_value());
-    std::string stored;
-    ASSERT_TRUE(m_engine->Get(userKey.value(), stored));
-    json user = json::parse(stored);
-    user["roles"] = json::array();
-    ASSERT_TRUE(m_engine->Put(userKey.value(), user.dump()));
+    // Revoke the role AFTER the token was minted: delete the live role
+    // record — a missing (revoked/deleted) role contributes nothing.
+    auto roleKey = KeyBuilder::Build("identity", "roles", "revokerole000000000000000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(roleKey.value()));
 
     json refreshBody;
     refreshBody["refresh_token"] = login.at("refresh_token").get<std::string>();
@@ -1648,11 +1732,10 @@ TEST_F(AuthLoginTest, RealHandler_Login_IssuesRefreshToken)
 TEST_F(AuthLoginTest, RealHandler_Refresh_RotatesLatestWins)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("rot2@test.com", kTestPassword, "user-rot2-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read"})}},
-             }));
+    // B-J(c): resolvable live role row (role record + role_ids).
+    SeedUserWithLiveRoles(
+        "rot2@test.com", kTestPassword, "user-rot2-001",
+        {{"rotrole00000000000000000000000001", {"orders:read"}}});
 
     json loginBody;
     loginBody["email"] = "rot2@test.com";
@@ -3038,4 +3121,315 @@ TEST_F(AuthLoginTest, RealHandler_PurposeClaims_RecordStoresDigestNotCredential)
     const std::string digest = record.at("refresh_digest").get<std::string>();
     EXPECT_EQ(64u, digest.size()) << "the digest is SHA-256 hex";
     EXPECT_TRUE(IsLowercaseHex(digest)) << "the digest is lowercase hex: " << digest;
+}
+
+// ============================================================================
+// Account-status enforcement (23.2-04, A-04 / D-05 item 10) — the read-side
+// session check denies a non-active account at the NEXT authenticated
+// request, and the login/refresh boundaries deny it with the byte-identical
+// envelopes. Enforcement only: the status is seeded DIRECTLY via the engine
+// (no status-writer ships, per the owner directive).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserDeniedAtSessionCheck)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Seed the status directly (the record-mutation pattern).
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a disabled account must fail the next session check";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_ActiveUserPassesSessionCheck)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Explicit active seed — the guard against an over-broad deny.
+    OverwriteUserField("user-test-001", "status", "active");
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_TRUE(ValidateActiveSession(ctx, *m_engine))
+        << "an active account with a live session must pass";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_MissingStatusFieldFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Corrupt-row posture: status is spec-required and every writer emits
+    // it — a missing field is an anomaly, and the check fails closed.
+    OverwriteUserField("user-test-001", "status", nullptr);
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a user row without a status field must deny";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DeletedUserRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a deleted account must fail the session check";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserCannotSignIn)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Seed the status directly, then sign in with the CORRECT credentials.
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(login.contains("error")) << login.dump();
+    // The byte-identical wrong-password envelope (plan 03's boundary gate):
+    // no account-status oracle in the body.
+    EXPECT_EQ("INVALID_CREDENTIALS", login.at("error").at("code").get<std::string>());
+    EXPECT_EQ("Invalid email or password",
+              login.at("error").at("message").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserCannotRefresh)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Login while active — the session record is live.
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // Then the account is disabled.
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a disabled account must not refresh";
+
+    // The denied refresh consumed/rotated NOTHING (the pre-mutation status
+    // gate): the stored digest still names the issued credential.
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    EXPECT_EQ(Sha256Hex(issuedRefresh),
+              record.at("refresh_digest").get<std::string>())
+        << "the denied refresh must leave the session record untouched";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_AbsentSessionRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // The middleware deny path at the predicate level: logout/admin
+    // revocation deletes the record, and the next check must fail closed
+    // (plan 03's MissingRecordFailsClosed pins the SessionStore boundary;
+    // this pins the read side).
+    ASSERT_TRUE(m_engine->Delete(SessionRecordKeyFor("user-test-001")));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a session with no record must fail the check";
+}
+
+// ============================================================================
+// Live-permission resolution (23.2-04, A-05 / P-10) — revocation is
+// effective on the NEXT resolution with no re-login and no refresh; grants
+// are REPLACED from the live role records, never appended; corrupt role
+// rows fail closed; id-less legacy assignments reconcile to zero grants.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_RoleRevocationEffectiveWithoutNewLogin)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "revoke-live@test.com", kTestPassword, "user-revoke-live-001",
+        {{"revokeliverole000000000000000000001", {"orders:read", "orders:write"}}});
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "revoke-live@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Revoke ONE grant by editing the live role record AFTER minting.
+    PutLiveRole("revokeliverole000000000000000000001", {"orders:read"});
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_NE(std::find(out.begin(), out.end(), "orders:read"), out.end())
+        << "the surviving grant stands";
+    EXPECT_EQ(std::find(out.begin(), out.end(), "orders:write"), out.end())
+        << "the revoked grant is gone from the next resolution — no re-login, no refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_CorruptRoleRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "corrupt-role@test.com", kTestPassword, "user-corrupt-role-001",
+        {{"corruptrole000000000000000000000001", {"orders:read"}}});
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "corrupt-role@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    auto roleKey =
+        KeyBuilder::Build("identity", "roles", "corruptrole000000000000000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Put(roleKey.value(), "this is not json {{{"));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_FALSE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out))
+        << "a corrupt role record must fail closed";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_EmptyRolesResolveTrue)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // kTestEmail is seeded with no roles and no role_ids.
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_TRUE(out.empty()) << "no roles means no grants";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_StaleWildcardClaimYieldsEmptyWhenLiveGrantRemoved)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "wild@test.com", kTestPassword, "user-wild-001",
+        {{"wildrole00000000000000000000000001", {"*:*"}}});
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, "wild@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // The minted token's perms claim carries the wildcard...
+    RequestContext minted;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(),
+                                 kTestSecret, minted));
+    ASSERT_NE(std::find(minted.permissions.begin(), minted.permissions.end(), "*:*"),
+              minted.permissions.end());
+
+    // ...then the LIVE grant is removed while the token stays
+    // signature-valid (P-10's headline case).
+    PutLiveRole("wildrole00000000000000000000000001", {});
+
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(minted, *m_engine, out))
+        << "session validity is unaffected by the grant removal";
+    EXPECT_EQ(std::find(out.begin(), out.end(), "*:*"), out.end())
+        << "REPLACE semantics: the stale claim grant is gone from effective permissions";
+    EXPECT_TRUE(out.empty());
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_IdlessLegacyRolesResolveEmpty)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The PRE-UPGRADE shape: roles embedded with names+permissions, no id,
+    // no role_ids. Resolution is true with EMPTY permissions — the
+    // fail-closed legacy reconciliation (authenticated, zero effective
+    // grants; an admin must re-assign resolvable roles — never
+    // embedded-grant restoration).
+    SeedUser("legacy-idless@test.com", kTestPassword, "user-idless-001",
+             json::array({
+                 json{{"name", "pos"},
+                      {"permissions", json::array({"orders:read"})}},
+             }));
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "legacy-idless@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump()
+        << "the legacy account still authenticates";
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_TRUE(out.empty())
+        << "id-less legacy assignments reconcile to zero effective permissions";
+}
+
+// ============================================================================
+// Containment (23.2-04, A-17/WR-13) — a corrupt stored record fails closed
+// per request WITHOUT crashing the dispatch boundary, and the next request
+// is still served.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptUserRecordDoesNotCrashServer)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-001");
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Corrupt the caller's stored row with a non-JSON payload.
+    PutRawUserRecord("user-test-001", "this is not json {{{");
+
+    // GET /api/v1/auth/me answers the contained error envelope — NOT a
+    // crash (the handler's contained parse; the dispatch catch is the belt
+    // at the boundary below the middleware).
+    const RequestContext meCtx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    const std::string me = m_pm.Route(meCtx, "GET", "/api/v1/auth/me", "");
+    const json meDoc = json::parse(me);
+    EXPECT_TRUE(meDoc.contains("error")) << me;
+
+    // The very next request is still served — one corrupt record cannot
+    // take the server down.
+    const auto second =
+        LoginViaRoute(m_pm, m_ctx, "second@test.com", kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump()
+        << "the dispatch boundary must keep serving after a corrupt-record request";
+}
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptSessionRecordDeniedNotCrash)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    ASSERT_TRUE(m_engine->Put(SessionRecordKeyFor("user-test-001"), "not json {{{"));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a corrupt session record must deny, never crash";
 }
