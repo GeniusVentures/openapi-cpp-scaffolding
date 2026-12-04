@@ -27,6 +27,13 @@ using namespace gnus::hash;
 /// Constants
 inline constexpr unsigned int kArchivePluginPriority = 110;  ///< Loads after identity (100)
 
+// Admin-route permissions (23.2-05 A-06): the {domain}:{action}
+// convention of the flattened perms claim, read/write split per the
+// route set — read = GET status; write = every mutating route
+// (configure/pause/resume/test).
+inline constexpr const char* kArchiveReadPermission  = "infrastructure:archive:read";
+inline constexpr const char* kArchiveWritePermission = "infrastructure:archive:write";
+
 // ============================================================================
 // File-scope globals (set during Initialize, used by handlers)
 // ============================================================================
@@ -121,11 +128,18 @@ static bool LoadConfig(IStorageEngine* storage, ArchiveConfig& config_out) noexc
  * @return JSON success or error response
  */
 static std::string configureArchive(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): infrastructure control plane — deny by default. A
+    // caller without the archive write grant never reaches the config
+    // write or the worker lifecycle.
+    if (!CallerCan(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     try
     {
         json requestData = json::parse(body);
@@ -189,11 +203,16 @@ static std::string configureArchive(
  * @return JSON object with worker status fields
  */
 static std::string archiveStatus(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): status carries operational detail — read-gated.
+    if (!CallerCan(ctx, kArchiveReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:read permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"configured":false,"streaming":false})";
@@ -223,11 +242,16 @@ static std::string archiveStatus(
  * @return JSON success or error response
  */
 static std::string archivePause(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!CallerCan(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
@@ -247,11 +271,16 @@ static std::string archivePause(
  * @return JSON success or error response
  */
 static std::string archiveResume(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!CallerCan(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
@@ -276,11 +305,17 @@ static std::string archiveResume(
  * @return JSON success or CONNECTION_FAILED error
  */
 static std::string archiveTestConnection(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): the test route dials the configured S3 endpoint —
+    // write-gated like every mutating route.
+    if (!CallerCan(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     ArchiveConfig testConfig;
 
     // If body has fields, use them; otherwise fall back to saved config

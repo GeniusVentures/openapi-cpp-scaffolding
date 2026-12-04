@@ -30,6 +30,12 @@ using namespace gnus::hash;
 
 /// Constants
 inline constexpr unsigned int kTunnelPluginPriority = 120;  ///< Loads after archive (110)
+// Admin-route permissions (23.2-05 A-06): the {domain}:{action}
+// convention of the flattened perms claim, read/write split per the
+// route set — read = GET status/logs; write = every mutating route
+// (configure/start/stop/restart/setup).
+inline constexpr const char* kTunnelReadPermission  = "infrastructure:tunnel:read";
+inline constexpr const char* kTunnelWritePermission = "infrastructure:tunnel:write";
 inline constexpr size_t kMaxLogLines = 200;                 ///< Ring buffer size for log lines
 inline constexpr unsigned int kDefaultStatusLogLines = 10;  ///< Default log lines in status response
 inline constexpr unsigned int kSetupConnectMaxRetries = 10; ///< Max connection verification retries
@@ -176,11 +182,18 @@ static bool LoadConfig(IStorageEngine* storage, TunnelPluginConfig& config_out) 
  * @return JSON success or error response
  */
 static std::string configureTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): infrastructure control plane — deny by default. A
+    // caller without the tunnel write grant never reaches the credential
+    // write or the cloudflared lifecycle.
+    if (!CallerCan(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     try
     {
         json requestData = json::parse(body);
@@ -271,11 +284,17 @@ static std::string configureTunnel(
  * @return JSON object with tunnel status fields (threat T-15-05: no token exposure)
  */
 static std::string tunnelStatus(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): status carries process and remote-connection
+    // detail — read-gated.
+    if (!CallerCan(ctx, kTunnelReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
+    }
     json response;
     response["configured"] = g_config.IsValid();
 
@@ -351,11 +370,10 @@ static std::string tunnelStatus(
  * @param  body     Empty
  * @return JSON success or error response
  */
-static std::string startTunnel(
-    const RequestContext& /*ctx*/,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& /*body*/)
+/// The start implementation shared by the start and restart routes —
+/// each route runs its own CallerCan gate first (23.2-05 A-06); the impl
+/// is never called with an ungated context.
+static std::string startTunnelImpl()
 {
     if (!g_config.IsValid())
     {
@@ -393,6 +411,20 @@ static std::string startTunnel(
     return R"({"error":{"code":"SPAWN_FAILED","message":"Failed to start cloudflared"}})";
 }
 
+static std::string startTunnel(
+    const RequestContext& ctx,
+    const std::string& /*method*/,
+    const std::string& /*urlPath*/,
+    const std::string& /*body*/)
+{
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!CallerCan(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
+    return startTunnelImpl();
+}
+
 /**
  * @brief  Stop the cloudflared subprocess.
  * @param  ctx      Request context (authenticated)
@@ -402,11 +434,16 @@ static std::string startTunnel(
  * @return JSON success or error response
  */
 static std::string stopTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!CallerCan(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     if (!g_subprocess || !g_subprocess->GetStatus().running)
     {
         return R"({"error":{"code":"NOT_RUNNING","message":"cloudflared is not running"}})";
@@ -426,11 +463,18 @@ static std::string stopTunnel(
  * @return JSON success or error response
  */
 static std::string restartTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated. The not-running
+    // branch delegates to startTunnelImpl (this route's own gate already
+    // ran — the impl is never reached ungated).
+    if (!CallerCan(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     if (!g_config.IsValid())
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Tunnel not configured"}})";
@@ -444,7 +488,7 @@ static std::string restartTunnel(
     if (!g_subprocess->GetStatus().running)
     {
         // Not running — just start
-        return startTunnel({}, "", "", "");
+        return startTunnelImpl();
     }
 
     g_subprocess->Restart();
@@ -461,11 +505,16 @@ static std::string restartTunnel(
  * @return JSON object with log lines array
  */
 static std::string tunnelLogs(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& urlPath,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): cloudflared log lines — read-gated.
+    if (!CallerCan(ctx, kTunnelReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
+    }
     // Parse optional ?limit=N query parameter
     unsigned int limit = kDefaultStatusLogLines;
     auto queryPos = urlPath.find("?limit=");
@@ -537,11 +586,17 @@ static std::string StripScheme(const std::string& url) noexcept
  * @return JSON success or error response with step-specific error code
  */
 static std::string setupTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): the setup wizard provisions tunnel, DNS and the
+    // subprocess end to end — write-gated like every mutating route.
+    if (!CallerCan(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     try
     {
         // =====================================================================

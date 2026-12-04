@@ -49,6 +49,11 @@ protected:
         m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
         m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
 
+        // 23.2-05 (A-06): the admin routes are CallerCan-gated — the
+        // default caller is the wildcard administrator (the identity
+        // fixture pattern); negative gate cases override m_ctx.permissions.
+        m_ctx.permissions = {"*:*"};
+
         // Create and initialize the tunnel plugin
         auto plugin = std::make_shared<TunnelPlugin>();
         m_pm.RegisterPlugin(plugin, 120,
