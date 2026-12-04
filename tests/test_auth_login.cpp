@@ -170,8 +170,12 @@ protected:
         ASSERT_TRUE(userKey.has_value());
         ASSERT_TRUE(m_engine->Put(userKey.value(), userJson.dump()));
 
-        std::string emailKey = "identity/users_by_email/" + email;
-        ASSERT_TRUE(m_engine->Put(emailKey, userId));
+        // A-20: the login index through the SAME normalized key the
+        // production writers and login use (KeyBuilder::StripHyphens) —
+        // a verbatim seed key diverges for any hyphenated email.
+        auto emailKey = KeyBuilder::Build("identity", "users_by_email", email);
+        ASSERT_TRUE(emailKey.has_value());
+        ASSERT_TRUE(m_engine->Put(emailKey.value(), userId));
     }
 
     /// Puts a minimal user record WITHOUT hashing — for pagination tests
@@ -304,9 +308,11 @@ protected:
             std::string email = req["email"].get<std::string>();
             std::string password = req["password"].get<std::string>();
 
-            std::string emailKey = "identity/users_by_email/" + email;
+            // A-20: same normalized login-index key as the production
+            // writers (one home for the identity rule).
+            auto emailKey = KeyBuilder::Build("identity", "users_by_email", email);
             std::string userId;
-            if (!m_engine->Get(emailKey, userId))
+            if (!emailKey.has_value() || !m_engine->Get(emailKey.value(), userId))
             {
                 return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
             }

@@ -140,28 +140,10 @@ static constexpr const char* kPermUsersWrite             = "identity:users:write
 static constexpr const char* kPermRolesRead              = "identity:roles:read";
 static constexpr const char* kPermRolesWrite             = "identity:roles:write";
 
-/**
- * @brief      True when the caller's flattened role permissions grant the
- *             requested {domain}:{action} (ACL-CONTRACT-01 shape)
- *
- * The token's perms claim is flattened into RequestContext.permissions by
- * auth_utils; the admin wildcard grants every action. An empty permission
- * list grants nothing — the users routes are an admin surface.
- *
- * @param      ctx         Request context carrying the caller's permissions
- * @param      permission  Required {domain}:{action} string
- */
-static bool CallerCan(const RequestContext& ctx, const char* permission)
-{
-    for (const std::string& granted : ctx.permissions)
-    {
-        if (granted == permission || granted == kAdminWildcardPermission)
-        {
-            return true;
-        }
-    }
-    return false;
-}
+// 23.2-05 (D-06): CallerCan — the grant test — lives in singleton/IPlugin.hpp
+// beside RequestContext (its natural home: it reads only the context), so
+// identity, archive and tunnel share ONE executable rule. The call sites
+// below compile against that shared definition.
 
 /// The tenant a stored user row belongs to; pre-stamping rows count as
 /// the default tenant (same rule as the parent-domain list handlers).
@@ -262,6 +244,398 @@ static bool ResolveRoleIds(const json& roleIds, json& roles_out, std::string& er
         roles_out.push_back(json::parse(stored));
     }
     return true;
+}
+
+// ============================================================================
+// Role-assignment authority gate (23.2-05 — A-02/A-03, P-01 scope-aware)
+// ============================================================================
+//
+// Role writing is privilege delegation: users_create/users_update hand a
+// principal the stored roles whose permissions flatten into its next token
+// (A-02 — ResolveRoleIds copied any stored role with no caller context),
+// and roles_create/roles_update mint the stored roles themselves (A-03 —
+// ValidatedRolePatch accepted any string array). ONE gate owns the rule
+// set for all four writers — no parallel authorization mechanism:
+//   target scope  — the target row's tenant must be the caller's; a
+//                   cross-tenant target keeps the established NOT_FOUND
+//                   envelope (B-G: never FORBIDDEN, never both);
+//   role ownership— each assigned role's LIVE record must belong to the
+//                   caller's tenant, and a role of another organization
+//                   cannot be delegated unless the caller holds the exact
+//                   wildcard (an empty organization id is legal ownership
+//                   — the writers stamp it from an organization-less
+//                   context);
+//   scope         — the effective role's scope must be one of the CONTRACT
+//                   vocabulary below (absent, malformed or unsupported =
+//                   the grant's scope cannot be established -> deny, never
+//                   a grant at an assumed scope), and an organization-
+//                   scoped grant with an EMPTY organization id is equally
+//                   unestablishable -> deny;
+//   ceiling       — every permission carried by the assigned/effective
+//                   role must be held by the caller as an EXACT
+//                   ctx.permissions string, or the caller holds the exact
+//                   "*:*" (a users-write-only caller cannot grant
+//                   identity:roles:write, and "*:*" itself is never in a
+//                   non-wildcard caller's list);
+//   provenance    — the caller's authority for each delegated permission
+//                   is established from the caller's OWN live role
+//                   assignments (live records with their scopes): a live
+//                   caller role must carry the permission AND its
+//                   established scope must cover the grant's scope.
+//                   Provenance that cannot be established denies (a
+//                   location-scoped caller cannot mint an organization-
+//                   scoped role even with a zero permission delta).
+// The exact-string wildcard caller ("*:*" — the seeded administrator) is
+// the one exemption from the caller-side rules (ceiling, organization,
+// scope establishment, provenance); the tenant rules never exempt anyone.
+
+/// RoleScopeEnum values — the CONTRACT's FULL scope vocabulary
+/// (identity_openapi.json): "tenant" included; the canonical admin role's
+/// own scope is a legal grant scope.
+static constexpr const char* kRoleScopeTenant        = "tenant";
+static constexpr const char* kRoleScopeOrganization = "organization";
+static constexpr const char* kRoleScopeLocation     = "location";
+
+/// Scope coverage ranks: tenant covers organization covers location. An
+/// unsupported or absent value establishes nothing.
+static constexpr int kScopeRankUnsupported  = -1;
+static constexpr int kScopeRankLocation     = 0;
+static constexpr int kScopeRankOrganization = 1;
+static constexpr int kScopeRankTenant       = 2;
+
+/// The gate's single denial envelope. One generic message for every rule:
+/// the denial reason is not a caller oracle.
+static constexpr const char* kAssignmentDeniedEnvelope =
+    R"({"error":{"code":"FORBIDDEN","message":"Insufficient authority for this role assignment"}})";
+
+/**
+ * @brief      Rank a scope value by delegation coverage (tenant > organization
+ *             > location); anything else establishes nothing
+ *
+ * @param      scope  Scope value from a stored role record
+ * @return     the coverage rank, or kScopeRankUnsupported for an absent,
+ *             malformed or unsupported value
+ */
+static int ScopeRank(const std::string& scope) noexcept
+{
+    if (scope == kRoleScopeTenant)       { return kScopeRankTenant; }
+    if (scope == kRoleScopeOrganization) { return kScopeRankOrganization; }
+    if (scope == kRoleScopeLocation)     { return kScopeRankLocation; }
+    return kScopeRankUnsupported;
+}
+
+/**
+ * @brief      json string array -> vector<string> (non-string entries skipped)
+ */
+static std::vector<std::string> ToStringVector(const json& array) noexcept
+{
+    std::vector<std::string> out;
+    if (!array.is_array())
+    {
+        return out;
+    }
+    for (const auto& entry : array)
+    {
+        if (entry.is_string())
+        {
+            out.push_back(entry.get<std::string>());
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief      Union of the permissions carried by an array of role records
+ *             (the users writers' resolved roles) — the delegated set the
+ *             users writers hand to the assignment gate
+ */
+static std::vector<std::string> UnionRolePermissions(const json& rolesArray) noexcept
+{
+    std::vector<std::string> delegated;
+    if (!rolesArray.is_array())
+    {
+        return delegated;
+    }
+    for (const auto& role : rolesArray)
+    {
+        if (!role.is_object())
+        {
+            continue;
+        }
+        for (const std::string& permission :
+             ToStringVector(role.value("permissions", json::array())))
+        {
+            if (std::find(delegated.begin(), delegated.end(), permission)
+                == delegated.end())
+            {
+                delegated.push_back(permission);
+            }
+        }
+    }
+    return delegated;
+}
+
+/**
+ * @brief      Canonical-admin identity compare AFTER normalization (A-03)
+ *
+ * KeyBuilder::StripHyphens maps a hyphenated spelling of the canonical id
+ * to the same storage key, so the admin-role protection must compare the
+ * NORMALIZED forms of both sides — the raw compare let a hyphenated variant
+ * through to the same row.
+ *
+ * @param      requestedId  The id from the request path
+ * @return     true when the requested id names the canonical admin role
+ */
+static bool IsCanonicalAdminRoleId(const std::string& requestedId) noexcept
+{
+    return KeyBuilder::StripHyphens(requestedId)
+        == KeyBuilder::StripHyphens(std::string(kAdminRoleId));
+}
+
+/**
+ * @brief      The ONE role-assignment authority gate (A-02/A-03, P-01)
+ *
+ * Evaluates a privilege delegation against the caller's authority. Called
+ * by users_create/users_update (role assignment through ResolveRoleIds)
+ * and roles_create/roles_update (the POST-PATCH effective role: merged
+ * stored + patch, so a scope-only change with no permission delta is
+ * still evaluated). Runs BEFORE any storage mutation in every writer — a
+ * denial leaves the user record and the email index byte-identical.
+ *
+ * Two call shapes share this one rule set:
+ *   users writers pass the assigned roleIds — each role's LIVE stored
+ *   record (tenant, organization, scope, permissions) is loaded and
+ *   evaluated per role (the LIVE record is where scope is established; a
+ *   flattened permission string carries no scope provenance);
+ *   roles writers pass an EMPTY roleIds vector with the POST-PATCH
+ *   effective role's fields (grantedPermissions, effectiveRoleScope,
+ *   effectiveRoleOrganizationId) — the record does not exist yet
+ *   (create) or differs from the stored row (update), so the caller
+ *   supplies the merged shape.
+ *
+ * The seeded wildcard administrator (exact "*:*" in ctx.permissions) is
+ * exempt from the caller-side rules; the tenant rules apply to everyone.
+ *
+ * @param      ctx                            Caller request context
+ * @param      targetTenantId                  Tenant of the target row (users: the user being patched; roles: the role row; create paths: the ctx-stamped tenant)
+ * @param      roleIds                         users writers: the assigned role ids; roles writers: empty
+ * @param      grantedPermissions              roles writers: the POST-PATCH effective role's permissions; users writers: the resolved union (the live records stay authoritative)
+ * @param      effectiveRoleScope              roles writers: the POST-PATCH effective role's scope; users writers: empty (per-role scopes come from the live records)
+ * @param      effectiveRoleOrganizationId    roles writers: the POST-PATCH effective role's organization; users writers: empty
+ *
+ * @return     empty string when the delegation is allowed; otherwise the
+ *             denial envelope to return verbatim (NOT_FOUND for a
+ *             cross-tenant target — the established contract class; the
+ *             generic FORBIDDEN envelope for every authority denial)
+ */
+static std::string CheckRoleAssignmentAuthority(
+    const RequestContext&           ctx,
+    const std::string&              targetTenantId,
+    const std::vector<std::string>& roleIds,
+    const std::vector<std::string>& grantedPermissions,
+    const std::string&              effectiveRoleScope,
+    const std::string&              effectiveRoleOrganizationId)
+{
+    // (1) Target scope: a cross-tenant target keeps the established
+    // NOT_FOUND envelope — the contract every tenant-checked path already
+    // answers (B-G: pick NOT_FOUND, never FORBIDDEN, never both).
+    if (targetTenantId != ctx.tenantId)
+    {
+        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+    }
+
+    const bool wildcardCaller = CallerCan(ctx, kAdminWildcardPermission);
+
+    // (2) The grants being evaluated.
+    struct Grant
+    {
+        std::string              scope;
+        std::string              organizationId;
+        std::vector<std::string> permissions;
+    };
+    std::vector<Grant> grants;
+    if (!roleIds.empty())
+    {
+        for (const std::string& roleId : roleIds)
+        {
+            auto key = KeyBuilder::Build("identity", "roles", roleId);
+            std::string stored;
+            if (!key.has_value() || !s_storage->Get(key.value(), stored))
+            {
+                // An unresolvable role bind is denied (unknown ids are
+                // rejected upstream; this is the belt).
+                return kAssignmentDeniedEnvelope;
+            }
+            json record;
+            try
+            {
+                record = json::parse(stored);
+            }
+            catch (const json::exception&)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            // Role ownership — tenant: a foreign-tenant role bind is denied
+            // for every caller (the users_create stamp-without-compare
+            // defect).
+            if (record.value("tenant_id", std::string()) != ctx.tenantId)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            // Role ownership — organization: a role of another organization
+            // cannot be delegated unless the caller holds the exact
+            // wildcard. An empty organization id is legal ownership.
+            const std::string recordOrg =
+                record.value("organization_id", std::string());
+            if (!wildcardCaller && !recordOrg.empty()
+                && recordOrg != ctx.organizationId)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            grants.push_back(Grant{record.value("scope", std::string()),
+                                   recordOrg,
+                                   ToStringVector(record.value("permissions", json::array()))});
+        }
+    }
+    else
+    {
+        // roles writers: organization ownership applies to the effective
+        // role exactly as it does to an assigned record.
+        if (!wildcardCaller && !effectiveRoleOrganizationId.empty()
+            && effectiveRoleOrganizationId != ctx.organizationId)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        grants.push_back(Grant{effectiveRoleScope, effectiveRoleOrganizationId,
+                               grantedPermissions});
+    }
+
+    // The seeded wildcard administrator is the established authority for
+    // everything — the caller-side rules below do not apply.
+    if (wildcardCaller)
+    {
+        return {};
+    }
+
+    // (3) Scope establishment (B-G): the grant's scope must be one of the
+    // CONTRACT vocabulary; absent, malformed or unsupported is
+    // unestablishable -> deny. An organization-scoped grant with an EMPTY
+    // organization id is equally unestablishable.
+    for (const Grant& grant : grants)
+    {
+        if (grant.scope != kRoleScopeTenant
+            && grant.scope != kRoleScopeOrganization
+            && grant.scope != kRoleScopeLocation)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        if (grant.scope == kRoleScopeOrganization && grant.organizationId.empty())
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+    }
+
+    // (4) Delegation ceiling: every permission carried by the grant must be
+    // held by the caller as an EXACT flattened string.
+    for (const Grant& grant : grants)
+    {
+        for (const std::string& permission : grant.permissions)
+        {
+            if (std::find(ctx.permissions.begin(), ctx.permissions.end(), permission)
+                == ctx.permissions.end())
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+        }
+    }
+
+    // (5) Caller-side provenance (B-G): resolve the caller's OWN live role
+    // assignments — a live caller role carrying the permission whose
+    // established scope covers the grant's scope. Unestablishable -> deny.
+    auto callerKey = KeyBuilder::Build("identity", "users", ctx.userId);
+    std::string callerStored;
+    if (ctx.userId.empty() || !callerKey.has_value()
+        || !s_storage->Get(callerKey.value(), callerStored))
+    {
+        return kAssignmentDeniedEnvelope;
+    }
+    json callerUser;
+    try
+    {
+        callerUser = json::parse(callerStored);
+    }
+    catch (const json::exception&)
+    {
+        return kAssignmentDeniedEnvelope;
+    }
+    // Caller role ids: role_ids first, else the embedded roles' ids — the
+    // same resolution order as the live-permission owner (auth_utils).
+    std::vector<std::string> callerRoleIds;
+    if (callerUser.contains("role_ids") && callerUser.at("role_ids").is_array()
+        && !callerUser.at("role_ids").empty())
+    {
+        callerRoleIds = ToStringVector(callerUser.at("role_ids"));
+    }
+    else if (callerUser.contains("roles") && callerUser.at("roles").is_array())
+    {
+        for (const auto& role : callerUser.at("roles"))
+        {
+            if (role.is_object() && role.contains("id") && role.at("id").is_string())
+            {
+                callerRoleIds.push_back(role.at("id").get<std::string>());
+            }
+        }
+    }
+
+    // The caller's live authority: (scope rank, permissions) per live role
+    // record. A missing role record contributes nothing; a corrupt one
+    // fails closed.
+    std::vector<std::pair<int, std::vector<std::string>>> callerAuthority;
+    for (const std::string& roleId : callerRoleIds)
+    {
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        std::string stored;
+        if (!key.has_value() || !s_storage->Get(key.value(), stored))
+        {
+            continue;
+        }
+        json record;
+        try
+        {
+            record = json::parse(stored);
+        }
+        catch (const json::exception&)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        callerAuthority.emplace_back(
+            ScopeRank(record.value("scope", std::string())),
+            ToStringVector(record.value("permissions", json::array())));
+    }
+
+    for (const Grant& grant : grants)
+    {
+        const int grantRank = ScopeRank(grant.scope);
+        for (const std::string& permission : grant.permissions)
+        {
+            bool established = false;
+            for (const auto& authority : callerAuthority)
+            {
+                if (authority.first >= grantRank
+                    && std::find(authority.second.begin(), authority.second.end(),
+                                 permission) != authority.second.end())
+                {
+                    established = true;
+                    break;
+                }
+            }
+            if (!established)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+        }
+    }
+    return {};
 }
 
 static std::string GenerateUserUuid() noexcept; // defined below (Users Create Override)
@@ -587,7 +961,13 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         std::string pass  = req["password"].get<std::string>();
 
         std::string userId;
-        if (!s_storage->Get("identity/users_by_email/"+email, userId))
+        // A-20: login resolves through the SAME normalized identity the
+        // index writes use — EmailIndexKey (one home for the rule). The
+        // verbatim concatenation missed the hyphen-stripped index row for
+        // any email containing a hyphen.
+        auto loginEmailKey = EmailIndexKey(email);
+        if (!loginEmailKey.has_value()
+            || !s_storage->Get(loginEmailKey.value(), userId))
             return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
 
         auto ukr = KeyBuilder::Build("identity", "users", userId);
@@ -912,6 +1292,18 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
             {
                 return InvalidRequestError(validationError);
             }
+            // 23.2-05: role assignment is privilege delegation — the ONE
+            // assignment gate (target scope, role ownership, scope
+            // establishment, ceiling, caller provenance) runs before any
+            // write, so a denial leaves nothing behind. The create path
+            // stamps the target tenant from the caller's context.
+            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+                ctx, ctx.tenantId, ToStringVector(allowed.at("role_ids")),
+                UnionRolePermissions(roles), std::string(), std::string());
+            if (!assignmentDenial.empty())
+            {
+                return assignmentDenial;
+            }
         }
 
         std::string id = GenerateUserUuid();
@@ -1229,6 +1621,18 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
             {
                 return InvalidRequestError(validationError);
             }
+            // 23.2-05: the ONE assignment gate before any mutation — a
+            // denial leaves the user record and the email index
+            // byte-identical. A cross-tenant target keeps the NOT_FOUND
+            // envelope the path already answers (checked above; the gate
+            // enforces the same rule uniformly).
+            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+                ctx, RowTenantId(updated), ToStringVector(allowed.at("role_ids")),
+                UnionRolePermissions(roles), std::string(), std::string());
+            if (!assignmentDenial.empty())
+            {
+                return assignmentDenial;
+            }
             updated["roles"] = roles;
             allowed.erase("role_ids");
         }
@@ -1492,6 +1896,20 @@ static std::string roles_create(const RequestContext& ctx, const std::string& /*
         role["created_at"] = GetCurrentTimestamp();
         role["updated_at"] = role["created_at"];
 
+        // 23.2-05: the ONE assignment gate on the record being minted —
+        // the new role IS the POST-PATCH effective role (A-03: the
+        // ceiling over its full permission set, the scope/organization
+        // rules over its own fields). Runs before the row is written.
+        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+            ctx, ctx.tenantId, std::vector<std::string>(),
+            ToStringVector(role.value("permissions", json::array())),
+            role.value("scope", std::string()),
+            role.value("organization_id", std::string()));
+        if (!assignmentDenial.empty())
+        {
+            return assignmentDenial;
+        }
+
         auto keyResult = KeyBuilder::Build("identity", "roles", id);
         if (!keyResult.has_value())
         {
@@ -1520,6 +1938,13 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
+    // A-03: the canonical admin role is infrastructural — modifiable by no
+    // caller, and the identity compare happens AFTER normalization so a
+    // hyphenated spelling of the canonical id cannot reach the same row.
+    if (IsCanonicalAdminRoleId(id))
+    {
+        return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be modified"}})";
+    }
     auto keyResult = KeyBuilder::Build("identity", "roles", id);
     if (!keyResult.has_value())
     {
@@ -1546,6 +1971,19 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
         }
         updated.update(allowed);
         updated["updated_at"] = GetCurrentTimestamp();
+        // 23.2-05: the ONE assignment gate on the POST-PATCH effective
+        // role (merged stored + patch) — a scope-only change with no
+        // permission delta is still an expansion and is evaluated. Runs
+        // before the row is written, so a denial leaves it byte-identical.
+        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+            ctx, RowTenantId(updated), std::vector<std::string>(),
+            ToStringVector(updated.value("permissions", json::array())),
+            updated.value("scope", std::string()),
+            updated.value("organization_id", std::string()));
+        if (!assignmentDenial.empty())
+        {
+            return assignmentDenial;
+        }
         if (!s_storage->Put(keyResult.value(), updated.dump()))
         {
             return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
@@ -1571,8 +2009,11 @@ static std::string roles_delete(const RequestContext& ctx, const std::string& /*
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // The canonical admin role is infrastructural — the seeded admin
     // user embeds it and the seed re-creates it on restart, so deleting
-    // it only breaks the running instance's Role screens.
-    if (id == kAdminRoleId)
+    // it only breaks the running instance's Role screens. A-03: the
+    // compare is the NORMALIZED identity (a hyphenated spelling of the
+    // canonical id reaches the same storage key and must trip the same
+    // protection).
+    if (IsCanonicalAdminRoleId(id))
     {
         return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be deleted"}})";
     }
