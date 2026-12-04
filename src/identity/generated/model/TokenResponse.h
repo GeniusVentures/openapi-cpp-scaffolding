@@ -70,8 +70,6 @@ public:
     /// </summary>
     std::string getRefreshToken() const;
     void setRefreshToken(std::string const& value);
-    bool refreshTokenIsSet() const;
-    void unsetRefresh_token();
     /// <summary>
     /// 
     /// </summary>
@@ -99,7 +97,7 @@ protected:
     std::string m_Access_token;
 
     std::string m_Refresh_token;
-    bool m_Refresh_tokenIsSet;
+
     std::string m_Token_type;
 
     int32_t m_Expires_in;
