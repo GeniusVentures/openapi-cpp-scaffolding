@@ -63,9 +63,12 @@ target_include_directories(test_auth PRIVATE
 add_test(NAME test_auth COMMAND test_auth)
 
 # Auth login handler integration tests (login, logout, me, refresh against real RocksDB)
+# P-12c: every target that compiles identity_auth_handlers.cpp also compiles
+# SessionStore.cpp — the handlers' session mutations live there.
 add_executable(test_auth_login
     test_auth_login.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/auth_utils.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/SessionStore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/identity_auth_handlers.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
 )

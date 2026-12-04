@@ -14,12 +14,14 @@
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
+#include "identity/SessionStore.hpp"
 #include "base/DeploymentMode.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "nlohmann/json.hpp"
 #include <spdlog/spdlog.h>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,6 +37,13 @@ using namespace gnus::hash;
 
 static IStorageEngine* s_storage = nullptr;
 static std::string s_jwtSecret;
+
+/// The ONE session-mutation mechanism, bound to the registered engine (P-04
+/// store lifetime): re-initialized on the engine in init_identity_overrides;
+/// every session mutation (login replace, refresh rotate, logout revoke,
+/// admin revoke) shares it — nothing else writes identity/refresh_tokens/*
+/// (D-02).
+static std::optional<SessionStore> s_sessionStore;
 
 // ============================================================================
 // Auth Constants
@@ -63,6 +72,29 @@ static std::string HexEncode(const std::string& input) noexcept
     std::string r; r.reserve(input.size()*2);
     for (unsigned char b : input) { r += kHex[(b>>4)&0xF]; r += kHex[b&0xF]; }
     return r;
+}
+
+/**
+ * @brief      Generate a session id: 16 random bytes hex-encoded to 32 chars
+ *
+ * RAND_bytes, mirroring the auth_utils jti block — never mt19937: the sid
+ * must be unique per login with no same-second collision, because it is the
+ * session discriminator both tokens carry and the record stores (D-15).
+ *
+ * @return     32 lowercase hex chars; empty on RAND_bytes failure
+ */
+static std::string GenerateSessionId() noexcept
+{
+    static constexpr size_t kSessionIdBytes = 16;
+    unsigned char sidBytes[kSessionIdBytes];
+    if (RAND_bytes(sidBytes, static_cast<int>(kSessionIdBytes)) != 1)
+    {
+        return {};
+    }
+    std::string sid;
+    sid.reserve(kSessionIdBytes * 2);
+    for (unsigned char b : sidBytes) { sid += kHex[(b>>4)&0xF]; sid += kHex[b&0xF]; }
+    return sid;
 }
 
 static PasswordHash BuildStoredHash(const json& u) noexcept
@@ -459,7 +491,7 @@ static std::string GetCurrentTimestamp() noexcept
 }
 
 /**
- * @brief      Mint a rotating refresh credential and persist the latest-wins record (D-04)
+ * @brief      Mint a rotating refresh credential and build its session record (D-04/D-05)
  *
  * One refresh token per user: the record at identity/refresh_tokens/<userId>
  * is overwritten on every login/refresh, so issuing a new credential
@@ -467,37 +499,37 @@ static std::string GetCurrentTimestamp() noexcept
  * credential carries a random jti claim so two mints for the same user in the
  * same second still differ byte-for-byte.
  *
+ * The record {session_id, refresh_digest, updated_at} stores the SHA-256
+ * digest of the credential — never the credential itself (A-08/WR-10) — and
+ * is NOT written here: the commit goes through the SessionStore mutation the
+ * caller performs (ReplaceSession at login, RotateIfDigestMatches at
+ * refresh), the single writer of identity/refresh_tokens/* (D-02).
+ *
  * @param      userId    User the credential belongs to (record key + sub claim)
  * @param      tenantId  Tenant claim (from the current user document)
  * @param      orgId     Organization claim (from the current user document)
+ * @param      sessionId Session discriminator carried as the sid claim and stored in the record
  * @param      tokenOut  Output — the minted refresh credential (empty on failure)
+ * @param      recordOut Output — the built session record (valid only on success)
  *
  * @return     nullopt on success; the error-envelope JSON string on failure
  */
 static std::optional<std::string> IssueRefreshToken(const std::string& userId,
                                                     const std::string& tenantId,
                                                     const std::string& orgId,
-                                                    std::string&       tokenOut)
+                                                    const std::string& sessionId,
+                                                    std::string&       tokenOut,
+                                                    json&              recordOut)
 {
-    tokenOut = CreateRefreshToken(s_jwtSecret, userId, tenantId, orgId, kRefreshTokenExpirySeconds);
+    tokenOut = CreateRefreshToken(s_jwtSecret, userId, tenantId, orgId, kRefreshTokenExpirySeconds, sessionId);
     if (tokenOut.empty())
     {
         return std::optional<std::string>(R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})");
     }
 
-    auto keyResult = KeyBuilder::Build("identity", "refresh_tokens", userId);
-    if (!keyResult.has_value())
-    {
-        return std::optional<std::string>(R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
-    }
-
-    json record;
-    record["token"]      = tokenOut;
-    record["updated_at"] = GetCurrentTimestamp();
-    if (!s_storage->Put(keyResult.value(), record.dump()))
-    {
-        return std::optional<std::string>(R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
-    }
+    recordOut["session_id"]     = sessionId;
+    recordOut["refresh_digest"] = Sha256Hex(tokenOut);
+    recordOut["updated_at"]     = GetCurrentTimestamp();
     return std::nullopt;
 }
 
@@ -598,16 +630,42 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         if (!VerifyPassword(pass, BuildStoredHash(u)))
             return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
 
+        // A-04 (disabled half): only an active account may sign in. The gate
+        // sits AFTER the PBKDF2 work and answers with the byte-identical
+        // INVALID_CREDENTIALS envelope — no account-status oracle in the
+        // body and no timing split (the equal-work discipline). The same
+        // precondition is revalidated inside the serialized commit (P-11).
+        if (u.value("status", std::string()) != kUserStatusActive)
+            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+
+        const std::string sessionId = GenerateSessionId();
+        if (sessionId.empty())
+            return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
+
         std::vector<std::string> permissions = FlattenRolePermissions(u);
-        std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions);
+        std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions, sessionId);
         if (tok.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
-        // D-04: login issues the access + rotating refresh pair; the mint
-        // overwrites the latest-wins record, invalidating any previous login's
-        // refresh credential.
+        // D-04/D-15: login issues the access + rotating refresh pair; the
+        // record write goes through the ONE serialized mechanism (D-02) —
+        // latest-login-wins, invalidating any previous login's session.
         std::string refreshTok;
-        if (auto err = IssueRefreshToken(userId, u.value("tenant_id",""), u.value("organization_id",""), refreshTok))
+        json sessionRecord;
+        if (auto err = IssueRefreshToken(userId, u.value("tenant_id",""), u.value("organization_id",""), sessionId, refreshTok, sessionRecord))
             return *err;
+
+        const SessionMutationResult committed = s_sessionStore->ReplaceSession(userId, sessionRecord);
+        if (committed == SessionMutationResult::NoMatch)
+        {
+            // The account was deleted or disabled between the credential
+            // check and the serialized commit (P-11) — same denial envelope,
+            // nothing written.
+            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+        }
+        if (committed == SessionMutationResult::StorageError)
+        {
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
@@ -617,8 +675,36 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
       catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
 }
 
-static std::string auth_logout(const RequestContext&, const std::string&, const std::string&, const std::string&)
-{ return R"({"success":true})"; }
+/**
+ * @brief      Revoke the caller's session (CR-01/D-15): logout deletes the session record
+ *
+ * The session dies when the record dies: the stored digest is gone, so the
+ * refresh credential is dead, and the sid no longer matches any record. The
+ * revoke is conditional on the sid under the mutex (D-02): a superseded
+ * session can never delete or restore its successor — a NoMatch logout
+ * answers the SAME success envelope with NO storage mutation, revealing
+ * nothing. A genuinely absent record is idempotent success; a failed read or
+ * Delete is a STORAGE_ERROR, never success.
+ */
+static std::string auth_logout(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
+{
+    if (ctx.userId.empty())
+        return R"({"error":{"code":"UNAUTHORIZED","message":"No authenticated user"}})";
+
+    switch (s_sessionStore->RevokeIfSessionMatches(ctx.userId, ctx.sessionId))
+    {
+        case SessionMutationResult::Success:
+            // Idempotent: covers the genuinely-absent record too.
+            return R"({"success":true})";
+        case SessionMutationResult::NoMatch:
+            // Superseded (or sid-less pre-upgrade token): reveal nothing,
+            // touch nothing — the successor's session survives.
+            return R"({"success":true})";
+        case SessionMutationResult::StorageError:
+        default:
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+    }
+}
 
 static std::string auth_getCurrentUser(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
 {
@@ -632,6 +718,12 @@ static std::string auth_getCurrentUser(const RequestContext& ctx, const std::str
 
 static std::string auth_refreshToken(const RequestContext&, const std::string&, const std::string&, const std::string& body)
 {
+    // All post-validation denials share ONE envelope — absent, superseded,
+    // legacy-record and disabled-account refreshes are indistinguishable (no
+    // state oracle).
+    static constexpr const char* kInvalidRefresh =
+        R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
+
     try {
         json req = json::parse(body);
         // D-03: the wire field is refresh_token; the legacy token field no
@@ -641,48 +733,87 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         std::string presented = req["refresh_token"].get<std::string>();
 
         // D-04: STRICT validation — zero leeway; the stored latest-wins record
-        // is the single validity notion. Then re-resolve the user's CURRENT
-        // roles from storage — never carry the old credential's perms claim,
-        // so a revoked role dies at the next refresh.
+        // is the single validity notion.
         RequestContext ctx;
         if (!ValidateJwtToken(presented, s_jwtSecret, ctx, 0))
             return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
 
-        auto rrKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
-        if (!rrKey.has_value())
-            return R"({"error":{"code":"INVALID_TOKEN","message":"No active session — sign in again"}})";
-        std::string recordStr;
-        if (!s_storage->Get(rrKey.value(), recordStr))
-            return R"({"error":{"code":"INVALID_TOKEN","message":"No active session — sign in again"}})";
-        json record = json::parse(recordStr);
-        std::string stored = record.value("token", std::string());
-        // Constant-time compare: equal sizes first, then CRYPTO_memcmp. A
-        // mismatch means the presented credential was superseded (rotated or
-        // a newer login) — there is no window where both are valid.
-        if (stored.size() != presented.size() ||
-            CRYPTO_memcmp(stored.data(), presented.data(), presented.size()) != 0)
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
+        // A-07/IN-06: only a refresh-typed credential may rotate — an access
+        // token is a capability for API calls, never a refresh credential.
+        if (ctx.tokenType != kTokenTypeRefresh)
+            return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
 
+        // A-04 (disabled half): the account must be active BEFORE any
+        // mutation — a denied refresh consumes nothing. An unreadable user
+        // row is a STORAGE_ERROR (a read failure is never absence, P-03); a
+        // missing, corrupt or non-active account is the shared denial
+        // envelope above.
         auto ukr = KeyBuilder::Build("identity", "users", ctx.userId);
-        if (!ukr.has_value()) return R"({"error":{"code":"INVALID_TOKEN","message":"Account no longer exists"}})";
+        if (!ukr.has_value()) return kInvalidRefresh;
         std::string userStr;
-        if (!s_storage->Get(ukr.value(), userStr))
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Account no longer exists"}})";
+        const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
+        if (userProbe == ReadResult::Error)
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        if (userProbe == ReadResult::NotFound) return kInvalidRefresh;
+        json u;
+        try { u = json::parse(userStr); }
+        catch (const json::exception&) { return kInvalidRefresh; }
+        if (u.value("status", std::string()) != kUserStatusActive) return kInvalidRefresh;
 
-        json u = json::parse(userStr);
+        // The stored record's session_id — rotation PRESERVES the session (a
+        // device refreshing must not evict itself, D-15). A record without a
+        // session_id (pre-upgrade plaintext shape) is rejected on read: the
+        // credential is revoked and the client must re-login once (A-08/A-15).
+        auto rrKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
+        if (!rrKey.has_value()) return kInvalidRefresh;
+        std::string recordStr;
+        const ReadResult recordProbe = s_storage->TryGet(rrKey.value(), recordStr);
+        if (recordProbe == ReadResult::Error)
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        if (recordProbe == ReadResult::NotFound) return kInvalidRefresh;
+        json record;
+        try { record = json::parse(recordStr); }
+        catch (const json::exception&) { return kInvalidRefresh; }
+        const std::string sessionId = record.value("session_id", std::string());
+        if (sessionId.empty()) return kInvalidRefresh;
+
+        // Re-resolve the user's CURRENT roles from storage — never carry the
+        // old credential's perms claim, so a revoked role dies at the next
+        // refresh (the existing mint source; plan 04's ResolveLivePermissions
+        // replaces it in the same TU).
         std::vector<std::string> permissions = FlattenRolePermissions(u);
-        std::string nw = CreateJwtToken(s_jwtSecret, ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), kTokenExpirySeconds, permissions);
+
+        // P-04 mint-before-commit: ONE complete candidate pair (preserved sid,
+        // fresh jti) is minted BEFORE the serialized mutation, and only
+        // RotateIfDigestMatches can install the candidate's digest — so the
+        // persisted digest always matches the credential this response
+        // returns, and every failure leaves the previous digest intact.
+        std::string nw = CreateJwtToken(s_jwtSecret, ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), kTokenExpirySeconds, permissions, sessionId);
         if (nw.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
-        // Rotation: mint the NEW refresh credential and overwrite the record —
-        // the previous credential dies with the same Put.
-        std::string newRefresh;
-        if (auto err = IssueRefreshToken(ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), newRefresh))
+        std::string candidateRefresh;
+        json candidateRecord;
+        if (auto err = IssueRefreshToken(ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), sessionId, candidateRefresh, candidateRecord))
             return *err;
+
+        const SessionMutationResult rotation =
+            s_sessionStore->RotateIfDigestMatches(ctx.userId, Sha256Hex(presented), candidateRecord);
+        if (rotation == SessionMutationResult::NoMatch)
+        {
+            // Absent, superseded, legacy or mismatched — one envelope; the
+            // candidate is discarded and the previous digest untouched.
+            return kInvalidRefresh;
+        }
+        if (rotation == SessionMutationResult::StorageError)
+        {
+            // The previous digest is intact — the client can retry with the
+            // same refresh credential (the P-04 no-strand contract).
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
-        json r; r["access_token"]=nw; r["refresh_token"]=newRefresh; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
+        json r; r["access_token"]=nw; r["refresh_token"]=candidateRefresh; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
         return r.dump();
     } catch (const json::parse_error&) { return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})"; }
       catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
@@ -709,7 +840,8 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
 static constexpr unsigned int kUuidHexLength    = 32;
 static constexpr uint8_t      kHexDigitMax      = 15;
 static constexpr const char*  kHexChars         = "0123456789abcdef";
-static constexpr const char*  kUserStatusActive = "active";
+// kUserStatusActive lives in identity/SessionStore.hpp — one home shared
+// with the session-commit precondition (P-11).
 
 /// Generate a random UUID (32 hex characters, no hyphens)
 static std::string GenerateUserUuid() noexcept
@@ -1225,7 +1357,10 @@ static std::string users_delete(const RequestContext& ctx, const std::string& /*
                 deletes.push_back(emailKey.value());
             }
         }
-        if (!s_storage->WriteBatch({}, deletes))
+        // D-15c: the session record dies in the SAME batch as the user row
+        // and the login index — administrative revocation is atomic with the
+        // account removal, through the ONE session-mutation mechanism.
+        if (s_sessionStore->RevokeWithUser(id, {}, deletes) != SessionMutationResult::Success)
         {
             return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
         }
@@ -1826,6 +1961,11 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
     auto* s = locator.GetService<std::string>(Fnv1a("JwtSecret"));
     if (s) s_jwtSecret = *s;
     if (!s_storage) return;
+
+    // P-04 store lifetime: rebind the session-mutation mechanism to the
+    // registered engine — ONE instance, shared by every session mutation;
+    // test fixtures re-init it the same way on every init call.
+    s_sessionStore.emplace(*s_storage);
 
     // D-03: deployment mode is resolved from the locator exactly like the
     // JWT secret — never from the environment here. An absent service means
