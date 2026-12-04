@@ -29,6 +29,7 @@
 #include "storage/KeyBuilder.hpp"
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
+#include "identity/SessionStore.hpp"
 #include "identity/identity_auth_handlers.hpp"
 #include "base/DeploymentMode.hpp"
 #include "base/http_error_status.hpp"
@@ -1623,15 +1624,25 @@ TEST_F(AuthLoginTest, RealHandler_Login_IssuesRefreshToken)
     EXPECT_TRUE(loginRole.contains("id")) << loginRole.dump();
     EXPECT_TRUE(loginRole.contains("scope")) << loginRole.dump();
 
-    // The engine holds the latest-wins record and it carries exactly the
-    // credential that was returned.
+    // The engine holds the latest-wins session record. 23.2-03 record-shape
+    // migration (B-J(b), retire-with-mapping discipline): the OLD assertion
+    //     EXPECT_EQ(issued, record.at("token").get<std::string>());
+    // read the pre-upgrade plaintext record shape; the record now stores the
+    // SHA-256 DIGEST of the issued credential plus the session_id (never the
+    // credential itself — A-08/WR-10), so the same coverage intent asserts
+    // refresh_digest == Sha256Hex(issued) here. Coverage is unchanged — the
+    // stored record still pins exactly the credential that was returned.
     auto recordKey = KeyBuilder::Build("identity", "refresh_tokens", "user-rotate-001");
     ASSERT_TRUE(recordKey.has_value());
     std::string recordStr;
     ASSERT_TRUE(m_engine->Get(recordKey.value(), recordStr));
     json record = json::parse(recordStr);
-    EXPECT_EQ(issued, record.at("token").get<std::string>())
-        << "the stored latest-wins record must equal the issued credential";
+    EXPECT_EQ(Sha256Hex(issued), record.at("refresh_digest").get<std::string>())
+        << "the stored latest-wins record must carry the digest of the issued credential";
+    EXPECT_FALSE(record.contains("token"))
+        << "the plaintext credential must never be stored (A-08/WR-10)";
+    EXPECT_FALSE(record.at("session_id").get<std::string>().empty())
+        << "the session record must carry its session_id (D-15)";
 }
 
 TEST_F(AuthLoginTest, RealHandler_Refresh_RotatesLatestWins)
@@ -2061,10 +2072,12 @@ TEST_F(AuthLoginTest, UsersUpdate_MaliciousRoleId_KeepsEnvelopeValid)
 // the mode it exercises.
 
 /// Test-local engine decorator (B-C iii): forwards every call to the wrapped
-/// engine and can inject a single WriteBatch failure. Records whether a
-/// WriteBatch was ATTEMPTED so a test can prove the bootstrap reached the
-/// batch and failed there rather than being skipped. Plan 03 extends this
-/// with read/put/delete failure flags.
+/// engine and can inject one-shot failures — a read (Get or TryGet: both map
+/// to the ReadResult triage the session machinery consumes), a Put, a
+/// Delete, or a WriteBatch. Records whether a WriteBatch was ATTEMPTED so a
+/// test can prove the bootstrap reached the batch and failed there rather
+/// than being skipped. Every flag is ONE-SHOT: the next matching call fails
+/// once, then the flag clears itself.
 class FailingEngine : public IStorageEngine
 {
 public:
@@ -2075,24 +2088,49 @@ public:
 
     bool m_failNextWriteBatch = false;  ///< Arm the next WriteBatch to fail
     bool m_writeBatchAttempted = false; ///< Set when WriteBatch is reached
+    bool m_failNextGet = false;         ///< Arm the next read (Get or TryGet) to fail
+    bool m_failNextPut = false;         ///< Arm the next Put to fail
+    bool m_failNextDelete = false;      ///< Arm the next Delete to fail
 
     bool Put(const std::string& key, const std::string& value) noexcept override
     {
+        if (m_failNextPut)
+        {
+            m_failNextPut = false;
+            return false;
+        }
         return m_wrapped.Put(key, value);
     }
 
     bool Get(const std::string& key, std::string& value_out) noexcept override
     {
+        if (m_failNextGet)
+        {
+            m_failNextGet = false;
+            value_out.clear();
+            return false;
+        }
         return m_wrapped.Get(key, value_out);
     }
 
     ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override
     {
+        if (m_failNextGet)
+        {
+            m_failNextGet = false;
+            value_out.clear();
+            return ReadResult::Error;
+        }
         return m_wrapped.TryGet(key, value_out);
     }
 
     bool Delete(const std::string& key) noexcept override
     {
+        if (m_failNextDelete)
+        {
+            m_failNextDelete = false;
+            return false;
+        }
         return m_wrapped.Delete(key);
     }
 
@@ -2505,4 +2543,499 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapFailedBatchWritesNot
     std::string marker;
     EXPECT_EQ(ReadResult::NotFound, failingEngine.TryGet(BootstrapMarkerKey(), marker))
         << "a failed bootstrap must not be marked complete";
+}
+
+// ============================================================================
+// Session-revocation contract (23.2-03, D-02/D-15): the ONE serialized
+// session-mutation mechanism — sid mint/preserve/revoke, digest records,
+// single-use rotation, real logout, batch admin revocation — plus the D-02
+// atomicity correction (storage failure is never success; a superseded
+// logout cannot touch its successor) and the P-03/P-04/P-11 read-triage and
+// commit-recheck cases. Every case is a synchronous m_pm.Route dispatch on
+// the fresh RocksDB fixture — zero timed waits.
+// ============================================================================
+
+/// The session-record key for a user (the SessionStore-owned key), for
+/// direct engine probes in the revocation contract tests.
+static std::string SessionRecordKeyFor(const std::string& userId)
+{
+    return KeyBuilder::Build("identity", "refresh_tokens", userId).value();
+}
+
+/// Route a login through the REAL handler and return the parsed response.
+static json LoginViaRoute(PluginManager&        pm,
+                          const RequestContext& ctx,
+                          const std::string&     email,
+                          const std::string&     password)
+{
+    json body;
+    body["email"]    = email;
+    body["password"] = password;
+    return json::parse(pm.Route(ctx, "POST", "/api/v1/auth/login", body.dump()));
+}
+
+/// Route a refresh through the REAL handler and return the parsed response.
+static json RefreshViaRoute(PluginManager& pm, const RequestContext& ctx, const std::string& refreshToken)
+{
+    json body;
+    body["refresh_token"] = refreshToken;
+    return json::parse(pm.Route(ctx, "POST", "/api/v1/auth/refresh", body.dump()));
+}
+
+/// True when every char is a lowercase hex digit.
+static bool IsLowercaseHex(const std::string& value)
+{
+    for (const char c : value)
+    {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LoginMintsSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    ASSERT_TRUE(record.contains("session_id"));
+    const std::string sid = record.at("session_id").get<std::string>();
+    ASSERT_EQ(32u, sid.size()) << "the session id is 16 bytes hex-encoded (D-15)";
+    EXPECT_TRUE(IsLowercaseHex(sid)) << "the session id is lowercase hex: " << sid;
+
+    // Claim plumbing end to end: the access token carries the same sid.
+    RequestContext tokenCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(),
+                                 kTestSecret, tokenCtx));
+    EXPECT_EQ(sid, tokenCtx.sessionId);
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_SecondLoginRotatesSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto first = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const auto second = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump();
+
+    RequestContext firstCtx;
+    ASSERT_TRUE(ValidateJwtToken(first.at("access_token").get<std::string>(), kTestSecret, firstCtx));
+    RequestContext secondCtx;
+    ASSERT_TRUE(ValidateJwtToken(second.at("access_token").get<std::string>(), kTestSecret, secondCtx));
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+
+    EXPECT_NE(firstCtx.sessionId, secondCtx.sessionId)
+        << "each login mints a fresh session id (D-15)";
+    EXPECT_EQ(secondCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the record carries the SECOND login's session (latest-login-wins)";
+    EXPECT_NE(firstCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the first token's session is no longer the record's";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LogoutDeletesRecord)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // The caller ctx the middleware would build: userId + sid from the token.
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+
+    // CR-01: the record is GONE.
+    std::string leftover;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-test-001"), leftover))
+        << "logout must delete the session record";
+
+    // The pre-logout ctx no longer matches any record: the refresh credential
+    // is dead too.
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a logged-out session must not refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LogoutWithoutUserIdReturnsUnauthorized)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    RequestContext anonCtx; // no userId
+    auto resp = json::parse(m_pm.Route(anonCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("UNAUTHORIZED", resp.at("error").at("code").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_RefreshPreservesSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const std::string originalSid =
+        json::parse(recordStr).at("session_id").get<std::string>();
+
+    const auto refreshed =
+        RefreshViaRoute(m_pm, m_ctx, login.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(refreshed.contains("error")) << refreshed.dump();
+
+    std::string rotatedStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), rotatedStr));
+    const json rotated = json::parse(rotatedStr);
+    EXPECT_EQ(originalSid, rotated.at("session_id").get<std::string>())
+        << "rotation must PRESERVE the session — no self-eviction (D-15)";
+
+    RequestContext tokenCtx;
+    ASSERT_TRUE(ValidateJwtToken(refreshed.at("access_token").get<std::string>(),
+                                 kTestSecret, tokenCtx));
+    EXPECT_EQ(originalSid, tokenCtx.sessionId);
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_MissingRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // The record-mutation pattern (the established direct-engine way): remove
+    // the record, then prove the mechanism fails closed at its boundary.
+    ASSERT_TRUE(m_engine->Delete(SessionRecordKeyFor("user-test-001")));
+
+    json candidate;
+    candidate["session_id"]     = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    candidate["refresh_digest"] = Sha256Hex("candidate-credential");
+    candidate["updated_at"]     = "2026-01-01T00:00:00Z";
+    SessionStore store(*m_engine);
+    EXPECT_EQ(SessionMutationResult::NoMatch,
+              store.RotateIfDigestMatches("user-test-001", Sha256Hex(issuedRefresh), candidate))
+        << "rotation must fail closed on an absent record";
+
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a session with no record must not refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_PreUpgradeRecordWithoutSessionIdFailsRefresh)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // Hand-craft the pre-upgrade shape (plaintext token, no session_id, no
+    // refresh_digest) over the live record — the direct-engine mutation way.
+    json legacy;
+    legacy["token"]      = issuedRefresh;
+    legacy["updated_at"] = "2026-01-01T00:00:00Z";
+    ASSERT_TRUE(m_engine->Put(SessionRecordKeyFor("user-test-001"), legacy.dump()));
+
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a pre-upgrade sessionless record must never refresh — reject-on-read "
+           "is revocation (A-08/A-15), one re-login";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_UserDeleteRevokesSession)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("victim-session@test.com", kTestPassword, "user-victim-session-001");
+
+    // Log in as the target — its session record is live.
+    const auto login = LoginViaRoute(m_pm, m_ctx, "victim-session@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    std::string present;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-victim-session-001"), present))
+        << "precondition: the target holds a live session record";
+
+    // Admin caller (the fixture default carries identity:users:write via *:*).
+    auto resp = json::parse(
+        m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-victim-session-001", ""));
+    ASSERT_FALSE(resp.contains("error")) << resp.dump();
+
+    std::string leftover;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-victim-session-001"), leftover))
+        << "users_delete must revoke the session in the same WriteBatch (D-15c)";
+}
+
+// ----------------------------------------------------------------------------
+// The owner's D-02 atomicity correction: storage failure is never success,
+// and a superseded session can never delete or restore its successor.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_LogoutStorageFailureReturnsStorageError)
+{
+    // Wrap FIRST so init binds the handlers' store to the decorator.
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    failingEngine.m_failNextDelete = true;
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("STORAGE_ERROR", resp.at("error").at("code").get<std::string>())
+        << "a failed Delete must never report the session revoked (D-02)";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_SupersededLogoutCannotDeleteSuccessor)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto first = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const auto second = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump();
+
+    RequestContext staleCtx;
+    ASSERT_TRUE(ValidateJwtToken(first.at("access_token").get<std::string>(), kTestSecret, staleCtx));
+
+    // A superseded logout answers success — but reveals nothing and TOUCHES
+    // nothing: the successor's record survives (the D-02 headline case).
+    auto resp = json::parse(m_pm.Route(staleCtx, "POST", "/api/v1/auth/logout", ""));
+    EXPECT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    RequestContext successorCtx;
+    ASSERT_TRUE(ValidateJwtToken(second.at("access_token").get<std::string>(), kTestSecret, successorCtx));
+    EXPECT_EQ(successorCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the successor's session survived the superseded logout";
+    EXPECT_EQ(Sha256Hex(second.at("refresh_token").get<std::string>()),
+              record.at("refresh_digest").get<std::string>())
+        << "the successor's credential digest is untouched";
+
+    // ...and the successor's token still refreshes.
+    auto refreshed =
+        RefreshViaRoute(m_pm, m_ctx, second.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(refreshed.contains("error")) << refreshed.dump();
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_RotateStorageFailureLeavesRecordIntact)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), before));
+
+    failingEngine.m_failNextPut = true;
+    auto failed = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(failed.contains("error")) << failed.dump();
+    EXPECT_EQ("STORAGE_ERROR", failed.at("error").at("code").get<std::string>())
+        << "a failed rotation write is an error, never success (D-02)";
+
+    // The record is UNCHANGED — single-use did not consume the credential.
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), after));
+    EXPECT_EQ(json::parse(before), json::parse(after))
+        << "the failed rotation must leave session_id and refresh_digest intact";
+
+    // The old credential still works once the one-shot failure cleared.
+    auto retried = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_FALSE(retried.contains("error")) << retried.dump()
+        << "the previous digest must survive a failed rotation (P-04)";
+}
+
+// ----------------------------------------------------------------------------
+// Read-failure triage and the serialized commit (P-03/P-04/P-11): a read
+// failure is a STORAGE_ERROR never mistaken for absence, a failed mutation
+// never strands the client, rotation is single-use, and the login commit
+// revalidates the account inside the mutex.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_LogoutReadErrorReturnsStorageErrorNotSuccess)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    failingEngine.m_failNextGet = true;
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("STORAGE_ERROR", resp.at("error").at("code").get<std::string>())
+        << "logout never reports success on a failed read — the session may "
+           "still be live (P-03)";
+
+    // The failure flag was one-shot: a direct engine Get shows the record
+    // STILL PRESENT with its original digest.
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    EXPECT_EQ(Sha256Hex(issuedRefresh), record.at("refresh_digest").get<std::string>())
+        << "the failed read must not have mutated the session";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_RefreshSucceedsOnSecondAttemptAfterReadFailure)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    failingEngine.m_failNextGet = true;
+    auto failed = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(failed.contains("error")) << failed.dump();
+    EXPECT_EQ("STORAGE_ERROR", failed.at("error").at("code").get<std::string>())
+        << "a mutation-time read error is a storage error, never absence (P-03)";
+
+    // The previous digest is intact: the retry with the SAME credential
+    // succeeds (the P-04 no-strand contract)...
+    auto retried = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_FALSE(retried.contains("error")) << retried.dump()
+        << "a failed mutation never strands the client";
+
+    // ...and the returned credential works on the NEXT refresh.
+    auto next = RefreshViaRoute(m_pm, m_ctx, retried.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(next.contains("error")) << next.dump()
+        << "the credential returned after the failed attempt must be live";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_ConcurrentRotationCommitsExactlyOneSuccessor)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+    const std::string presentedDigest = Sha256Hex(issuedRefresh);
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const std::string preservedSid =
+        json::parse(recordStr).at("session_id").get<std::string>();
+
+    // Deterministic interleaving at the owning-module boundary (synchronous):
+    // two immediate-succession rotations with the SAME presented digest but
+    // two different candidates — exactly ONE commits (single-use, A-13).
+    auto candidate = [&preservedSid](const std::string& seed)
+    {
+        json record;
+        record["session_id"]     = preservedSid;
+        record["refresh_digest"] = Sha256Hex(seed);
+        record["updated_at"]     = "2026-01-01T00:00:00Z";
+        return record;
+    };
+
+    SessionStore store(*m_engine);
+    const SessionMutationResult first =
+        store.RotateIfDigestMatches("user-test-001", presentedDigest, candidate("first-candidate"));
+    const SessionMutationResult second =
+        store.RotateIfDigestMatches("user-test-001", presentedDigest, candidate("second-candidate"));
+
+    EXPECT_EQ(SessionMutationResult::Success, first);
+    EXPECT_EQ(SessionMutationResult::NoMatch, second)
+        << "the second presentation of the same digest is dead — single-use";
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), after));
+    EXPECT_EQ(Sha256Hex("first-candidate"),
+              json::parse(after).at("refresh_digest").get<std::string>())
+        << "the stored digest is the SUCCESS candidate's";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_LoginCommitFailsForDeletedUser)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The commit-time account revalidation (P-11), aimed DIRECTLY at the
+    // mechanism: routing a full login after deleting the user row never
+    // reaches the commit recheck (the handler's own credential lookup
+    // rejects first, so a Route-level case would pass vacuously). REMOVE
+    // the recheck inside ReplaceSession and this test MUST FAIL.
+    auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+
+    json candidate;
+    candidate["session_id"]     = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    candidate["refresh_digest"] = Sha256Hex("candidate-credential");
+    candidate["updated_at"]     = "2026-01-01T00:00:00Z";
+
+    SessionStore store(*m_engine);
+    EXPECT_EQ(SessionMutationResult::NoMatch, store.ReplaceSession("user-test-001", candidate))
+        << "the serialized commit must revalidate the account inside the mutex";
+
+    std::string written;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-test-001"), written))
+        << "no session row may be written for a deleted user";
+}
+
+// ----------------------------------------------------------------------------
+// Purpose claims (D-05): typ enforcement at the refresh boundary, and the
+// record stores a digest, never the credential.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_PurposeClaims_RefreshRejectsAccessTokenCredential)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Present the ACCESS token where only a refresh credential belongs —
+    // typ enforcement at the refresh boundary (A-07/IN-06).
+    auto denied = RefreshViaRoute(m_pm, m_ctx, login.at("access_token").get<std::string>());
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_PurposeClaims_RecordStoresDigestNotCredential)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+
+    EXPECT_EQ(std::string::npos, recordStr.find(issuedRefresh))
+        << "the plaintext credential must never appear in the record bytes (A-08)";
+    const json record = json::parse(recordStr);
+    const std::string digest = record.at("refresh_digest").get<std::string>();
+    EXPECT_EQ(64u, digest.size()) << "the digest is SHA-256 hex";
+    EXPECT_TRUE(IsLowercaseHex(digest)) << "the digest is lowercase hex: " << digest;
 }
