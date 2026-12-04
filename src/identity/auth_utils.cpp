@@ -38,7 +38,8 @@ std::string CreateJwtToken(
     const std::string& tenantId,
     const std::string& orgId,
     int                expirySeconds,
-    const std::vector<std::string>& permissions) noexcept
+    const std::vector<std::string>& permissions,
+    const std::string& sessionId) noexcept
 {
     try
     {
@@ -53,9 +54,12 @@ std::string CreateJwtToken(
                          .set_payload_claim("tenant", jwt::claim(tenantId))
                          .set_payload_claim("org", jwt::claim(orgId))
                          .set_payload_claim("perms", jwt::claim(permissions.begin(), permissions.end()))
-                         .sign(jwt::algorithm::hs256{secret});
-
-        return token;
+                         .set_payload_claim("typ", jwt::claim(std::string(kTokenTypeAccess)));
+        if (!sessionId.empty())
+        {
+            token.set_payload_claim("sid", jwt::claim(sessionId));
+        }
+        return token.sign(jwt::algorithm::hs256{secret});
     }
     catch (...)
     {
@@ -68,7 +72,8 @@ std::string CreateRefreshToken(
     const std::string& userId,
     const std::string& tenantId,
     const std::string& orgId,
-    int                expirySeconds) noexcept
+    int                expirySeconds,
+    const std::string& sessionId) noexcept
 {
     try
     {
@@ -91,6 +96,11 @@ std::string CreateRefreshToken(
         const auto now = std::chrono::system_clock::now();
         const auto exp = now + std::chrono::seconds{expirySeconds};
 
+        // A-14: build the empty perms claim from ONE named vector — the
+        // begin()/end() pair must span a single object, never two distinct
+        // temporaries (undefined behavior).
+        const std::vector<std::string> noPermissions;
+
         auto token = jwt::create()
                          .set_type("JWS")
                          .set_issued_at(now)
@@ -99,11 +109,13 @@ std::string CreateRefreshToken(
                          .set_payload_claim("sub", jwt::claim(userId))
                          .set_payload_claim("tenant", jwt::claim(tenantId))
                          .set_payload_claim("org", jwt::claim(orgId))
-                         .set_payload_claim("perms", jwt::claim(std::vector<std::string>{}.begin(),
-                                                                std::vector<std::string>{}.end()))
-                         .sign(jwt::algorithm::hs256{secret});
-
-        return token;
+                         .set_payload_claim("perms", jwt::claim(noPermissions.begin(), noPermissions.end()))
+                         .set_payload_claim("typ", jwt::claim(std::string(kTokenTypeRefresh)));
+        if (!sessionId.empty())
+        {
+            token.set_payload_claim("sid", jwt::claim(sessionId));
+        }
+        return token.sign(jwt::algorithm::hs256{secret});
     }
     catch (...)
     {
@@ -139,6 +151,17 @@ bool ValidateJwtToken(
                     ctx_out.permissions.push_back(entry.get<std::string>());
                 }
             }
+        }
+        // Session/credential-type claims (D-05): empty on pre-claim tokens.
+        ctx_out.sessionId.clear();
+        if (decoded.has_payload_claim("sid"))
+        {
+            ctx_out.sessionId = decoded.get_payload_claim("sid").as_string();
+        }
+        ctx_out.tokenType.clear();
+        if (decoded.has_payload_claim("typ"))
+        {
+            ctx_out.tokenType = decoded.get_payload_claim("typ").as_string();
         }
         ctx_out.authenticated  = true;
 
@@ -213,34 +236,32 @@ bool VerifyPassword(
     return std::equal(derived.begin(), derived.end(), stored.hash.begin());
 }
 
-bool RefreshJwtToken(
-    const std::string& token,
-    const std::string& secret,
-    int                leewaySeconds,
-    std::string&       newToken_out,
-    int                expirySeconds,
-    const std::vector<std::string>& permissions) noexcept
+std::string Sha256Hex(const std::string& input) noexcept
 {
-    try
+    if (input.empty())
     {
-        auto decoded = jwt::decode(token);
-
-        jwt::verify()
-            .allow_algorithm(jwt::algorithm::hs256{secret})
-            .leeway(static_cast<size_t>(leewaySeconds))
-            .verify(decoded);
-
-        newToken_out = CreateJwtToken(
-            secret,
-            decoded.get_payload_claim("sub").as_string(),
-            decoded.get_payload_claim("tenant").as_string(),
-            decoded.get_payload_claim("org").as_string(),
-            expirySeconds,
-            permissions);
-        return !newToken_out.empty();
+        return {};
     }
-    catch (...)
+
+    // One-shot EVP digest — same OpenSSL EVP usage family as HashPassword's
+    // PKCS5_PBKDF2_HMAC below in this file.
+    static constexpr unsigned int kSha256DigestLength = 32;
+    unsigned char       digest[kSha256DigestLength];
+    unsigned int        digestLength = 0;
+    if (EVP_Digest(input.data(), input.size(), digest, &digestLength,
+                   EVP_sha256(), nullptr) != 1 ||
+        digestLength != kSha256DigestLength)
     {
-        return false;
+        return {};
     }
+
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(digestLength * 2);
+    for (unsigned char b : digest)
+    {
+        hex += kHexDigits[(b >> 4) & 0xF];
+        hex += kHexDigits[b & 0xF];
+    }
+    return hex;
 }

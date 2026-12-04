@@ -13,6 +13,15 @@
 #include "singleton/IPlugin.hpp"
 
 ///
+/// Payload typ claim values (D-05): the credential-type discriminator minted
+/// on every credential — "access" by CreateJwtToken, "refresh" by
+/// CreateRefreshToken. The refresh boundary rejects an access-typed
+/// credential (A-07/IN-06); the header typ stays "JWS".
+///
+inline constexpr char kTokenTypeAccess[]  = "access";
+inline constexpr char kTokenTypeRefresh[] = "refresh";
+
+///
 /// PBKDF2 password hash result containing the derived key, salt, and iteration count.
 ///
 struct PasswordHash
@@ -23,15 +32,18 @@ struct PasswordHash
 };
 
 ///
-/// Create an HS256-signed JWT token with identity claims.
+/// Create an HS256-signed JWT access token with identity claims.
 /// Emits the ACL-CONTRACT-01 claim names: sub (userId), tenant (tenantId),
-/// org (orgId), and perms (flattened {domain}:{action} permission list).
+/// org (orgId), and perms (flattened {domain}:{action} permission list), plus
+/// the credential-type claim typ = "access" (intrinsic to this function) and,
+/// when sessionId is non-empty, the session discriminator claim sid.
 /// @param secret          Signing secret (minimum 32 bytes recommended)
 /// @param userId          User identifier claim (sub)
 /// @param tenantId        Tenant identifier claim (tenant)
 /// @param orgId           Organization identifier claim (org)
 /// @param expirySeconds   Token lifetime in seconds (default 3600)
 /// @param permissions     Flattened permission strings for the perms claim (default empty)
+/// @param sessionId       Session discriminator for the sid claim (default empty — omit the claim)
 /// @return Compact JWT string in header.payload.signature format
 ///
 std::string CreateJwtToken(
@@ -40,7 +52,8 @@ std::string CreateJwtToken(
     const std::string& tenantId,
     const std::string& orgId,
     int                expirySeconds = 3600,
-    const std::vector<std::string>& permissions = {}) noexcept;
+    const std::vector<std::string>& permissions = {},
+    const std::string& sessionId = "") noexcept;
 
 ///
 /// Create an HS256-signed JWT refresh credential with identity claims and a
@@ -49,12 +62,15 @@ std::string CreateJwtToken(
 /// token) and always embeds a unique jti: two credentials minted for the same
 /// user within the same second must still differ byte-for-byte, which the
 /// latest-wins refresh-record comparison (D-04) depends on — CreateJwtToken's
-/// second-resolution iat/exp claims alone cannot guarantee that.
+/// second-resolution iat/exp claims alone cannot guarantee that. The
+/// credential carries typ = "refresh" (intrinsic) and, when sessionId is
+/// non-empty, the sid claim — refresh rotation PRESERVES the session (D-15).
 /// @param secret          Signing secret (minimum 32 bytes recommended)
 /// @param userId          User identifier claim (sub)
 /// @param tenantId        Tenant identifier claim (tenant)
 /// @param orgId           Organization identifier claim (org)
 /// @param expirySeconds   Credential lifetime in seconds
+/// @param sessionId       Session discriminator for the sid claim (default empty — omit the claim)
 /// @return Compact JWT string in header.payload.signature format, empty on failure
 ///
 std::string CreateRefreshToken(
@@ -62,12 +78,15 @@ std::string CreateRefreshToken(
     const std::string& userId,
     const std::string& tenantId,
     const std::string& orgId,
-    int                expirySeconds) noexcept;
+    int                expirySeconds,
+    const std::string& sessionId = "") noexcept;
 
 ///
 /// Validate an HS256-signed JWT token and extract claims into a RequestContext.
 /// Populates ctx_out.userId/tenantId/organizationId from the sub/tenant/org
-/// claims and ctx_out.permissions from the perms claim when present.
+/// claims, ctx_out.permissions from the perms claim when present, and
+/// ctx_out.sessionId/tokenType from the sid/typ claims when present (both
+/// stay empty on pre-claim tokens).
 /// @param token          Compact JWT string to validate
 /// @param secret         Signing secret to verify against
 /// @param ctx_out        Output context populated on success
@@ -99,28 +118,13 @@ bool VerifyPassword(
     const PasswordHash&   stored) noexcept;
 
 ///
-/// Validate a JWT token with extended leeway for refresh operations.
-/// Allows tokens that are recently expired (within the leeway window) to be
-/// accepted and mints a replacement with a fresh expiry. The new token
-/// carries the caller-SUPPLIED permission list, never the old token's perms
-/// claim — callers must re-resolve the user's current roles from storage so
-/// revoked permissions cannot survive a refresh. Callers that need a storage
-/// hop between validation and minting should use
-/// ValidateJwtToken(leewaySeconds) + CreateJwtToken directly.
-/// @param token           Compact JWT string (possibly expired)
-/// @param secret          Signing secret to verify against
-/// @param leewaySeconds   How far past expiry to still accept (e.g. 86400 for 24 hours)
-/// @param newToken_out    Output — newly created JWT with fresh expiry
-/// @param expirySeconds   New token lifetime in seconds (default 3600)
-/// @param permissions     Permissions minted into the new token (default empty)
-/// @return true if token was valid (within leeway) and new token created; false otherwise
+/// SHA-256 digest of an input string, hex-encoded (64 lowercase hex chars).
+/// One home for the credential-at-rest digest (A-08/WR-10): the session
+/// record stores Sha256Hex of the refresh credential — never the credential
+/// itself — and rotation compares presented vs stored digests.
+/// @param input   Bytes to digest
+/// @return 64 lowercase hex chars; empty input or digest failure yields empty
 ///
-bool RefreshJwtToken(
-    const std::string& token,
-    const std::string& secret,
-    int                leewaySeconds,
-    std::string&       newToken_out,
-    int                expirySeconds = 3600,
-    const std::vector<std::string>& permissions = {}) noexcept;
+std::string Sha256Hex(const std::string& input) noexcept;
 
 #endif // AUTH_UTILS_HPP
