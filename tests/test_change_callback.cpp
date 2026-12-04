@@ -17,6 +17,11 @@
 #include "outcome/outcome.hpp"
 #include "storage/RocksDBEngine.hpp"
 
+// 23.2-06 A-08: the one archive-exclusion policy owner + the enqueue seam.
+// Header-only — direct function calls, no archive-plugin link dependency
+// (P-14/B-K).
+#include "archive/ArchivePolicy.hpp"
+
 namespace fs = std::filesystem;
 
 // ============================================================================
@@ -306,4 +311,88 @@ TEST_F(ChangeCallbackTest, RegisterCallback_CallbackExceptionDoesNotCrash)
     EXPECT_EQ(goodRecords[0].key, kTestKey);
     EXPECT_EQ(goodRecords[0].value, kTestValue);
     EXPECT_FALSE(goodRecords[0].isDelete);
+}
+
+// ============================================================================
+// 23.2-06 A-08 — ArchivePolicy: enqueue-time exclusion of credential-bearing
+// session records. Direct assertions at the seam — no engine fixture needed.
+// ============================================================================
+
+///
+/// Recording fake sink (P-14/B-K): captures every forwarded event's FULL
+/// tuple so the enqueue cases compare the complete expected event
+/// field-by-field, not just the operation flag.
+///
+class RecordingArchiveSink final : public ArchiveEnqueueSink
+{
+public:
+    struct Event
+    {
+        std::string key;       ///< forwarded key
+        std::string value;     ///< forwarded value
+        bool        isDelete;  ///< forwarded operation type
+    };
+
+    void Enqueue(const std::string& key,
+                 const std::string& value,
+                 bool               isDelete) override
+    {
+        m_events.push_back({key, value, isDelete});
+    }
+
+    std::vector<Event> m_events;
+};
+
+///
+/// The exclusion is scoped to the session-record prefix — NOT the identity
+/// domain and not ordinary commerce keys.
+///
+TEST(ArchivePolicy, ExcludesCredentialKeys)
+{
+    EXPECT_TRUE(ShouldExcludeFromArchive("identity/refresh_tokens/aaaa0000000000000000000000000001"))
+        << "session records must never leave storage through the archive";
+    EXPECT_FALSE(ShouldExcludeFromArchive("identity/users/bbbb0000000000000000000000000002"))
+        << "identity user records archive normally";
+    EXPECT_FALSE(ShouldExcludeFromArchive("commerce/orders/cccc0000000000000000000000000003"))
+        << "ordinary commerce keys archive normally";
+}
+
+///
+/// The wiring, not just the predicate: a session-key change event produces
+/// ZERO sink entries; an ordinary PUT forwards EXACTLY ONE entry with the
+/// FULL tuple; a DELETE control under an ordinary prefix forwards its full
+/// tuple with isDelete=true — the complete expected events compared
+/// field-by-field (a wrong key or value fails just as a missing or extra
+/// entry does), proving the check precedes the enqueue AND the operation
+/// type rides through.
+///
+TEST(ArchiveEnqueue, ExcludesSessionRecords)
+{
+    RecordingArchiveSink sink;
+
+    // Session-key change (PUT): the sink observes NOTHING.
+    EnqueueArchiveEvent(sink,
+                        "identity/refresh_tokens/dddd0000000000000000000000000004",
+                        R"({"session":"record"})", false);
+    EXPECT_TRUE(sink.m_events.empty())
+        << "a credential-bearing session record reached the upload queue";
+
+    // Ordinary PUT control: EXACTLY ONE entry — the complete tuple.
+    constexpr auto* kPutKey = "commerce/orders/eeee0000000000000000000000000005";
+    constexpr auto* kPutValue = R"({"total":1250})";
+    EnqueueArchiveEvent(sink, kPutKey, kPutValue, false);
+    ASSERT_EQ(1u, sink.m_events.size());
+    EXPECT_EQ(kPutKey, sink.m_events[0].key);
+    EXPECT_EQ(kPutValue, sink.m_events[0].value);
+    EXPECT_FALSE(sink.m_events[0].isDelete);
+
+    // DELETE control under an ordinary prefix: EXACTLY ONE entry with the
+    // FULL tuple — engine deletes carry an empty value and isDelete=true,
+    // and the seam must forward both.
+    constexpr auto* kDeleteKey = "commerce/orders/ffff0000000000000000000000000006";
+    EnqueueArchiveEvent(sink, kDeleteKey, std::string(), true);
+    ASSERT_EQ(2u, sink.m_events.size());
+    EXPECT_EQ(kDeleteKey, sink.m_events[1].key);
+    EXPECT_TRUE(sink.m_events[1].value.empty());
+    EXPECT_TRUE(sink.m_events[1].isDelete);
 }

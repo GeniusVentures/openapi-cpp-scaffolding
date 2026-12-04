@@ -11,6 +11,7 @@
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
 #include "storage/IStorageEngine.hpp"
+#include "archive/ArchivePolicy.hpp"
 #include "archive/S3Client.hpp"
 #include "archive/StreamingWorker.hpp"
 
@@ -42,6 +43,35 @@ static IStorageEngine* g_storage = nullptr;             ///< Storage engine (not
 static StreamingWorker* g_worker = nullptr;              ///< Current worker (owned via g_workerOwner)
 static std::unique_ptr<StreamingWorker> g_workerOwner;   ///< Owner of the worker
 static ArchiveConfig g_config;                           ///< Current archive configuration
+
+/**
+ * @brief  Thin adapter: the StreamingWorker IS the production enqueue sink.
+ *
+ * Its Enqueue(key, value, isDelete) matches the ArchiveEnqueueSink shape,
+ * so the change-callback wiring routes through the EnqueueArchiveEvent
+ * seam (which applies the A-08 exclusion policy) without the worker class
+ * inheriting the interface. Constructed per callback — it holds one
+ * non-owning reference, and the worker it points at changes across
+ * plugin lifecycles.
+ */
+class WorkerEnqueueSink final : public ArchiveEnqueueSink
+{
+public:
+    explicit WorkerEnqueueSink(StreamingWorker& worker) noexcept
+        : m_worker(worker)
+    {
+    }
+
+    void Enqueue(const std::string& key,
+                 const std::string& value,
+                 bool isDelete) override
+    {
+        m_worker.Enqueue(key, value, isDelete);
+    }
+
+private:
+    StreamingWorker& m_worker;  ///< not owned — g_workerOwner owns it
+};
 
 // ============================================================================
 // Config Persistence Helpers
@@ -426,13 +456,20 @@ public:
 
         SPDLOG_DEBUG("Archive plugin services loaded");
 
-        // Register change callback on storage engine
+        // Register change callback on storage engine. A-08 (archive half):
+        // the enqueue seam applies the one exclusion policy (ArchivePolicy)
+        // BEFORE the worker — credential-bearing session records
+        // (identity/refresh_tokens/*) never reach the upload queue, belt
+        // under 23.2-03's digest-only storage. The engine-level callback
+        // stays untouched (D-15 requirement 6: the change callback is the
+        // revocation-event channel — no engine-side filtering).
         g_storage->RegisterChangeCallback(
             [](const std::string& key, const std::string& value, bool isDelete)
             {
                 if (g_worker != nullptr)
                 {
-                    g_worker->Enqueue(key, value, isDelete);
+                    WorkerEnqueueSink sink(*g_worker);
+                    EnqueueArchiveEvent(sink, key, value, isDelete);
                 }
             });
 

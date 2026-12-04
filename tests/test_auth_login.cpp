@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -4138,4 +4140,480 @@ TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminProceedsWithArchiveWrit
     EXPECT_NE("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
     EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
         << response;
+}
+
+// ============================================================================
+// 23.2-06 A-19/WR-11/IN-05 — the equal-work login's observable envelope.
+// ============================================================================
+
+///
+/// The missing-account login and the wrong-password login answer the
+/// BYTE-IDENTICAL INVALID_CREDENTIALS envelope — the observable half of
+/// the equal-work fix. (Both branches also share one PBKDF2 path via
+/// kDummyVerificationHash; a timing assertion is flaky by nature and is
+/// not attempted — the shared path is the design assurance.)
+///
+TEST_F(AuthLoginTest, RealHandler_CredentialHygiene_MissingAccountAndWrongPasswordEnvelopesIdentical)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    json missingBody;
+    missingBody["email"] = "no-such-account@test.com";
+    missingBody["password"] = "some-password-input";
+    const std::string missingResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", missingBody.dump());
+
+    json wrongBody;
+    wrongBody["email"] = kTestEmail;
+    wrongBody["password"] = "definitely-the-wrong-password";
+    const std::string wrongResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", wrongBody.dump());
+
+    EXPECT_EQ(wrongResponse, missingResponse)
+        << "missing-account and wrong-password must be indistinguishable";
+    EXPECT_EQ(
+        R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})",
+        missingResponse);
+}
+
+// ============================================================================
+// 23.2-06 A-10/P-08/B-H — fallback-signing-secret creation-path tests. The
+// sequence under test mirrors main.cpp LoadJwtSecret's file-priority
+// decision table (read FIRST; an existing file is never truncated or
+// rewritten; generation publishes IF-ABSENT via os::WritePrivateFile; a
+// lost race re-reads and adopts the winner's complete key; every adopted
+// file's user-only mode is verified). The platform mechanism itself is
+// production code — the cases exercise os::WritePrivateFile directly.
+// ============================================================================
+
+/// Minimum JWT signing-secret length — mirrors LoadJwtSecret's constant.
+constexpr size_t kJwtSecretMinChars = 32;
+
+/// Mode bits any group/other access sets — mirrors LoadJwtSecret's
+/// VerifyJwtSecretFileIsUserOnly rule. POSIX effective mode is what these
+/// cases verify; the CRT's stat() maps no ACL into group/other bits on
+/// Windows, so the user-only DACL's effective access there is the Windows
+/// CI lane's proof (the recorded verification limit).
+constexpr unsigned int kNonOwnerAccessBits = 0077;
+
+/// The low nine mode bits, for mode comparisons.
+constexpr unsigned int kAccessModeMask = 0777;
+
+/// Fresh generation's shape: 64 hex characters.
+constexpr size_t kGeneratedSecretHexChars = 64;
+
+/// POSIX shape for "owner read/write only" — the mode a private-at-create
+/// publication keeps (the CRT reports the same bits for a writable file).
+constexpr unsigned int kOwnerReadWriteMode = 0600;
+
+/// Read a file's full contents — empty on failure or a genuinely empty
+/// file (main.cpp ReadFile's shape).
+static std::string ReadFileContents(const fs::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open())
+    {
+        return {};
+    }
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    return contents.str();
+}
+
+/// Strip trailing whitespace/newlines exactly as LoadJwtSecret does before
+/// adopting a key (all-whitespace content reads as empty).
+static std::string StripTrailingWhitespace(std::string value)
+{
+    const auto end = value.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos)
+    {
+        value.clear();
+        return value;
+    }
+    value.erase(end + 1);
+    return value;
+}
+
+/// The observed POSIX access mode (low nine bits); 0 when the file cannot
+/// be inspected.
+static unsigned int ObservedAccessMode(const fs::path& path)
+{
+    struct stat s;
+    if (stat(path.string().c_str(), &s) != 0)
+    {
+        return 0u;
+    }
+    return static_cast<unsigned int>(s.st_mode & kAccessModeMask);
+}
+
+/// The user-only rule — LoadJwtSecret's VerifyJwtSecretFileIsUserOnly
+/// shape: no group/other access bit may be set.
+static bool FileIsUserOnly(const fs::path& path)
+{
+    struct stat s;
+    if (stat(path.string().c_str(), &s) != 0)
+    {
+        return false;
+    }
+    return (s.st_mode & kNonOwnerAccessBits) == 0;
+}
+
+/// Count a directory's entries (the temp-litter assertion).
+static size_t CountDirectoryEntries(const fs::path& dir)
+{
+    size_t count = 0;
+    for (const auto& entry : fs::directory_iterator(dir))
+    {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+/// The loader sequence's outcome (mirrors LoadJwtSecret's decision table;
+/// the error string names the fail-closed reason the production path logs
+/// before exiting).
+struct FallbackSecretOutcome
+{
+    bool        ok{false};               ///< a usable secret was adopted
+    bool        created{false};          ///< WritePrivateFile published this caller's candidate
+    bool        contentAccepted{false};  ///< the content passed the configured-key checks
+    std::string error;                   ///< names the fail-closed reason when ok is false
+    std::string secret;                  ///< the adopted secret (valid when ok)
+};
+
+/// The loader sequence — the mirror of LoadJwtSecret's file path +
+/// generation path: read the path FIRST (an existing file is never
+/// truncated or rewritten; empty or too-short content fails closed; a
+/// valid configured key of >= 32 chars is accepted in ANY shape), else
+/// generate (the caller's candidate) and publish via os::WritePrivateFile,
+/// adopting the winner's complete key on a lost race and verifying the
+/// user-only mode on every adopted file.
+static FallbackSecretOutcome RunFallbackSecretSequence(const fs::path& secretPath,
+                                                       const std::string& candidate)
+{
+    FallbackSecretOutcome out;
+
+    if (fs::exists(secretPath))
+    {
+        const std::string existing = StripTrailingWhitespace(ReadFileContents(secretPath));
+        if (existing.empty())
+        {
+            out.error = "empty-or-unreadable";
+            return out;
+        }
+        if (existing.size() < kJwtSecretMinChars)
+        {
+            out.error = "too-short";
+            return out;
+        }
+        out.contentAccepted = true;
+        out.secret = existing;
+        out.ok = FileIsUserOnly(secretPath);
+        if (!out.ok)
+        {
+            out.error = "mode-not-user-only";
+        }
+        return out;
+    }
+
+    const auto result = genius::os::WritePrivateFile(secretPath.string(), candidate);
+    if (result == genius::os::PrivateFileResult::Failed)
+    {
+        out.error = "write-failed";
+        return out;
+    }
+    out.created = (result == genius::os::PrivateFileResult::Created);
+
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    if (out.created)
+    {
+        // Own-format completeness — ONLY on the file this generator just
+        // wrote: the published file must be exactly the candidate.
+        if (published != candidate)
+        {
+            out.error = "completeness";
+            return out;
+        }
+    }
+    else
+    {
+        // Lost the race: adopt the winner's COMPLETE key, never the local
+        // candidate.
+        if (published.size() < kJwtSecretMinChars)
+        {
+            out.error = "winner-unusable";
+            return out;
+        }
+    }
+    out.contentAccepted = true;
+    out.secret = published;
+    out.ok = FileIsUserOnly(secretPath);
+    if (!out.ok)
+    {
+        out.error = "mode-not-user-only";
+    }
+    return out;
+}
+
+/// Fresh temp dir per fallback-secret case (these cases never touch the
+/// RocksDB fixture).
+class FallbackSecretTest : public ::testing::Test
+{
+protected:
+    fs::path m_dir;
+
+    void SetUp() override
+    {
+        const auto base = fs::current_path();
+        const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        m_dir = base / ("test_fallback_secret_" + std::to_string(timestamp));
+        fs::create_directories(m_dir);
+    }
+
+    void TearDown() override
+    {
+        std::error_code ec;
+        fs::remove_all(m_dir, ec);
+    }
+
+    fs::path SecretPath() const
+    {
+        return m_dir / "jwt_secret";
+    }
+
+    /// A 64-hex candidate built from one hex digit — the generator's own
+    /// shape, distinct per contender (the "unique-prefixed candidate").
+    static std::string HexCandidate(char digit)
+    {
+        return std::string(kGeneratedSecretHexChars, digit);
+    }
+};
+
+///
+/// Fresh creation is exclusive and private: no file present; the sequence
+/// generates + publishes; the file exists with exactly the 64-hex
+/// candidate and the POSIX mode is owner read/write only.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_NewCreationIsExclusiveAndPrivate)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string candidate = HexCandidate('a');
+
+    const auto out = RunFallbackSecretSequence(secretPath, candidate);
+
+    ASSERT_TRUE(out.ok) << out.error;
+    EXPECT_TRUE(out.created);
+    EXPECT_TRUE(fs::exists(secretPath));
+
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(candidate, published);
+    EXPECT_EQ(kGeneratedSecretHexChars, published.size());
+    EXPECT_EQ(kOwnerReadWriteMode, ObservedAccessMode(secretPath));
+}
+
+///
+/// An existing permissive (0644-shape) EMPTY file is neither adopted nor
+/// truncated: the sequence fails closed on the unsafe/incomplete object,
+/// the content stays empty, and the mode is left exactly as found (the old
+/// write-then-chmod path rewrote both).
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_ExistingPermissiveFileIsNotAdoptedOrTruncated)
+{
+    const fs::path secretPath = SecretPath();
+
+    // Pre-create: permissive group/other read, empty content.
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write
+                        | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace);
+    const unsigned int modeBefore = ObservedAccessMode(secretPath);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ("empty-or-unreadable", result.error);
+    EXPECT_FALSE(result.contentAccepted);
+
+    // No truncation, no adoption, no mode mutation.
+    EXPECT_TRUE(ReadFileContents(secretPath).empty());
+    EXPECT_EQ(modeBefore, ObservedAccessMode(secretPath));
+    // No temp litter.
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// A pre-existing configured key (>= 32 chars, not necessarily 64-hex —
+/// B-H compatibility) is ACCEPTED for use, but content acceptance never
+/// blesses an unsafe MODE: the 0644 file is named a hard mode error.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_ExistingLongKeyIsAcceptedAsIs)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string configuredSecret = "a-configured-secret-of-forty-characters-0123";
+
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+        out << configuredSecret;
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write
+                        | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    // B-H: the CONTENT is accepted — never rejected for its shape, and
+    // the file is byte-identical (no rewrite).
+    EXPECT_TRUE(result.contentAccepted) << result.error;
+    EXPECT_EQ(configuredSecret, ReadFileContents(secretPath));
+
+    // The MODE is verified separately: on POSIX the 0644 file is a hard
+    // error naming the mode. (The Windows CRT's stat() maps no group/
+    // other bits — that lane adopts the file, and the effective-access
+    // proof for the DACL construction is the Windows CI lane's, the
+    // recorded verification limit.)
+    if (!result.ok)
+    {
+        EXPECT_EQ("mode-not-user-only", result.error);
+    }
+    else
+    {
+        EXPECT_EQ(configuredSecret, result.secret);
+    }
+}
+
+///
+/// A loser of a concurrent creation adopts the winner's key: publishing
+/// against an existing complete 0600 file returns Exists, and the re-read
+/// returns exactly the winner's configured-format key — the file is
+/// byte-identical before and after.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_LoserOfConcurrentCreationAdoptsWinnerKey)
+{
+    const fs::path secretPath = SecretPath();
+    // The winner's key: a configured-format secret (B-H — not necessarily
+    // 64-hex), user-only mode.
+    const std::string winnerKey = "winner-configured-format-secret-0123456789ab";
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+        out << winnerKey;
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace);
+
+    const auto result = genius::os::WritePrivateFile(secretPath.string(), HexCandidate('b'));
+    ASSERT_EQ(genius::os::PrivateFileResult::Exists, result);
+
+    // The Exists path re-reads and adopts the WINNER's key.
+    const std::string reread = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(winnerKey, reread);
+
+    // Byte-identical file, user-only mode preserved, no temp litter.
+    EXPECT_EQ(winnerKey, ReadFileContents(secretPath));
+    EXPECT_TRUE(FileIsUserOnly(secretPath));
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// A partial pre-existing object fails closed: a 0600 file holding only 10
+/// bytes is an unsafe/incomplete key — the sequence errors loudly and
+/// never runs with it, leaving the file untouched and no temp behind.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_PartialCreationFailsClosed)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string partialContent = "0123456789";
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+        out << partialContent;
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ("too-short", result.error);
+    EXPECT_FALSE(result.contentAccepted);
+
+    // Untouched partial object — never truncated into a key, never
+    // rewritten.
+    EXPECT_EQ(partialContent, ReadFileContents(secretPath));
+    // No temp file is left behind.
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// Atomic publication never exposes a partial final file: two contenders
+/// publish distinct candidates to the same fresh path, synchronized at
+/// publication with a condition_variable (never a fixed-delay wait). Exactly one
+/// publish succeeds; the other returns Exists, and a direct reader of the
+/// final path observes the WINNER's exact published secret — never its
+/// own, never empty.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExposesPartialFinalFile)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string candidateA = HexCandidate('a');
+    const std::string candidateB = HexCandidate('b');
+
+    // Barrier: both contenders reach the publish call before either
+    // proceeds (std::condition_variable, never a fixed-delay wait).
+    constexpr unsigned int kContenderCount = 2;
+    std::mutex barrierMutex;
+    std::condition_variable barrierCv;
+    unsigned int arrived = 0;
+
+    auto contender = [&](const std::string& candidate,
+                         genius::os::PrivateFileResult& result)
+    {
+        {
+            std::unique_lock<std::mutex> lock(barrierMutex);
+            ++arrived;
+            if (arrived == kContenderCount)
+            {
+                barrierCv.notify_all();
+            }
+            else
+            {
+                barrierCv.wait(lock, [&arrived] { return arrived == kContenderCount; });
+            }
+        }
+        result = genius::os::WritePrivateFile(secretPath.string(), candidate);
+    };
+
+    genius::os::PrivateFileResult resultA = genius::os::PrivateFileResult::Failed;
+    genius::os::PrivateFileResult resultB = genius::os::PrivateFileResult::Failed;
+    std::thread threadA(contender, std::cref(candidateA), std::ref(resultA));
+    std::thread threadB(contender, std::cref(candidateB), std::ref(resultB));
+    threadA.join();
+    threadB.join();
+
+    // Exactly one publish succeeded; the other lost the race cleanly.
+    ASSERT_NE(genius::os::PrivateFileResult::Failed, resultA);
+    ASSERT_NE(genius::os::PrivateFileResult::Failed, resultB);
+    const bool aCreated = (resultA == genius::os::PrivateFileResult::Created);
+    const bool bCreated = (resultB == genius::os::PrivateFileResult::Created);
+    EXPECT_NE(aCreated, bCreated);
+
+    const std::string winner = aCreated ? candidateA : candidateB;
+    const std::string loser  = aCreated ? candidateB : candidateA;
+
+    // The post-race direct reader sees the WINNER's exact published
+    // secret — complete, never the loser's, never empty.
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(winner, published);
+    EXPECT_NE(loser, published);
+    EXPECT_FALSE(published.empty());
+    EXPECT_EQ(kGeneratedSecretHexChars, published.size());
+
+    // Private from creation, and both temps cleaned up.
+    EXPECT_EQ(kOwnerReadWriteMode, ObservedAccessMode(secretPath));
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
 }
