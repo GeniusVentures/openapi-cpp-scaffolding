@@ -274,9 +274,8 @@ static std::string GenerateUserUuid() noexcept; // defined below (Users Create O
  * constant when name=="admin" (else a generated 32-hex uuid), tenant_id and
  * organization_id default to "default", created_at/updated_at to the epoch
  * constant, scope to "tenant". Existing name/permissions pass through
- * untouched so FlattenRolePermissions (ACL-CONTRACT-01) behavior is
- * unchanged. Users without a roles array (or with non-object entries) are
- * left as-is.
+ * untouched so the embedded display shape is stable across reads. Users
+ * without a roles array (or with non-object entries) are left as-is.
  *
  * @param      user   Stored user document (mutated in place)
  */
@@ -537,42 +536,13 @@ static std::optional<std::string> IssueRefreshToken(const std::string& userId,
 // Auth Handlers
 // ============================================================================
 
-/**
- * @brief      Flatten a user's role permissions per ACL-CONTRACT-01
- *
- * Walks user["roles"] (array of Role objects) and collects every string from
- * each role's permissions array in first-seen order, skipping duplicates so
- * overlapping roles contribute one entry. Users without a roles array yield
- * an empty list.
- *
- * @param      user   Stored user document
- *
- * @return     Flattened {domain}:{action} permission strings
- */
-static std::vector<std::string> FlattenRolePermissions(const json& user)
-{
-    std::vector<std::string> permissions;
-    if (!user.contains("roles") || !user.at("roles").is_array())
-    {
-        return permissions;
-    }
-    for (const auto& role : user.at("roles"))
-    {
-        if (!role.is_object() || !role.contains("permissions") || !role.at("permissions").is_array())
-        {
-            continue;
-        }
-        for (const auto& permission : role.at("permissions"))
-        {
-            if (permission.is_string() &&
-                std::find(permissions.begin(), permissions.end(), permission.get<std::string>()) == permissions.end())
-            {
-                permissions.push_back(permission.get<std::string>());
-            }
-        }
-    }
-    return permissions;
-}
+// 23.2-04 (A-05): the stale-embed flatten (FlattenRolePermissions) is
+// RETIRED from authorization use. The mint paths resolve permissions through
+// the ONE live-resolution owner in auth_utils (ResolveLivePermissions),
+// which reads the LIVE identity/roles records — the user-doc embeds are
+// display data only. Coverage intent is preserved: first-seen deduplicated
+// merging of role permissions now lives in LivePermissionsFromRoleIds
+// (auth_utils.cpp).
 
 // ============================================================================
 // Seeded-account roles
@@ -642,7 +612,10 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         if (sessionId.empty())
             return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
-        std::vector<std::string> permissions = FlattenRolePermissions(u);
+        // A-05: resolve the minted token's permissions from the LIVE role
+        // records through the ONE live-resolution owner — never the user
+        // doc's embedded snapshots (display data only).
+        std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
         std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions, sessionId);
         if (tok.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
@@ -713,7 +686,19 @@ static std::string auth_getCurrentUser(const RequestContext& ctx, const std::str
     if (!ukr.has_value()) return R"({"error":{"code":"NOT_FOUND","message":"Invalid user ID"}})";
     std::string userStr;
     if (!s_storage->Get(ukr.value(), userStr)) return R"({"error":{"code":"NOT_FOUND","message":"User not found"}})";
-    json u = json::parse(userStr); StripPasswordFields(u); NormalizeEmbeddedRoles(u); return u.dump();
+    // A-17 (handler half): a corrupt stored record answers the existing
+    // error envelope — the parse is contained here, and the dispatch
+    // boundary is the belt.
+    json u;
+    try
+    {
+        u = json::parse(userStr);
+    }
+    catch (const json::exception&)
+    {
+        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+    }
+    StripPasswordFields(u); NormalizeEmbeddedRoles(u); return u.dump();
 }
 
 static std::string auth_refreshToken(const RequestContext&, const std::string&, const std::string&, const std::string& body)
@@ -777,11 +762,13 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         const std::string sessionId = record.value("session_id", std::string());
         if (sessionId.empty()) return kInvalidRefresh;
 
-        // Re-resolve the user's CURRENT roles from storage — never carry the
-        // old credential's perms claim, so a revoked role dies at the next
-        // refresh (the existing mint source; plan 04's ResolveLivePermissions
-        // replaces it in the same TU).
-        std::vector<std::string> permissions = FlattenRolePermissions(u);
+        // A-05: re-resolve the user's CURRENT roles from the LIVE role
+        // records through the ONE live-resolution owner — never carry the
+        // old credential's perms claim and never the user doc's embedded
+        // snapshots, so a revoked role dies at the next refresh (and, with
+        // the middleware's per-request re-resolution, at the next
+        // authenticated request).
+        std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
 
         // P-04 mint-before-commit: ONE complete candidate pair (preserved sid,
         // fresh jti) is minted BEFORE the serialized mutation, and only

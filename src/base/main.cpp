@@ -47,6 +47,13 @@ std::string g_exeDir;
 /// JWT signing secret — loaded from environment or config file.
 std::string g_jwtSecret;
 
+/// Storage engine — registered in the service locator at startup and held
+/// here for the per-request session/permission check (the JwtSecret global
+/// pattern: the request path resolves services through file-scope globals
+/// rather than threading state through HttpSession). Null at request time
+/// fails closed (D-05 item 4).
+IStorageEngine* g_storageEngine = nullptr;
+
 /// Deployment mode (D-03) — loaded from GENIUS_DEPLOYMENT_MODE; Production is
 /// the fail-safe default. Registered in the service locator so plugins
 /// (identity seed gating) consume it exactly like JwtSecret.
@@ -445,9 +452,50 @@ private:
                     WriteResponse();
                     return;
                 }
+
+                // Per-request enforcement (D-05 items 4/10): a signature-valid
+                // token is necessary but not sufficient — the credential
+                // must be access-TYPED (a refresh credential is never an
+                // API capability, A-07/IN-06) and the session record must
+                // be live with the token's sid, the account active, and the
+                // permissions re-resolved from the LIVE role records (A-05:
+                // revocation bites on the NEXT authenticated request). The
+                // deny reuses the byte-identical INVALID_TOKEN envelope —
+                // no session-state oracle. This gate covers every
+                // authenticated path INCLUDING logout (the carve-out list
+                // above admits only login and refresh): a superseded token
+                // 401s before auth_logout runs, so a stale device can never
+                // revoke its successor's session. identity owns the rule
+                // (the helper), base only enforces it (SEC-06).
+                if (g_storageEngine == nullptr ||
+                    ctx.tokenType != kTokenTypeAccess ||
+                    !ValidateSessionAndResolvePermissions(ctx, *g_storageEngine, ctx.permissions))
+                {
+                    m_response.result(http::status::unauthorized);
+                    m_response.body() =
+                        R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
+                    m_response.prepare_payload();
+                    WriteResponse();
+                    return;
+                }
             }
 
-            std::string result = g_pluginManager->Route(ctx, method, target, body);
+            // Dispatch containment (A-17/WR-13): a handler throw must not
+            // terminate the single-threaded server. The contained result
+            // reuses the existing STORAGE_ERROR envelope (mapped by
+            // HttpStatusForBody); no new error code, no oracle.
+            std::string result;
+            try
+            {
+                result = g_pluginManager->Route(ctx, method, target, body);
+            }
+            catch (...)
+            {
+                SPDLOG_ERROR("Unhandled exception in handler dispatch ({} {})",
+                             method, target);
+                result =
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            }
 
             if (result.empty())
             {
@@ -679,6 +727,9 @@ int main(int argc, char* argv[])
     auto storageEngine = std::move(storageResult.value());
     serviceLocator.RegisterService(
         gnus::hash::Fnv1a("StorageEngine"), storageEngine.get());
+    // The middleware's per-request session/permission reads resolve through
+    // the SAME registered engine instance the plugins use.
+    g_storageEngine = storageEngine.get();
     SPDLOG_INFO("Storage engine initialized at {}", dbPath);
 
     SPDLOG_INFO("Loading plugins from {}...", pluginDir);
