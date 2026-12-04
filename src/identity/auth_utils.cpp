@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
@@ -460,6 +461,21 @@ bool ValidateActiveSession(const RequestContext& ctx,
 // Password Hashing Utilities
 // ============================================================================
 
+/// Arbitrary fill bytes for the dummy verification hash — never a stored
+/// credential; only the PBKDF2 work performed against them matters.
+static constexpr unsigned char kDummyHashFill = 0x5A;
+static constexpr unsigned char kDummySaltFill = 0xA5;
+
+/// A-19/WR-11/IN-05: the fixed dummy hash the login path verifies against
+/// when the account does not exist (see the header contract). Defined
+/// BESIDE the hashing parameters it mirrors so the sizes and iteration
+/// count have one home — if kSaltLength/kHashLength/kDefaultIterations
+/// change, the dummy's equal-work guarantee changes with them.
+extern const PasswordHash kDummyVerificationHash = {
+    std::vector<unsigned char>(kSaltLength, kDummySaltFill),
+    std::vector<unsigned char>(kHashLength, kDummyHashFill),
+    kDefaultIterations};
+
 PasswordHash HashPassword(const std::string& password) noexcept
 {
     PasswordHash result;
@@ -515,8 +531,11 @@ bool VerifyPassword(
         return false;
     }
 
-    // Constant-time comparison to prevent timing attacks
-    return std::equal(derived.begin(), derived.end(), stored.hash.begin());
+    // WR-11: constant-time comparison — CRYPTO_memcmp over the fixed
+    // kHashLength buffers. A byte-by-byte early-exit compare leaks the
+    // match length through timing; both buffers here are exactly
+    // kHashLength (the size guard above), so no length branch.
+    return CRYPTO_memcmp(derived.data(), stored.hash.data(), kHashLength) == 0;
 }
 
 std::string Sha256Hex(const std::string& input) noexcept

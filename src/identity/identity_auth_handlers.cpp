@@ -966,18 +966,25 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         // verbatim concatenation missed the hyphen-stripped index row for
         // any email containing a hyphen.
         auto loginEmailKey = EmailIndexKey(email);
-        if (!loginEmailKey.has_value()
-            || !s_storage->Get(loginEmailKey.value(), userId))
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
-
-        auto ukr = KeyBuilder::Build("identity", "users", userId);
-        if (!ukr.has_value()) return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
         std::string userStr;
-        if (!s_storage->Get(ukr.value(), userStr))
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+        bool accountFound = false;
+        if (loginEmailKey.has_value() && s_storage->Get(loginEmailKey.value(), userId)) {
+            auto ukr = KeyBuilder::Build("identity", "users", userId);
+            accountFound = ukr.has_value() && s_storage->Get(ukr.value(), userStr);
+        }
 
-        json u = json::parse(userStr);
-        if (!VerifyPassword(pass, BuildStoredHash(u)))
+        // A-19/WR-11/IN-05 (equal-work discipline): BOTH branches flow
+        // through ONE PBKDF2 path. A missing account verifies against the
+        // fixed dummy hash — a non-credential literal that exists so the
+        // KDF work matches the wrong-password branch — and the dummy
+        // result is discarded (the work is the point, never the outcome).
+        // The byte-identical INVALID_CREDENTIALS envelope answers both, so
+        // neither the response body nor the work performed reveals whether
+        // the account exists.
+        json u = accountFound ? json::parse(userStr) : json::object();
+        const bool passwordOk = VerifyPassword(
+            pass, accountFound ? BuildStoredHash(u) : kDummyVerificationHash);
+        if (!accountFound || !passwordOk)
             return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
 
         // A-04 (disabled half): only an active account may sign in. The gate

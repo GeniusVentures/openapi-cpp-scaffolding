@@ -433,7 +433,16 @@ private:
 
     void SetCorsHeaders()
     {
-        m_response.set(http::field::access_control_allow_origin, "*");
+        // A-22/IN-02: Production never emits an origin grant — the origin
+        // is fronted by the CF Access gate and serves same-origin clients,
+        // so a wildcard Access-Control-Allow-Origin would let any origin
+        // read authenticated responses. Development/Test keep the
+        // permissive posture for the local Flutter run. No new env var:
+        // the deployment mode (D-03) already carries the distinction.
+        if (g_deploymentMode != DeploymentMode::Production)
+        {
+            m_response.set(http::field::access_control_allow_origin, "*");
+        }
         m_response.set(http::field::access_control_allow_methods,
                        "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         m_response.set(http::field::access_control_allow_headers,
