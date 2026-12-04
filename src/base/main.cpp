@@ -10,13 +10,14 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
+
+#include <openssl/rand.h>
 
 #include "Platform.hpp"
 #include "singleton/PluginManager.hpp"
@@ -70,6 +71,57 @@ std::string g_adminBootstrapEmail;
 /// through the locator, then cleared from the environment. Never logged.
 std::string g_adminBootstrapPassword;
 
+// ============================================================================
+// JWT secret constants (A-10/WR-12, P-08/B-H)
+// ============================================================================
+
+/// Minimum JWT signing-secret length in characters — 256 bits of material.
+/// Pre-existing configured keys of at least this length are accepted as-is
+/// (B-H: the 64-hex shape is the generator's own format, never a demand on
+/// operator configuration).
+constexpr size_t kJwtSecretMinChars = 32;
+
+/// CSPRNG material length for the generated fallback secret (RAND_bytes).
+constexpr size_t kJwtSecretByteLength = 32;
+
+/// Hex rendering of kJwtSecretByteLength bytes — the generated secret's shape.
+constexpr size_t kJwtSecretHexChars = 64;
+
+/// Mode bits any group/other access sets — a key file carrying any of these
+/// is reachable by other local accounts and fails closed.
+constexpr unsigned int kNonOwnerAccessBits = 0077;
+
+/// The low nine mode bits, for reporting the observed file mode.
+constexpr unsigned int kAccessModeMask = 0777;
+
+///
+/// Verify the JWT secret file is USER-ONLY (P-08/B-H post-publication
+/// verification): a signing secret readable by any other local account can
+/// mint tokens for every tenant, so a violation fails closed — the server
+/// never runs with it. POSIX reads the real mode bits; on Windows the CRT's
+/// stat() maps no ACL into group/other bits, so the user-only DACL's
+/// effective access is proven in the Windows CI lane (recorded
+/// verification limit).
+///
+void VerifyJwtSecretFileIsUserOnly(const std::string& secretPath)
+{
+    struct stat s;
+    if (stat(secretPath.c_str(), &s) != 0)
+    {
+        SPDLOG_ERROR("JWT secret file {} could not be inspected — refusing to run.",
+                     secretPath);
+        std::exit(1);
+    }
+    if ((s.st_mode & kNonOwnerAccessBits) != 0)
+    {
+        SPDLOG_ERROR("JWT secret file {} is accessible to non-owner accounts "
+                     "(mode {:o}) — restrict it to user-only (chmod 600 {}), or "
+                     "deliver the configured secret through GENIUS_JWT_SECRET.",
+                     secretPath, (s.st_mode & kAccessModeMask), secretPath);
+        std::exit(1);
+    }
+}
+
 ///
 /// Get the directory containing the executable.
 /// Delegates to the platform abstraction layer (os/${GENIUS_PLATFORM}/Platform.hpp).
@@ -95,9 +147,20 @@ std::string ReadFile(const std::string& path);
 
 ///
 /// Load the JWT signing secret from environment variable or config file.
-/// Priority: GENIUS_JWT_SECRET env var > ./data/jwt_secret file > generate and persist.
-/// Validates that the secret is at least 32 characters (256 bits).
-/// A newly generated secret file is restricted to owner read/write (0600).
+/// Priority: GENIUS_JWT_SECRET env var > ./data/jwt_secret file > generate
+/// and persist. An existing configured key of at least 32 characters is
+/// accepted as-is (B-H compatibility — the 64-hex shape is the generator's
+/// own format, never a demand on pre-existing configuration); an existing
+/// EMPTY or too-short file is an unsafe/incomplete object and fails closed.
+/// The generated secret is 32 RAND_bytes rendered as 64 hex (A-10/WR-12:
+/// the old fallback seeded the Mersenne Twister from a single 32-bit
+/// random_device value — a 32-bit key space — and wrote the file
+/// world-readable first, chmod'ing only after close). Generation or persistence failure exits in
+/// EVERY mode: a server that cannot persist its signing key would silently
+/// rotate it every restart, which is a configuration error, not a runtime
+/// condition. Publication is private-at-create and publish-if-absent via
+/// os::WritePrivateFile, and the resulting file's mode is verified
+/// explicitly before the server runs.
 ///
 void LoadJwtSecret()
 {
@@ -106,77 +169,133 @@ void LoadJwtSecret()
     if (envSecret != nullptr && envSecret[0] != '\0')
     {
         g_jwtSecret = envSecret;
-        if (g_jwtSecret.size() >= 32)
+        if (g_jwtSecret.size() >= kJwtSecretMinChars)
         {
             SPDLOG_INFO("JWT secret loaded from environment.");
             return;
         }
-        SPDLOG_ERROR("GENIUS_JWT_SECRET is too short (minimum 32 characters).");
+        SPDLOG_ERROR("GENIUS_JWT_SECRET is too short (minimum {} characters).",
+                     kJwtSecretMinChars);
         std::exit(1);
     }
 
-    // Priority 2: Config file
-    std::string secretPath = g_exeDir + "/data/jwt_secret";
-    std::string fileContent = ReadFile(secretPath);
-    if (!fileContent.empty())
+    // Priority 2: Config file — read FIRST (P-08/B-H): an existing file is
+    // NEVER truncated or rewritten by the generation path. Absence is what
+    // triggers generation; an existing object that is empty, too short, or
+    // permissive fails closed instead.
+    const std::string secretPath = g_exeDir + "/data/jwt_secret";
+    std::string fileContent;
+    if (PathExists(secretPath))
     {
-        // Strip trailing whitespace/newline
+        fileContent = ReadFile(secretPath);
         auto end = fileContent.find_last_not_of(" \t\r\n");
         if (end != std::string::npos)
         {
             fileContent.erase(end + 1);
         }
-        g_jwtSecret = fileContent;
-        if (g_jwtSecret.size() >= 32)
+        else
         {
-            SPDLOG_INFO("JWT secret loaded from config file.");
-            return;
+            fileContent.clear();
         }
-        SPDLOG_ERROR("JWT secret file is too short (minimum 32 characters).");
+        if (fileContent.empty())
+        {
+            SPDLOG_ERROR("JWT secret file {} exists but is empty or unreadable — "
+                         "remove it to regenerate, or write a secret of at least "
+                         "{} characters into it.",
+                         secretPath, kJwtSecretMinChars);
+            std::exit(1);
+        }
+        if (fileContent.size() < kJwtSecretMinChars)
+        {
+            SPDLOG_ERROR("JWT secret file {} is too short (minimum {} characters).",
+                         secretPath, kJwtSecretMinChars);
+            std::exit(1);
+        }
+        // B-H: the configured key's CONTENT is accepted as-is. The MODE is
+        // verified separately — accepting the content never blesses an
+        // unsafe mode.
+        g_jwtSecret = fileContent;
+        VerifyJwtSecretFileIsUserOnly(secretPath);
+        SPDLOG_INFO("JWT secret loaded from config file.");
+        return;
+    }
+
+    // Priority 3: generate a CSPRNG secret and publish it IF-ABSENT.
+    unsigned char secretBytes[kJwtSecretByteLength] = {};
+    if (RAND_bytes(secretBytes, static_cast<int>(sizeof(secretBytes))) != 1)
+    {
+        SPDLOG_ERROR("CSPRNG failure while generating the JWT signing secret — "
+                     "refusing to run.");
         std::exit(1);
     }
-
-    // Priority 3: Generate random secret and persist to file
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(0, 15);
-    static constexpr const char* hexChars = "0123456789abcdef";
-
-    g_jwtSecret.reserve(64);
-    for (int i = 0; i < 64; ++i)
+    static constexpr char kHexChars[] = "0123456789abcdef";
+    g_jwtSecret.clear();
+    g_jwtSecret.reserve(kJwtSecretHexChars);
+    for (unsigned char b : secretBytes)
     {
-        g_jwtSecret += hexChars[dist(gen)];
+        g_jwtSecret += kHexChars[(b >> 4) & 0xF];
+        g_jwtSecret += kHexChars[b & 0xF];
     }
 
-    // Create parent directories and write secret to file
     std::filesystem::path secretDir = std::filesystem::path(secretPath).parent_path();
     std::filesystem::create_directories(secretDir);
 
-    std::ofstream out(secretPath, std::ios::binary);
-    if (out.is_open())
+    switch (genius::os::WritePrivateFile(secretPath, g_jwtSecret))
     {
-        out << g_jwtSecret;
-        out.close();
-        // IN-04: restrict to owner read/write — umask-default perms
-        // (typically 0644) leave the token-signing secret readable by other
-        // local users, and anyone who reads it can mint tokens for any
-        // tenant/user
-        std::error_code permsError;
-        std::filesystem::permissions(secretPath,
-            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-            std::filesystem::perm_options::replace,
-            permsError);
-        if (permsError)
+        case genius::os::PrivateFileResult::Created:
         {
-            SPDLOG_WARN("Could not restrict permissions on {}: {}",
-                        secretPath, permsError.message());
+            // Own-format completeness check — ONLY on the file this
+            // generator just wrote: the published file must read back as
+            // exactly the 64-hex secret just generated.
+            if (ReadFile(secretPath) != g_jwtSecret)
+            {
+                SPDLOG_ERROR("JWT secret file {} did not read back as the "
+                             "generated key — refusing to run.",
+                             secretPath);
+                std::exit(1);
+            }
+            break;
         }
-        SPDLOG_INFO("JWT secret generated and saved to {}", secretPath);
+        case genius::os::PrivateFileResult::Exists:
+        {
+            // Lost the race to a concurrent writer: the publish-if-absent
+            // semantics guarantee the final pathname only ever appears
+            // with COMPLETE contents, so the winner's key is re-read and
+            // adopted — never this process's own candidate.
+            fileContent = ReadFile(secretPath);
+            auto end = fileContent.find_last_not_of(" \t\r\n");
+            if (end != std::string::npos)
+            {
+                fileContent.erase(end + 1);
+            }
+            else
+            {
+                fileContent.clear();
+            }
+            if (fileContent.size() < kJwtSecretMinChars)
+            {
+                SPDLOG_ERROR("JWT secret file {} was published concurrently but "
+                             "does not hold a usable secret — refusing to run.",
+                             secretPath);
+                std::exit(1);
+            }
+            g_jwtSecret = fileContent;
+            break;
+        }
+        case genius::os::PrivateFileResult::Failed:
+        default:
+        {
+            SPDLOG_ERROR("Failed to persist the generated JWT secret to {} — "
+                         "refusing to run.",
+                         secretPath);
+            std::exit(1);
+        }
     }
-    else
-    {
-        SPDLOG_WARN("Could not persist JWT secret to {}. Using in-memory secret.", secretPath);
-    }
+
+    // P-08/B-H: the mode verification covers every adopted key file —
+    // freshly published or won from a concurrent writer.
+    VerifyJwtSecretFileIsUserOnly(secretPath);
+    SPDLOG_INFO("JWT secret generated and saved to {}", secretPath);
 }
 
 ///

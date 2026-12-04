@@ -6,10 +6,13 @@
 #ifndef GENIUS_OS_PLATFORM_HPP
 #define GENIUS_OS_PLATFORM_HPP
 
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <string>
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -91,6 +94,108 @@ inline bool SetEnvVar(const char* name, const char* value)
 inline bool ClearEnvVar(const char* name)
 {
     return unsetenv(name) == 0;
+}
+
+///
+/// Owner read/write only — the mode a WritePrivateFile publication keeps.
+///
+constexpr mode_t kPrivateFileMode = 0600;
+
+///
+/// Outcome of a private-at-create file publication (P-08/B-H).
+///
+enum class PrivateFileResult
+{
+    Created,  ///< this caller published the file at path
+    Exists,   ///< another writer won the race; path exists with complete contents
+    Failed    ///< I/O failure; the final path is untouched — fail closed
+};
+
+///
+/// Write a file that is PRIVATE FROM THE MOMENT IT EXISTS and publish it
+/// IF-ABSENT (A-10/WR-12, P-08/B-H). The A-10 defect was write-then-chmod:
+/// the old path created a world-readable key file and restricted it only
+/// AFTER close, leaving a window where any local account could read the
+/// signing secret. This function has no such window: the contents are
+/// written to a UNIQUE private temp sibling (never the final pathname),
+/// flushed with fsync, then published with an atomic operation that FAILS
+/// when the final path already exists — link() returns EEXIST for an
+/// existing destination (the portable publish-if-absent equivalent of
+/// renameat2(..., RENAME_NOREPLACE) where the SDK provides it), so the
+/// final pathname only ever appears with complete contents and a racing
+/// reader can never observe a partial or empty file. The published file
+/// keeps the temp's 0600 mode. A loser of the race returns Exists and must
+/// re-read the winner's COMPLETE key; it never rewrites the destination.
+/// @param  path      Final destination path (never exists partial or empty)
+/// @param  contents  Full file contents
+/// @return Created, Exists, or Failed
+///
+inline PrivateFileResult WritePrivateFile(const std::string& path, const std::string& contents)
+{
+    // Unique temp sibling: the pid alone can collide after pid reuse, so a
+    // process-local counter disambiguates same-process contenders.
+    static std::atomic<unsigned long> tempCounter{0};
+    const std::string tempPath = path + ".tmp-" + std::to_string(::getpid())
+        + "-" + std::to_string(tempCounter.fetch_add(1UL));
+
+    const int fd = ::open(tempPath.c_str(), O_CREAT | O_EXCL | O_WRONLY, kPrivateFileMode);
+    if (fd < 0)
+    {
+        if (errno == EEXIST)
+        {
+            // Stale temp from a crashed contender with a reused pid —
+            // clear it so the next attempt starts clean, then fail.
+            ::unlink(tempPath.c_str());
+        }
+        return PrivateFileResult::Failed;
+    }
+
+    size_t written = 0;
+    while (written < contents.size())
+    {
+        const ssize_t n = ::write(fd, contents.data() + written, contents.size() - written);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            ::close(fd);
+            ::unlink(tempPath.c_str());
+            return PrivateFileResult::Failed;
+        }
+        written += static_cast<size_t>(n);
+    }
+
+    // Durability before publication: the final pathname may only ever
+    // appear with complete, on-disk contents.
+    if (::fsync(fd) != 0)
+    {
+        ::close(fd);
+        ::unlink(tempPath.c_str());
+        return PrivateFileResult::Failed;
+    }
+    if (::close(fd) != 0)
+    {
+        ::unlink(tempPath.c_str());
+        return PrivateFileResult::Failed;
+    }
+
+    // Publish-if-absent: link() is atomic and fails EEXIST when the final
+    // path exists — never rename over a destination, never open the final
+    // path for writing.
+    if (::link(tempPath.c_str(), path.c_str()) != 0)
+    {
+        const int linkErrno = errno;
+        ::unlink(tempPath.c_str());
+        if (linkErrno == EEXIST)
+        {
+            return PrivateFileResult::Exists;
+        }
+        return PrivateFileResult::Failed;
+    }
+    ::unlink(tempPath.c_str());
+    return PrivateFileResult::Created;
 }
 
 } // namespace genius::os
