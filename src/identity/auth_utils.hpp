@@ -90,7 +90,10 @@ constexpr std::string_view kAdminWildcardPermission = "*:*";
 
 ///
 /// True when the context's flattened permission list grants the requested
-/// {domain}:{action} string: an exact match or the admin wildcard.
+/// {domain}:{action} string: an exact match or the admin wildcard. The set
+/// checked here is what ValidateJwtToken built into the context from the
+/// token's perms claim; domains call this check and never parse claims
+/// themselves.
 /// @param ctx         Request context carrying the caller's permissions
 /// @param permission  Required {domain}:{action} string
 /// @return true when granted; an empty permission list grants nothing
