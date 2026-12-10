@@ -143,9 +143,9 @@ def _declares_password_field(op: dict, components: dict) -> bool:
     """Whether the request body schema declares a password* field.
 
     Credentials are domain-owned: the auth handlers hash them, and a
-    create stub that copied one would store it as plaintext. No template
-    may do that, so such operations fail closed (INVALID_PATH) instead of
-    generating a storing stub.
+    create or update stub that copied one would store it as plaintext.
+    No template may do that, so such operations fail closed
+    (INVALID_PATH) instead of generating a storing stub.
     """
     _, schema = _request_body_schema(op)
     resolved = _resolve_component_ref(schema or {}, components)
@@ -266,9 +266,10 @@ def _resolve_operation_schemas(op_id: str, method: str, path: str, op: dict,
     Ops whose declared shape the matching template cannot serve safely
     (a by-id/get-classified op whose response is a bare array, a
     list-classified op whose response object has no array-of-rows
-    property, a create-classified op whose request schema declares a
-    password* field) are reclassified to 'fallback' so the stub fails
-    closed with INVALID_PATH instead of passing data through. Raises
+    property, a create- or update-classified op whose request schema
+    declares a password* field) are reclassified to 'fallback' so the
+    stub fails closed with INVALID_PATH instead of passing data
+    through. Raises
     SpecError when a schema the template needs exists but cannot be
     named.
     """
@@ -277,8 +278,7 @@ def _resolve_operation_schemas(op_id: str, method: str, path: str, op: dict,
         request_fields = _request_fields(op, op_id, components, spec_ns)
         response_fields, is_array = _response_fields(
             op, op_id, components, spec_ns)
-        if is_array or (op_type == 'create'
-                        and _declares_password_field(op, components)):
+        if is_array or _declares_password_field(op, components):
             op_type = 'fallback'
         return {'op_type': op_type, 'request_fields': request_fields,
                 'response_fields': response_fields}
