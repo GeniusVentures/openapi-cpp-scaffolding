@@ -21,6 +21,9 @@ function(add_unittest test_name)
     )
 endfunction()
 
+add_unittest(test_id_time test_id_time.cpp)
+target_link_libraries(test_id_time PRIVATE idtime)
+
 add_unittest(test_fnv1a test_fnv1a.cpp)
 add_unittest(test_plugin_manager test_plugin_manager.cpp)
 add_unittest(test_mock_plugin test_mock_plugin.cpp)

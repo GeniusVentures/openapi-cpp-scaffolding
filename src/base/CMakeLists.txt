@@ -1,6 +1,14 @@
+# Shared id / UTC-time helper: pure C++17, no OS call, usable from any
+# plugin, service or generated header.
+add_library(idtime STATIC IdTime.cpp)
+target_include_directories(idtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
+project_install(idtime)
+
 add_executable(genius_ai_server
     main.cpp
 )
+
+target_link_libraries(genius_ai_server PRIVATE idtime)
 
 target_include_directories(genius_ai_server PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../os/${TARGET_PLATFORM}"
