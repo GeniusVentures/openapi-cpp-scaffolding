@@ -4,11 +4,18 @@ add_library(idtime STATIC IdTime.cpp)
 target_include_directories(idtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 project_install(idtime)
 
+# Wire-status resolution for routed plugin results, extracted from the
+# server dispatch so the error-envelope rule is unit-testable.
+add_library(response_status STATIC ResponseStatus.cpp)
+target_include_directories(response_status PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
+target_link_libraries(response_status PRIVATE nlohmann_json::nlohmann_json)
+project_install(response_status)
+
 add_executable(genius_ai_server
     main.cpp
 )
 
-target_link_libraries(genius_ai_server PRIVATE idtime)
+target_link_libraries(genius_ai_server PRIVATE idtime response_status)
 
 target_include_directories(genius_ai_server PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../os/${TARGET_PLATFORM}"

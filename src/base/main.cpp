@@ -17,9 +17,9 @@
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
-#include <nlohmann/json.hpp>
 
 #include "Platform.hpp"
+#include "base/ResponseStatus.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
@@ -154,39 +154,6 @@ std::string ReadFile(const std::string& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     return contents.str();
-}
-
-///
-/// Detect the generator's error envelope shape: a JSON object whose
-/// "error" member is an object with a string "code". Used by the dispatch
-/// below to keep an error envelope on HTTP 200 with its body instead of a
-/// declared success status. Never throws.
-///
-bool IsErrorEnvelope(const std::string& body)
-{
-    if (body.empty())
-    {
-        return false;
-    }
-    try
-    {
-        const auto doc = nlohmann::json::parse(body);
-        if (!doc.is_object())
-        {
-            return false;
-        }
-        const auto errorIt = doc.find("error");
-        if (errorIt == doc.end() || !errorIt->is_object())
-        {
-            return false;
-        }
-        const auto codeIt = errorIt->find("code");
-        return codeIt != errorIt->end() && codeIt->is_string();
-    }
-    catch (const nlohmann::json::exception&)
-    {
-        return false;
-    }
 }
 
 ///
@@ -394,16 +361,14 @@ private:
             else
             {
                 // A routed result historically went out as HTTP 200 with its
-                // body, error envelopes included. A handler's declared
-                // success status applies only when the body is not an error
-                // envelope; an envelope keeps 200 and its body, and a 204
-                // clears the body only on success.
-                if (status != 200 && IsErrorEnvelope(result))
-                {
-                    status = 200;
-                }
-                m_response.result(static_cast<http::status>(status));
-                if (status == 204)
+                // body, error envelopes included. ResolveWireResponse keeps
+                // that contract: a declared success status applies only to a
+                // non-envelope body, an envelope rides 200, and a 204 clears
+                // the body only on success.
+                const gnus::http::WireResponse wire =
+                    gnus::http::ResolveWireResponse(status, result);
+                m_response.result(static_cast<http::status>(wire.status));
+                if (wire.clearBody)
                 {
                     m_response.body().clear();
                 }
