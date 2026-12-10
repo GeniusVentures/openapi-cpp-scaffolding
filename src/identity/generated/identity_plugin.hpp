@@ -103,7 +103,7 @@ protected:
             {
                 return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
             }
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
@@ -141,7 +141,7 @@ protected:
             {
                 return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
             }
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
@@ -216,7 +216,7 @@ protected:
             {
                 return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
             }
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
@@ -291,7 +291,7 @@ protected:
             {
                 return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
             }
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
@@ -321,7 +321,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
@@ -350,7 +350,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
@@ -392,7 +392,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
@@ -462,7 +462,7 @@ protected:
             {
                 return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
             }
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
@@ -492,7 +492,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
@@ -521,7 +521,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
@@ -563,7 +563,7 @@ protected:
         {
             return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
         }
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {

@@ -156,7 +156,7 @@ def _generate_create_handler(operation_id: str, domain: str, entity: str) -> str
             {{
                 return R"({{"error":{{"code":"INVALID_KEY","message":"Failed to build storage key"}}}})";
             }}
-            std::string key = keyResult.value();
+            const std::string& key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {{
@@ -221,7 +221,7 @@ def _generate_get_handler(operation_id: str, domain: str, entity: str) -> str:
         {{
             return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
         }}
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
@@ -249,7 +249,7 @@ def _generate_update_handler(operation_id: str, domain: str, entity: str) -> str
         {{
             return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
         }}
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
@@ -290,7 +290,7 @@ def _generate_delete_handler(operation_id: str, domain: str, entity: str) -> str
         {{
             return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
         }}
-        std::string key = keyResult.value();
+        const std::string& key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {{
