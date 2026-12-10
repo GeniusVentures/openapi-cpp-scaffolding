@@ -28,13 +28,16 @@ struct WireResponse
 {
     unsigned int status = 0; ///< HTTP status to send
     bool clearBody = false;  ///< true when the body must go out empty
+    bool clearContentType = false; ///< true when Content-Type must go out
+                                   ///< unset (a bodyless response carries
+                                   ///< no content headers)
 };
 
 ///
 /// Resolve a routed result to its wire response. A handler's declared
 /// success status applies only when the body is not an error envelope;
 /// an envelope rides HTTP 200 with its body, and a final 204 clears
-/// the body.
+/// the body and its Content-Type.
 /// @param  declaredStatus  The handler registration's declared status
 /// @param  body            The routed handler result
 /// @return The wire status and body disposition

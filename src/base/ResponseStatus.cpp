@@ -47,6 +47,7 @@ WireResponse ResolveWireResponse(const unsigned int declaredStatus,
                       ? 200u
                       : declaredStatus;
     wire.clearBody = (wire.status == 204u);
+    wire.clearContentType = wire.clearBody;
     return wire;
 }
 

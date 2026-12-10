@@ -23,6 +23,7 @@ TEST(ResponseStatusTest, EnvelopeWithDeclared201_Rides200WithBody)
         gnus::http::ResolveWireResponse(201u, kEnvelope);
     EXPECT_EQ(wire.status, 200u);
     EXPECT_FALSE(wire.clearBody);
+    EXPECT_FALSE(wire.clearContentType);
 }
 
 // An envelope beats a declared 204 too: the failure keeps its body.
@@ -32,15 +33,17 @@ TEST(ResponseStatusTest, EnvelopeWithDeclared204_Rides200WithBody)
         gnus::http::ResolveWireResponse(204u, kEnvelope);
     EXPECT_EQ(wire.status, 200u);
     EXPECT_FALSE(wire.clearBody);
+    EXPECT_FALSE(wire.clearContentType);
 }
 
-// A successful 204 clears the body.
-TEST(ResponseStatusTest, Declared204_ClearsBody)
+// A successful 204 goes out with no body and no Content-Type.
+TEST(ResponseStatusTest, Declared204_ClearsBodyAndContentType)
 {
     const gnus::http::WireResponse wire =
         gnus::http::ResolveWireResponse(204u, R"({"deleted":true})");
     EXPECT_EQ(wire.status, 204u);
     EXPECT_TRUE(wire.clearBody);
+    EXPECT_TRUE(wire.clearContentType);
 }
 
 // A non-envelope 201 stays 201 with its body.
@@ -50,6 +53,7 @@ TEST(ResponseStatusTest, Declared201NoEnvelope_Stays201WithBody)
         gnus::http::ResolveWireResponse(201u, R"({"id":"x"})");
     EXPECT_EQ(wire.status, 201u);
     EXPECT_FALSE(wire.clearBody);
+    EXPECT_FALSE(wire.clearContentType);
 }
 
 TEST(ResponseStatusTest, IsErrorEnvelope_OnlyErrorShapeMatches)

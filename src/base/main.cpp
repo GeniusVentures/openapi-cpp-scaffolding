@@ -370,13 +370,16 @@ private:
                 m_response.result(static_cast<http::status>(wire.status));
                 if (wire.clearBody)
                 {
-                    // A bodyless 204 carries no Content-Type.
-                    m_response.erase(http::field::content_type);
                     m_response.body().clear();
                 }
                 else
                 {
                     m_response.body() = result;
+                }
+                if (wire.clearContentType)
+                {
+                    // A bodyless 204 carries no Content-Type.
+                    m_response.erase(http::field::content_type);
                 }
             }
         }
