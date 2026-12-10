@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -48,11 +49,12 @@ protected:
 
     REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}"}))
 
+public:
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
     {
         static thread_local std::mt19937 rng(std::random_device{}());
-        static thread_local std::uniform_int_distribution<uint8_t> dist(0, kHexDigitMax);
+        static thread_local std::uniform_int_distribution<int> dist(0, kHexDigitMax);
         static constexpr const char* kHexChars = "0123456789abcdef";
 
         std::string result;
@@ -69,11 +71,14 @@ protected:
     {
         auto now = std::chrono::system_clock::now();
         auto time = std::chrono::system_clock::to_time_t(now);
+        std::tm tmBuf{};
+        gmtime_r(&time, &tmBuf);
         std::ostringstream oss;
-        oss << std::put_time(std::gmtime(&time), "%Y-%m-%dT%H:%M:%SZ");
+        oss << std::put_time(&tmBuf, "%Y-%m-%dT%H:%M:%SZ");
         return oss.str();
     }
 
+protected:
 ///
 /// CRUD handler for login — create a new login entity
 ///
@@ -576,7 +581,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/auth/logout", "logout",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return logout(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 204u);
         pm->RegisterHandler("GET", "/api/v1/auth/me", "getCurrentUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getCurrentUser(ctx, m, p, b);
@@ -592,7 +597,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/roles", "createRole",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createRole(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 201u);
         pm->RegisterHandler("GET", "/api/v1/roles/{roleId}", "getRole",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getRole(ctx, m, p, b);
@@ -604,7 +609,7 @@ protected:
         pm->RegisterHandler("DELETE", "/api/v1/roles/{roleId}", "deleteRole",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteRole(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 204u);
         pm->RegisterHandler("GET", "/api/v1/users", "listUsers",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listUsers(ctx, m, p, b);
@@ -612,7 +617,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/users", "createUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createUser(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 201u);
         pm->RegisterHandler("GET", "/api/v1/users/{userId}", "getUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getUser(ctx, m, p, b);
@@ -624,7 +629,7 @@ protected:
         pm->RegisterHandler("DELETE", "/api/v1/users/{userId}", "deleteUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteUser(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 204u);
     }
 
 public:

@@ -428,6 +428,7 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'')
     lines.append(f'#include <chrono>')
     lines.append(f'#include <cstdint>')
+    lines.append(f'#include <ctime>')
     lines.append(f'#include <iomanip>')
     lines.append(f'#include <random>')
     lines.append(f'#include <sstream>')
@@ -464,12 +465,14 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'    REGISTER_PLUGIN(kDefaultPluginPriority, ({{{paths_init}}}))')
     lines.append(f'')
 
-    # Helper static methods
+    # Helper static methods — public so derived classes and the domain
+    # services behind them reuse the same id/timestamp rules.
+    lines.append(f'public:')
     lines.append(f'    /// Generate a random UUID (32 hex characters, no hyphens)')
     lines.append(f'    static std::string GenerateUuid()')
     lines.append(f'    {{')
     lines.append(f'        static thread_local std::mt19937 rng(std::random_device{{}}());')
-    lines.append(f'        static thread_local std::uniform_int_distribution<uint8_t> dist(0, kHexDigitMax);')
+    lines.append(f'        static thread_local std::uniform_int_distribution<int> dist(0, kHexDigitMax);')
     lines.append(f'        static constexpr const char* kHexChars = "0123456789abcdef";')
     lines.append(f'')
     lines.append(f'        std::string result;')
@@ -486,11 +489,14 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'    {{')
     lines.append(f'        auto now = std::chrono::system_clock::now();')
     lines.append(f'        auto time = std::chrono::system_clock::to_time_t(now);')
+    lines.append(f'        std::tm tmBuf{{}};')
+    lines.append(f'        gmtime_r(&time, &tmBuf);')
     lines.append(f'        std::ostringstream oss;')
-    lines.append(f'        oss << std::put_time(std::gmtime(&time), "%Y-%m-%dT%H:%M:%SZ");')
+    lines.append(f'        oss << std::put_time(&tmBuf, "%Y-%m-%dT%H:%M:%SZ");')
     lines.append(f'        return oss.str();')
     lines.append(f'    }}')
     lines.append(f'')
+    lines.append(f'protected:')
 
     # Handler stub methods — protected virtual instance methods
     for op in operations:

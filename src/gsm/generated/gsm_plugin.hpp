@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -48,11 +49,12 @@ protected:
 
     REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/evidence/{evidenceId}", "/api/v1/jobs", "/api/v1/jobs/{jobId}", "/api/v1/jobs/{jobId}/evidence", "/api/v1/jobs/{jobId}/reports", "/api/v1/jobs/{jobId}/reviews", "/api/v1/reports/{reportId}"}))
 
+public:
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
     {
         static thread_local std::mt19937 rng(std::random_device{}());
-        static thread_local std::uniform_int_distribution<uint8_t> dist(0, kHexDigitMax);
+        static thread_local std::uniform_int_distribution<int> dist(0, kHexDigitMax);
         static constexpr const char* kHexChars = "0123456789abcdef";
 
         std::string result;
@@ -69,11 +71,14 @@ protected:
     {
         auto now = std::chrono::system_clock::now();
         auto time = std::chrono::system_clock::to_time_t(now);
+        std::tm tmBuf{};
+        gmtime_r(&time, &tmBuf);
         std::ostringstream oss;
-        oss << std::put_time(std::gmtime(&time), "%Y-%m-%dT%H:%M:%SZ");
+        oss << std::put_time(&tmBuf, "%Y-%m-%dT%H:%M:%SZ");
         return oss.str();
     }
 
+protected:
 ///
 /// CRUD handler for getEvidence — get a single evidence entity
 ///
