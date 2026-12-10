@@ -37,8 +37,9 @@ inline constexpr std::string_view kDefaultTenant {"default"};
 /// stubs stamp them; a request body never sets them, even when a spec's
 /// request schema declares them.
 ///
-inline constexpr std::array<std::string_view, 5> kReservedServerFields {
-    "id", "tenant_id", "organization_id", "created_at", "updated_at"};
+inline constexpr std::array<std::string_view, 6> kReservedServerFields {
+    "id", "tenant_id", "organization_id", "created_at", "updated_at",
+    "deleted_at"};
 
 ///
 /// Error envelope for a caller whose token carries no tenant claim.
