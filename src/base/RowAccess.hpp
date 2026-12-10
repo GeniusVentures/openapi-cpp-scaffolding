@@ -26,9 +26,25 @@ namespace gnus::base
 inline constexpr std::array<std::string_view, 0> kNoFields {};
 
 ///
+/// Tenant that rows written before tenant stamping read as. Single owner
+/// of the legacy-row convention: RowTenant and BackfillTenantDefaults
+/// both answer this constant, and nothing else may spell it.
+///
+inline constexpr std::string_view kDefaultTenant {"default"};
+
+///
+/// Row fields the server owns: identity, tenancy and bookkeeping. The
+/// stubs stamp them; a request body never sets them, even when a spec's
+/// request schema declares them.
+///
+inline constexpr std::array<std::string_view, 5> kReservedServerFields {
+    "id", "tenant_id", "organization_id", "created_at", "updated_at"};
+
+///
 /// Error envelope for a caller whose token carries no tenant claim.
 /// Same code and message the jobs adapter maps its missing-tenant service
-/// error to; an envelope rides HTTP 200 with its body.
+/// error to; an envelope rides HTTP 200 with its body. The generator's
+/// tenant guard and the jobs adapter return this one envelope.
 /// @return The envelope as a JSON string
 ///
 std::string EmptyTenantError();
@@ -51,6 +67,33 @@ std::optional<nlohmann::json> ParseRow(const std::string& value);
 std::string RowTenant(const nlohmann::json& row);
 
 ///
+/// Backfill the multi-tenant display defaults on a row written before
+/// tenant/organization stamping: a missing tenant_id or organization_id
+/// reads as the default tenant. The same convention RowTenant applies on
+/// read, applied to the stored copy.
+/// @param  row  The stored row to backfill in place
+///
+void BackfillTenantDefaults(nlohmann::json& row);
+
+///
+/// Whether a field name is server-owned (see kReservedServerFields), so
+/// no request body may ever set it.
+/// @param  field  Field name
+/// @return true when the field is reserved to the server
+///
+inline bool IsServerReservedField(std::string_view field)
+{
+    for (const std::string_view reserved : kReservedServerFields)
+    {
+        if (field == reserved)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+///
 /// Whether a stored row belongs to the caller's tenant. A caller with no
 /// tenant never matches, so callers that already rejected an empty
 /// ctx.tenantId keep their behavior.
@@ -63,8 +106,10 @@ bool RowBelongsToTenant(const nlohmann::json& row, const std::string& tenantId);
 ///
 /// Copy the declared fields present in src into dst, overwriting. A
 /// non-object src copies nothing, so a body of any other JSON shape can
-/// never inject fields. The field lists come from the spec through the
-/// generated model constants.
+/// never inject fields. Server-owned fields (kReservedServerFields) are
+/// never copied even when the field list declares them: the caller stamps
+/// them, so a spec that declares them cannot make a client set them. The
+/// field lists come from the spec through the generated model constants.
 /// @param  dst     Row to update (must be an object)
 /// @param  src     Source document (a request body)
 /// @param  fields  Declared field names
@@ -79,6 +124,10 @@ void MergeDeclaredFields(nlohmann::json& dst, const nlohmann::json& src,
     }
     for (const std::string_view field : fields)
     {
+        if (IsServerReservedField(field))
+        {
+            continue;
+        }
         const std::string name(field);
         const auto it = src.find(name);
         if (it != src.end())

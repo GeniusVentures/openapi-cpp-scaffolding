@@ -39,7 +39,19 @@ std::string RowTenant(const nlohmann::json& row)
     {
         return it->get<std::string>();
     }
-    return "default";
+    return std::string(kDefaultTenant);
+}
+
+void BackfillTenantDefaults(nlohmann::json& row)
+{
+    if (!row.contains("tenant_id"))
+    {
+        row["tenant_id"] = std::string(kDefaultTenant);
+    }
+    if (!row.contains("organization_id"))
+    {
+        row["organization_id"] = std::string(kDefaultTenant);
+    }
 }
 
 bool RowBelongsToTenant(const nlohmann::json& row, const std::string& tenantId)

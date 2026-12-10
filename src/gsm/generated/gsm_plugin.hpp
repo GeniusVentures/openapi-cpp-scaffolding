@@ -78,8 +78,7 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
-        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kEvidenceFields).dump();
     }
 
@@ -109,14 +108,7 @@ protected:
             }
             // Backfill multi-tenant fields for records created before
             // tenant stamping was added to create handlers.
-            if (!item->contains("tenant_id"))
-            {
-                (*item)["tenant_id"] = "default";
-            }
-            if (!item->contains("organization_id"))
-            {
-                (*item)["organization_id"] = "default";
-            }
+            gnus::base::BackfillTenantDefaults(*item);
             items.push_back(gnus::base::ProjectDeclaredFields(*item, JobsSpec::kJobFields));
         }
         json response;
@@ -209,8 +201,7 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
-        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kJobFields).dump();
     }
 
@@ -393,8 +384,7 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
-        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kReportFields).dump();
     }
 

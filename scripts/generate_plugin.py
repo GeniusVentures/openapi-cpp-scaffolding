@@ -69,24 +69,34 @@ def _resolve_component_ref(node: dict, components: dict) -> dict:
     return target if isinstance(target, dict) else {}
 
 
+def _has_field_list(schema) -> bool:
+    """Whether the model constants emit a k...Fields list for a schema.
+
+    One predicate backs both copies of the rule: the constants emitter in
+    _generate_spec_constants and the $ref cross-check in
+    _schema_field_const, so the two cannot drift apart.
+    """
+    return isinstance(schema, dict) and schema.get('type') == 'object' \
+        and isinstance(schema.get('properties'), dict) \
+        and bool(schema['properties'])
+
+
 def _schema_field_const(schema_node, components: dict, spec_ns: str):
     """Field-list constant expression naming a schema, or None.
 
     Returns '{spec_ns}::k{Slug}Fields' when the node is a $ref to an
-    object schema with properties — exactly the schemas the generated
-    model constants emit a field list for. Returns None when the node is
-    not a $ref (an inline schema has no constant to name).
-    Raises SpecError when the node is a $ref the model constants cannot
-    back (missing target, or a target without object properties).
+    object schema with properties — exactly the schemas _has_field_list
+    accepts. Returns None when the node is not a $ref (an inline schema
+    has no constant to name). Raises SpecError when the node is a $ref
+    the model constants cannot back (missing target, or a target without
+    object properties).
     """
     ref = schema_node.get('$ref', '') if isinstance(schema_node, dict) else ''
     if not ref.startswith('#/components/schemas/'):
         return None
     name = ref.split('/')[-1]
     schema = components.get('schemas', {}).get(name)
-    if not isinstance(schema, dict) or schema.get('type') != 'object' \
-            or not isinstance(schema.get('properties'), dict) \
-            or not schema['properties']:
+    if not _has_field_list(schema):
         raise SpecError(
             f'schema {name} is referenced as a field source but the model '
             f'constants carry no field list for it')
@@ -113,6 +123,38 @@ def _first_json_response(op: dict):
     return None, None
 
 
+def _request_body_schema(op: dict):
+    """(declares_body, schema) for an operation's application/json body.
+
+    declares_body is False when the operation has no requestBody at all;
+    schema is the raw body schema node (often a $ref) or None when a body
+    is declared without an application/json schema.
+    """
+    body = op.get('requestBody')
+    if not isinstance(body, dict):
+        return False, None
+    content = body.get('content', {})
+    schema = content.get('application/json', {}).get('schema') \
+        if isinstance(content, dict) else None
+    return True, schema if isinstance(schema, dict) else None
+
+
+def _declares_password_field(op: dict, components: dict) -> bool:
+    """Whether the request body schema declares a password* field.
+
+    Credentials are domain-owned: the auth handlers hash them, and a
+    create stub that copied one would store it as plaintext. No template
+    may do that, so such operations fail closed (INVALID_PATH) instead of
+    generating a storing stub.
+    """
+    _, schema = _request_body_schema(op)
+    resolved = _resolve_component_ref(schema or {}, components)
+    properties = resolved.get('properties', {}) \
+        if isinstance(resolved, dict) else {}
+    return any(isinstance(name, str) and name.startswith('password')
+               for name in properties)
+
+
 def _request_fields(op: dict, op_id: str, components: dict, spec_ns: str) -> str:
     """Field-list expression for an operation's request body.
 
@@ -120,13 +162,10 @@ def _request_fields(op: dict, op_id: str, components: dict, spec_ns: str) -> str
     request body. Raises SpecError when a declared body schema cannot be
     named — the stub must never fall back to passing the body through.
     """
-    body = op.get('requestBody')
-    if not isinstance(body, dict):
+    declares_body, schema = _request_body_schema(op)
+    if not declares_body:
         return 'gnus::base::kNoFields'
-    content = body.get('content', {})
-    schema = content.get('application/json', {}).get('schema') \
-        if isinstance(content, dict) else None
-    if not isinstance(schema, dict):
+    if schema is None:
         raise SpecError(
             f'{op_id}: declares a requestBody without an application/json '
             f'schema')
@@ -224,19 +263,22 @@ def _resolve_operation_schemas(op_id: str, method: str, path: str, op: dict,
                                components: dict, spec_ns: str) -> dict:
     """Per-operation schema inputs for the CRUD handler templates.
 
-    Ops whose declared response shape the matching template cannot serve
+    Ops whose declared shape the matching template cannot serve safely
     (a by-id/get-classified op whose response is a bare array, a
     list-classified op whose response object has no array-of-rows
-    property) are reclassified to 'fallback' so the stub fails closed
-    with INVALID_PATH instead of passing data through. Raises SpecError
-    when a schema the template needs exists but cannot be named.
+    property, a create-classified op whose request schema declares a
+    password* field) are reclassified to 'fallback' so the stub fails
+    closed with INVALID_PATH instead of passing data through. Raises
+    SpecError when a schema the template needs exists but cannot be
+    named.
     """
     op_type = classify_operation(method, path)
     if op_type in ('create', 'update'):
         request_fields = _request_fields(op, op_id, components, spec_ns)
         response_fields, is_array = _response_fields(
             op, op_id, components, spec_ns)
-        if is_array:
+        if is_array or (op_type == 'create'
+                        and _declares_password_field(op, components)):
             op_type = 'fallback'
         return {'op_type': op_type, 'request_fields': request_fields,
                 'response_fields': response_fields}
@@ -282,8 +324,7 @@ def _generate_spec_constants(spec: dict, spec_ns: str):
                 f'/// {name} vocabulary (components.schemas.{name}.enum)\n'
                 f'inline constexpr std::array<std::string_view, '
                 f'{len(schema["enum"])}> k{slug}Values = {{ {values} }};\n')
-        elif schema.get('type') == 'object' and isinstance(schema.get('properties'), dict) \
-                and schema['properties']:
+        elif _has_field_list(schema):
             fields = ', '.join(f'"{p}"' for p in schema['properties'])
             blocks.append(
                 f'/// {name} fields (components.schemas.{name}.properties)\n'
@@ -538,14 +579,7 @@ def _generate_list_handler(operation_id: str, domain: str, entity: str,
             }}
             // Backfill multi-tenant fields for records created before
             // tenant stamping was added to create handlers.
-            if (!item->contains("tenant_id"))
-            {{
-                (*item)["tenant_id"] = "default";
-            }}
-            if (!item->contains("organization_id"))
-            {{
-                (*item)["organization_id"] = "default";
-            }}
+            gnus::base::BackfillTenantDefaults(*item);
             items.push_back(gnus::base::ProjectDeclaredFields(*item, {item_fields}));
         }}
 {tail}
@@ -581,8 +615,7 @@ def _generate_get_handler(operation_id: str, domain: str, entity: str,
         {{
             return R"({{"error":{{"code":"NOT_FOUND","message":"Entity not found"}}}})";
         }}
-        if (!item->contains("tenant_id")) {{ (*item)["tenant_id"] = "default"; }}
-        if (!item->contains("organization_id")) {{ (*item)["organization_id"] = "default"; }}
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, {response_fields}).dump();
     }}'''
 

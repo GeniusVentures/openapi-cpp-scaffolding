@@ -5,10 +5,11 @@
  * @author     GeniusVentures
  *
  * Covers the rules the generated CRUD stubs delegate to gnus::base:
- * tenant mismatch, the legacy "default" backfill, the empty-tenant
- * envelope, update/create field filtering and response projection
- * including a nested page. Field lists mirror the shape of the generated
- * SpecConstants arrays (std::array<std::string_view, N>).
+ * tenant mismatch, the legacy "default" backfill (RowTenant and
+ * BackfillTenantDefaults), the empty-tenant envelope, update/create field
+ * filtering including the server-owned reserved-field guard, and response
+ * projection including a nested page. Field lists mirror the shape of the
+ * generated SpecConstants arrays (std::array<std::string_view, N>).
  */
 
 #include "base/RowAccess.hpp"
@@ -130,6 +131,49 @@ TEST(RowAccessTest, MergeDeclaredFields_CreateBuildsOnlyDeclared)
     EXPECT_EQ(row["tenant_id"], "beta");
     EXPECT_FALSE(row.contains("password_hash"));
     EXPECT_FALSE(row.contains("role_ids"));
+}
+
+TEST(RowAccessTest,
+     MergeDeclaredFields_DeclaredReservedFieldsStayServerOwned)
+{
+    // A spec whose request schema declares the server-owned fields must
+    // still not make them client-settable: the guard in MergeDeclaredFields
+    // skips them even when the field list names them.
+    constexpr std::array<std::string_view, 6> kLeakyUpdateFields{
+        "display_name", "id", "tenant_id", "organization_id", "created_at",
+        "updated_at"};
+    nlohmann::json row = StoredUser("beta");
+    row["organization_id"] = "org-1";
+    const nlohmann::json patch = nlohmann::json::parse(R"({
+        "display_name": "New Name",
+        "id": "forged",
+        "tenant_id": "default",
+        "organization_id": "evil",
+        "created_at": "2000-01-01T00:00:00Z",
+        "updated_at": "1999-01-01T00:00:00Z"
+    })");
+    gnus::base::MergeDeclaredFields(row, patch, kLeakyUpdateFields);
+    EXPECT_EQ(row["display_name"], "New Name");
+    EXPECT_EQ(row["id"], "user-1");
+    EXPECT_EQ(row["tenant_id"], "beta");
+    EXPECT_EQ(row["organization_id"], "org-1");
+    EXPECT_FALSE(row.contains("created_at"));
+    EXPECT_FALSE(row.contains("updated_at"));
+}
+
+TEST(RowAccessTest, BackfillTenantDefaults_FillsMissingTenancyFields)
+{
+    nlohmann::json legacy = StoredUser("beta");
+    legacy.erase("tenant_id");
+    gnus::base::BackfillTenantDefaults(legacy);
+    EXPECT_EQ(legacy["tenant_id"], gnus::base::kDefaultTenant);
+    EXPECT_EQ(legacy["organization_id"], gnus::base::kDefaultTenant);
+
+    nlohmann::json stamped = StoredUser("beta");
+    stamped["organization_id"] = "org-1";
+    gnus::base::BackfillTenantDefaults(stamped);
+    EXPECT_EQ(stamped["tenant_id"], "beta");
+    EXPECT_EQ(stamped["organization_id"], "org-1");
 }
 
 TEST(RowAccessTest, MergeDeclaredFields_NonObjectSourceCopiesNothing)

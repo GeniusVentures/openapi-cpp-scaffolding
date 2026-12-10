@@ -46,51 +46,15 @@ protected:
 
 protected:
 ///
-/// CRUD handler for login — create a new login entity
+/// Fallback handler for login — operation not supported; fails closed
 ///
     virtual std::string login(
-        const RequestContext& ctx,
+        const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
-        const std::string& body)
+        const std::string& /*body*/)
     {
-        if (ctx.tenantId.empty())
-        {
-            return gnus::base::EmptyTenantError();
-        }
-        try
-        {
-            json bodyJson = json::parse(body);
-            if (!bodyJson.is_object())
-            {
-                return R"({"error":{"code":"PARSE_ERROR","message":"Request body must be a JSON object"}})";
-            }
-            json requestData = json::object();
-            gnus::base::MergeDeclaredFields(requestData, bodyJson, IdentitySpec::kLoginRequestFields);
-            std::string id = gnus::base::GenerateUuid();
-            requestData["id"] = id;
-            requestData["tenant_id"] = ctx.tenantId;
-            requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = gnus::base::UtcNow();
-            requestData["updated_at"] = requestData["created_at"];
-
-            auto keyResult = KeyBuilder::Build("identity", "login", id);
-            if (!keyResult.has_value())
-            {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
-            }
-            const std::string& key = keyResult.value();
-
-            if (!m_storage->Put(key, requestData.dump()))
-            {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
-            }
-            return gnus::base::ProjectDeclaredFields(requestData, IdentitySpec::kTokenResponseFields).dump();
-        }
-        catch (const json::parse_error&)
-        {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
-        }
+        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
     }
 
 ///
@@ -227,14 +191,7 @@ protected:
             }
             // Backfill multi-tenant fields for records created before
             // tenant stamping was added to create handlers.
-            if (!item->contains("tenant_id"))
-            {
-                (*item)["tenant_id"] = "default";
-            }
-            if (!item->contains("organization_id"))
-            {
-                (*item)["organization_id"] = "default";
-            }
+            gnus::base::BackfillTenantDefaults(*item);
             items.push_back(gnus::base::ProjectDeclaredFields(*item, IdentitySpec::kRoleFields));
         }
         json response;
@@ -327,8 +284,7 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
-        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, IdentitySpec::kRoleFields).dump();
     }
 
@@ -456,14 +412,7 @@ protected:
             }
             // Backfill multi-tenant fields for records created before
             // tenant stamping was added to create handlers.
-            if (!item->contains("tenant_id"))
-            {
-                (*item)["tenant_id"] = "default";
-            }
-            if (!item->contains("organization_id"))
-            {
-                (*item)["organization_id"] = "default";
-            }
+            gnus::base::BackfillTenantDefaults(*item);
             items.push_back(gnus::base::ProjectDeclaredFields(*item, IdentitySpec::kUserFields));
         }
         json response;
@@ -556,8 +505,7 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
-        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        gnus::base::BackfillTenantDefaults(*item);
         return gnus::base::ProjectDeclaredFields(*item, IdentitySpec::kUserFields).dump();
     }
 
