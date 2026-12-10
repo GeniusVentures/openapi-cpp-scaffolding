@@ -15,7 +15,10 @@
 /// A-08 defense-in-depth (archive half): which storage records may leave
 /// storage is an EXPLICIT policy owned here — session records
 /// (identity/refresh_tokens/*) stay local even though 23.2-03 made the
-/// stored record digest-only. The predicate is applied at ENQUEUE (before
+/// stored record digest-only, and the exact keys archive/config and
+/// tunnel/config stay local because they hold the archive's own S3
+/// credentials and the Cloudflare tokens (G2-CR-01). The predicate is
+/// applied at ENQUEUE (before
 /// the upload queue), never inside RocksDBEngine::FireChangeCallbacks:
 /// the engine-level change callback is D-15 requirement-6 event
 /// infrastructure (revocation events ride it) and stays untouched.
@@ -26,7 +29,27 @@
 inline bool ShouldExcludeFromArchive(const std::string& key)
 {
     static constexpr char kSessionRecordPrefix[] = "identity/refresh_tokens/";
-    return key.rfind(kSessionRecordPrefix, 0) == 0;
+
+    // Exact-match credential config keys (G2-CR-01): archive/config holds
+    // the archive bucket's own S3 access/secret keys; tunnel/config holds
+    // the Cloudflare tunnel/api tokens. Exact keys, NOT prefixes.
+    static constexpr const char* kCredentialConfigKeys[] = {
+        "archive/config",
+        "tunnel/config"
+    };
+
+    if (key.rfind(kSessionRecordPrefix, 0) == 0)
+    {
+        return true;
+    }
+    for (const char* const credentialKey : kCredentialConfigKeys)
+    {
+        if (key == credentialKey)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 ///

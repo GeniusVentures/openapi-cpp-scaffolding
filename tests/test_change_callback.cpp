@@ -344,13 +344,20 @@ public:
 };
 
 ///
-/// The exclusion is scoped to the session-record prefix — NOT the identity
+/// The exclusion is scoped to credential-bearing keys — the session-record
+/// prefix plus the exact infrastructure config keys — NOT the identity
 /// domain and not ordinary commerce keys.
 ///
 TEST(ArchivePolicy, ExcludesCredentialKeys)
 {
     EXPECT_TRUE(ShouldExcludeFromArchive("identity/refresh_tokens/aaaa0000000000000000000000000001"))
         << "session records must never leave storage through the archive";
+    EXPECT_TRUE(ShouldExcludeFromArchive("archive/config"))
+        << "the archive bucket's own S3 access/secret keys must never leave storage";
+    EXPECT_TRUE(ShouldExcludeFromArchive("tunnel/config"))
+        << "the Cloudflare tunnel/api tokens must never leave storage";
+    EXPECT_FALSE(ShouldExcludeFromArchive("archive/config/extra"))
+        << "the config exclusions are exact keys, not prefixes";
     EXPECT_FALSE(ShouldExcludeFromArchive("identity/users/bbbb0000000000000000000000000002"))
         << "identity user records archive normally";
     EXPECT_FALSE(ShouldExcludeFromArchive("commerce/orders/cccc0000000000000000000000000003"))
@@ -376,6 +383,17 @@ TEST(ArchiveEnqueue, ExcludesSessionRecords)
                         R"({"session":"record"})", false);
     EXPECT_TRUE(sink.m_events.empty())
         << "a credential-bearing session record reached the upload queue";
+
+    // Infrastructure config changes (PUT): the sink STILL observes NOTHING —
+    // the exact keys holding the S3 and Cloudflare secrets stay local.
+    EnqueueArchiveEvent(sink,
+                        "archive/config",
+                        R"({"access_key":"test-access","secret_key":"test-secret"})", false);
+    EnqueueArchiveEvent(sink,
+                        "tunnel/config",
+                        R"({"tunnel_token":"test-tunnel","api_token":"test-api"})", false);
+    EXPECT_TRUE(sink.m_events.empty())
+        << "a credential-bearing infrastructure config record reached the upload queue";
 
     // Ordinary PUT control: EXACTLY ONE entry — the complete tuple.
     constexpr auto* kPutKey = "commerce/orders/eeee0000000000000000000000000005";

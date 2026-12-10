@@ -1098,6 +1098,14 @@ TEST_F(AuthLoginTest, UsersList_MalformedRecordsSkippedNotFatal)
     // JSON record whose id key holds a number — storable today via the
     // generic update stub's body merge; WR-01: must not throw type_error.
     PutRawUserRecord("user-broken-id", R"({"id":123,"email":"x@y.z"})");
+    // JSON record whose tenant_id holds a number — G1-05: RowTenantId's
+    // value() throws type_error on it, so the tenant read must sit inside
+    // the per-record try; the row is skipped, not fatal for the list.
+    PutRawUserRecord("user-broken-tenant", R"({"id":"user-broken-tenant","tenant_id":123})");
+    // JSON record whose tenant_id holds a number — G1-05: RowTenantId's
+    // value() throws type_error on it, so the tenant read must sit inside
+    // the per-record try; the row is skipped, not fatal for the list.
+    PutRawUserRecord("user-broken-tenant", R"({"id":"user-broken-tenant","tenant_id":123})");
 
     m_ctx.queryString = "";
     auto resp = json::parse(m_pm.Route(m_ctx, "GET", "/api/v1/users", ""));
@@ -1117,6 +1125,8 @@ TEST_F(AuthLoginTest, UsersList_MalformedRecordsSkippedNotFatal)
         if (id == "user-test-001") { found = true; }
         EXPECT_NE("user-broken-json", id);
         EXPECT_NE("user-broken-id", id);
+        EXPECT_NE("user-broken-tenant", id);
+        EXPECT_NE("user-broken-tenant", id);
     }
     EXPECT_TRUE(found) << "valid user must survive malformed neighbors: "
                        << resp.dump();
@@ -3589,6 +3599,30 @@ TEST_F(AuthLoginTest, RealHandler_Containment_CorruptSessionRecordDeniedNotCrash
         CtxFromAccessToken(login.at("access_token").get<std::string>());
     EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
         << "a corrupt session record must deny, never crash";
+}
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptCredentialRowDeniedNotCrash)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A type-violating password_hash (storable via the generic update stub's
+    // body merge): the credential parse fails closed (G1-01) — the shared
+    // INVALID_CREDENTIALS envelope, never a json::exception escaping the
+    // credential reader and terminating the process.
+    OverwriteUserField("user-test-001", "password_hash", 123);
+    const auto badHash = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badHash.contains("error")) << badHash.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badHash.at("error").at("code").get<std::string>());
+
+    // An absurd iteration count is rejected by the sane bound (G1-01)
+    // instead of pinning the single thread inside PBKDF2 for hours — same
+    // denial envelope; without the bound this login would never return.
+    OverwriteUserField("user-test-001", "password_iterations", 2000000000);
+    const auto badIterations = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badIterations.contains("error")) << badIterations.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badIterations.at("error").at("code").get<std::string>());
 }
 
 // ============================================================================

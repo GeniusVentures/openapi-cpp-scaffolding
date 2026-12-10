@@ -97,15 +97,41 @@ static std::string GenerateSessionId() noexcept
     return sid;
 }
 
-static PasswordHash BuildStoredHash(const json& u) noexcept
+/// Sane upper bound for a stored password_iterations value (G1-01): no hash
+/// this codebase mints exceeds it, so a row claiming more (or a non-positive
+/// count) is corrupt — honoring it would pin the single-threaded server
+/// inside PBKDF2 long past any request budget.
+static constexpr int kMaxPasswordIterations = 1000000;
+
+/**
+ * @brief      Parse a stored user row's credential fields, fail-closed
+ *
+ * A-17 containment (G1-01): the reads below throw json::type_error on a
+ * type-violating stored row (storable via the generic update stub's body
+ * merge). The parse is contained HERE — a corrupt row yields an empty
+ * PasswordHash whose salt fails VerifyPassword's size guard — instead of an
+ * exception escaping a noexcept boundary into std::terminate.
+ */
+static PasswordHash BuildStoredHash(const json& u)
 {
-    PasswordHash s;
-    if (!u.contains("password_hash") || !u.contains("password_salt")) return s;
-    auto hb = HexDecode(u["password_hash"].get<std::string>());
-    auto sb = HexDecode(u["password_salt"].get<std::string>());
-    s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
-    s.iterations = u.value("password_iterations", 100000);
-    return s;
+    try
+    {
+        PasswordHash s;
+        if (!u.contains("password_hash") || !u.contains("password_salt")) return s;
+        auto hb = HexDecode(u["password_hash"].get<std::string>());
+        auto sb = HexDecode(u["password_salt"].get<std::string>());
+        s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
+        s.iterations = u.value("password_iterations", 100000);
+        if (s.iterations <= 0 || s.iterations > kMaxPasswordIterations)
+        {
+            return PasswordHash{};
+        }
+        return s;
+    }
+    catch (const json::exception&)
+    {
+        return PasswordHash{};
+    }
 }
 
 static void StripPasswordFields(json& u) noexcept { u.erase("password_hash"); u.erase("password_salt"); u.erase("password_iterations"); }
@@ -638,18 +664,20 @@ static std::string CheckRoleAssignmentAuthority(
     return {};
 }
 
-static std::string GenerateUserUuid() noexcept; // defined below (Users Create Override)
+static std::string LegacyRoleId(const std::string& name); // defined below (Deterministic legacy role id)
 
 /**
  * @brief      Backfill the Role contract's required keys on user["roles"] in place
  *
  * For each element of user["roles"] (when it is an array), missing keys are
  * backfilled with deterministic values: id reuses the shared admin-role id
- * constant when name=="admin" (else a generated 32-hex uuid), tenant_id and
- * organization_id default to "default", created_at/updated_at to the epoch
- * constant, scope to "tenant". Existing name/permissions pass through
- * untouched so the embedded display shape is stable across reads. Users
- * without a roles array (or with non-object entries) are left as-is.
+ * constant when name=="admin" (else the name-derived LegacyRoleId — G1-03:
+ * never a per-read uuid mint, which gave the same stored record a new id on
+ * every read), tenant_id and organization_id default to "default",
+ * created_at/updated_at to the epoch constant, scope to "tenant". Existing
+ * name/permissions pass through untouched so the embedded display shape is
+ * stable across reads. Users without a roles array (or with non-object
+ * entries) are left as-is.
  *
  * @param      user   Stored user document (mutated in place)
  */
@@ -668,9 +696,16 @@ static void NormalizeEmbeddedRoles(json& user) noexcept
         if (!role.contains("id") || !role.at("id").is_string() ||
             role.at("id").get<std::string>().empty())
         {
-            const bool isAdminRole = role.contains("name") && role.at("name").is_string() &&
-                                     role.at("name").get<std::string>() == kAdminRoleName;
-            role["id"] = isAdminRole ? std::string(kAdminRoleId) : GenerateUserUuid();
+            // G1-03: deterministic, name-derived id — the sibling path's own
+            // LegacyRoleId remedy. A non-string or absent name reads as empty
+            // (a throwing value() would escape this noexcept helper) and
+            // derives the empty-name id; GenerateUserUuid is never called on
+            // this read path.
+            const std::string roleName = (role.contains("name") && role.at("name").is_string())
+                                             ? role.at("name").get<std::string>()
+                                             : std::string();
+            role["id"] = roleName == kAdminRoleName ? std::string(kAdminRoleId)
+                                                    : LegacyRoleId(roleName);
         }
         if (!role.contains("tenant_id"))       { role["tenant_id"]       = kRoleDefaultTenantId; }
         if (!role.contains("organization_id")) { role["organization_id"] = kRoleDefaultOrganizationId; }
@@ -968,9 +1003,26 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         auto loginEmailKey = EmailIndexKey(email);
         std::string userStr;
         bool accountFound = false;
-        if (loginEmailKey.has_value() && s_storage->Get(loginEmailKey.value(), userId)) {
-            auto ukr = KeyBuilder::Build("identity", "users", userId);
-            accountFound = ukr.has_value() && s_storage->Get(ukr.value(), userStr);
+        // P-03 (G1-02): a read failure is never absence — TryGet separates a
+        // storage fault from a missing account, exactly like the refresh
+        // path. Only NotFound falls through to the equal-work dummy branch;
+        // an Error answers STORAGE_ERROR instead of masquerading as bad
+        // credentials (and skipping the KDF work).
+        if (loginEmailKey.has_value()) {
+            const ReadResult indexProbe = s_storage->TryGet(loginEmailKey.value(), userId);
+            if (indexProbe == ReadResult::Error) {
+                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            }
+            if (indexProbe == ReadResult::Found) {
+                auto ukr = KeyBuilder::Build("identity", "users", userId);
+                if (ukr.has_value()) {
+                    const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
+                    if (userProbe == ReadResult::Error) {
+                        return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                    }
+                    accountFound = (userProbe == ReadResult::Found);
+                }
+            }
         }
 
         // A-19/WR-11/IN-05 (equal-work discipline): BOTH branches flow
@@ -1449,22 +1501,26 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
         try
         {
             item = json::parse(v);
+            // Backfill multi-tenant fields for records created before tenant
+            // stamping was added to create handlers (same as the generated stub).
+            if (!item.contains("tenant_id"))       { item["tenant_id"] = "default"; }
+            if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
+            // Tenant isolation (WR-03, un-deferred for the identity routes per
+            // review): the list serves ONLY the caller's tenant — the same
+            // missing-tenant-counts-as-default rule as the parent-domain list
+            // handlers (restaurant_pos_handlers.cpp precedent). The
+            // RowTenantId read stays INSIDE this per-record try (G1-05): it
+            // throws on a type-violating tenant_id, and one bad row is
+            // skipped per the documented contract instead of aborting the
+            // whole list.
+            if (RowTenantId(item) != ctx.tenantId)
+            {
+                continue;
+            }
         }
         catch (const json::exception&)
         {
             continue; // skip malformed records rather than fail the whole list
-        }
-        // Backfill multi-tenant fields for records created before tenant
-        // stamping was added to create handlers (same as the generated stub).
-        if (!item.contains("tenant_id"))       { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        // Tenant isolation (WR-03, un-deferred for the identity routes per
-        // review): the list serves ONLY the caller's tenant — the same
-        // missing-tenant-counts-as-default rule as the parent-domain list
-        // handlers (restaurant_pos_handlers.cpp precedent).
-        if (RowTenantId(item) != ctx.tenantId)
-        {
-            continue;
         }
         // Cursor pagination (scan order is key order = id order, so the
         // lexicographic comparison chains pages without gaps or repeats).
