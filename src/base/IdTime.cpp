@@ -19,9 +19,9 @@ namespace gnus::base
 namespace
 {
 
-constexpr std::size_t kUuidHexLength = 32;
-constexpr std::size_t kVersionNibbleIndex = 12;
-constexpr std::size_t kVariantNibbleIndex = 16;
+constexpr std::size_t kUuidLength = 36;
+constexpr std::size_t kVersionNibbleIndex = 14;
+constexpr std::size_t kVariantNibbleIndex = 19;
 constexpr char kHexChars[] = "0123456789abcdef";
 constexpr std::int64_t kSecondsPerDay = 86400;
 
@@ -68,18 +68,28 @@ void CivilFromDays(const std::int64_t days, std::int64_t& year,
 
 std::string GenerateUuid()
 {
-    static thread_local std::mt19937 rng(std::random_device{}());
-    static thread_local std::uniform_int_distribution<int> dist(0, 15);
+    // random_device is the platform CSPRNG; drawing it directly keeps
+    // every id on its own random bits instead of a 32-bit seeded
+    // mt19937 sequence that repeats whenever two thread lifetimes draw
+    // the same seed.
+    static thread_local std::random_device device;
 
     std::string id;
-    id.reserve(kUuidHexLength);
-    for (std::size_t i = 0; i < kUuidHexLength; ++i)
+    id.reserve(kUuidLength);
+    for (std::size_t i = 0; i < kUuidLength; ++i)
     {
-        id += kHexChars[static_cast<std::size_t>(dist(rng))];
+        // Canonical 8-4-4-4-12 group breaks.
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+        {
+            id += '-';
+            continue;
+        }
+        id += kHexChars[static_cast<std::size_t>(device() & 0xFu)];
     }
     // UUID v4 shape: version nibble fixed, variant nibble in 8..b.
     id[kVersionNibbleIndex] = '4';
-    id[kVariantNibbleIndex] = kHexChars[8 + (dist(rng) & 0x3)];
+    id[kVariantNibbleIndex] =
+        kHexChars[static_cast<std::size_t>(8u + (device() & 0x3u))];
     return id;
 }
 

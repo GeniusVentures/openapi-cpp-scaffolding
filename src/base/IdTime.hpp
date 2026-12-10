@@ -15,11 +15,11 @@ namespace gnus::base
 {
 
 ///
-/// Generate a random identifier: 32 lowercase hex characters with the
-/// UUID v4 version and variant nibbles set, so the value satisfies
-/// format: uuid for strict clients (hyphen-free by storage-key
-/// convention). Thread-safe.
-/// @return A fresh v4-shaped hex identifier
+/// Generate a random identifier in the canonical UUID v4 text form
+/// (8-4-4-4-12 lowercase hex), so the value satisfies format: uuid.
+/// Storage keys strip the hyphens; everywhere else the id travels
+/// as-is. Thread-safe.
+/// @return A fresh v4-shaped hyphenated identifier
 ///
 std::string GenerateUuid();
 

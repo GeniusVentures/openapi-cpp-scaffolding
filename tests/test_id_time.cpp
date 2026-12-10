@@ -47,13 +47,27 @@ TEST(IdTimeTest, GenerateUuid_MatchesV4Pattern)
     for (int i = 0; i < 32; ++i)
     {
         const std::string id = gnus::base::GenerateUuid();
-        ASSERT_EQ(id.size(), 32u);
-        // Lowercase hex only.
-        EXPECT_EQ(id.find_first_not_of("0123456789abcdef"),
+        ASSERT_EQ(id.size(), 36u);
+        // Canonical 8-4-4-4-12 hyphen placement.
+        EXPECT_EQ(id[8], '-');
+        EXPECT_EQ(id[13], '-');
+        EXPECT_EQ(id[18], '-');
+        EXPECT_EQ(id[23], '-');
+        // Lowercase hex only outside the hyphens.
+        std::string hex;
+        for (const char c : id)
+        {
+            if (c != '-')
+            {
+                hex += c;
+            }
+        }
+        EXPECT_EQ(hex.size(), 32u);
+        EXPECT_EQ(hex.find_first_not_of("0123456789abcdef"),
                   std::string::npos);
         // Version nibble is 4; variant nibble is 8, 9, a or b.
-        EXPECT_EQ(id[12], '4');
-        const char variant = id[16];
+        EXPECT_EQ(id[14], '4');
+        const char variant = id[19];
         EXPECT_TRUE(variant == '8' || variant == '9' || variant == 'a' ||
                     variant == 'b')
             << "variant nibble was '" << variant << "'";
