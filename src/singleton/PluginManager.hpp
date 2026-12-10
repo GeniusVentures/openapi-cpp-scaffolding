@@ -47,6 +47,7 @@ private:
         std::string ownerPluginName;
         std::string functionName;
         uint64_t    hash;
+        unsigned int successStatus = 200;
     };
 
     struct PatternEntry
@@ -93,7 +94,8 @@ public:
                          const std::string& functionName,
                          const HandlerFn&   fn,
                          const std::string& ownerPluginName,
-                         unsigned int       priority);
+                         unsigned int       priority,
+                         unsigned int       successStatus = 200);
 
     ///
     /// Scans pluginDir for shared libraries (*.so / *.dylib / *.dll) and
@@ -125,12 +127,16 @@ public:
     /// @param  method      HTTP method (e.g. "GET", "POST")
     /// @param  urlPath     Full URL path (e.g. "/api/hrm/employees")
     /// @param  jsonBody    Raw JSON body passed to the handler
+    /// @param  statusOut   When non-null, written with the matched handler's
+    ///                     declared success status if a handler matched; left
+    ///                     untouched otherwise
     /// @return             Handler response string, or empty string if not found
     ///
     std::string Route(const RequestContext& ctx,
                       const std::string& method,
                       const std::string& urlPath,
-                      const std::string& jsonBody);
+                      const std::string& jsonBody,
+                      unsigned int*      statusOut = nullptr);
 
     ///
     /// Returns the number of registered plugins.
@@ -142,5 +148,20 @@ public:
     ///
     size_t GetHandlerCount() const noexcept;
 };
+
+///
+/// Resolve the HTTP status for a handler response body. A body shaped like
+/// the generator error envelope (a JSON object whose "error" member is an
+/// object with a string "code") maps the code to an HTTP status: INVALID_KEY
+/// and PARSE_ERROR to 400, INVALID_PATH and NOT_FOUND to 404, STORAGE_ERROR
+/// and any unknown code to 500. Every other body applies handlerStatus
+/// unchanged. Never throws.
+///
+/// @param  handlerBody    Raw handler response body
+/// @param  handlerStatus  The handler's declared success status
+/// @return                The HTTP status the adapter should send
+///
+unsigned int ResolveResponseStatus(const std::string& handlerBody,
+                                   unsigned int      handlerStatus);
 
 #endif // PLUGINMANAGER_HPP

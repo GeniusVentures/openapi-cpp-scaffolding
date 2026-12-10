@@ -398,7 +398,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/jobs", "createJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createJob(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 201u);
         pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}", "getJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getJob(ctx, m, p, b);
@@ -410,7 +410,7 @@ protected:
         pm->RegisterHandler("DELETE", "/api/v1/jobs/{jobId}", "deleteJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteJob(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 204u);
         pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}/evidence", "listEvidence",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listEvidence(ctx, m, p, b);
@@ -418,7 +418,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/jobs/{jobId}/reports", "createReport",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createReport(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 201u);
         pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}/reviews", "listReviews",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listReviews(ctx, m, p, b);
@@ -426,7 +426,7 @@ protected:
         pm->RegisterHandler("POST", "/api/v1/jobs/{jobId}/reviews", "createReview",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createReview(ctx, m, p, b);
-            }, GetName(), kStubHandlerPriority);
+            }, GetName(), kStubHandlerPriority, 201u);
         pm->RegisterHandler("GET", "/api/v1/reports/{reportId}", "getReport",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getReport(ctx, m, p, b);

@@ -571,3 +571,86 @@ TEST_F(PluginManagerTest, RegisterHandler_OverwritesAcrossPlugins_ForSameMethodP
     EXPECT_EQ(pm.GetHandlerCount(), 1);
     EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/x/data", "{}"), "from-B");
 }
+// ---------------------------------------------------------------------------
+// Declared success statuses (P4)
+// ---------------------------------------------------------------------------
+
+// (a) A handler registered with successStatus 201 dispatches unchanged and
+// reports 201 through the Route out-parameter (exact-match dispatch).
+TEST_F(PluginManagerTest, Route_EmitsRegisteredSuccessStatus)
+{
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return R"({"id":"j1"})"; };
+    pm.RegisterHandler("POST", "/api/commerce/orders", "create_order", fn, "CommercePlugin", kStubHandlerPriority, 201);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "POST", "/api/commerce/orders", "{}", &status);
+    EXPECT_EQ(body, R"({"id":"j1"})");
+    EXPECT_EQ(status, 201u);
+}
+
+// (b) Handlers registered without an explicit status default to 200.
+TEST_F(PluginManagerTest, Route_DefaultStatusIs200)
+{
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return "ok"; };
+    pm.RegisterHandler("GET", "/api/commerce/items", "list_items", fn, "CommercePlugin", kStubHandlerPriority);
+
+    unsigned int status = 0;
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/commerce/items", "{}", &status), "ok");
+    EXPECT_EQ(status, 200u);
+}
+
+// (c) A priority-0 PATTERN handler with successStatus 204 dispatches on a
+// concrete id and reports 204 — jointly re-proves the P5 fix and P4.
+TEST_F(PluginManagerTest, Route_PatternStatusThroughPriorityZero)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return R"({"deleted":true})"; };
+    pm.RegisterHandler("DELETE", "/api/inventory/items/{id}", "delete_item", fn, "InventoryPlugin", kStubHandlerPriority, 204);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "DELETE", "/api/inventory/items/abc123", "{}", &status);
+    EXPECT_EQ(body, R"({"deleted":true})");
+    EXPECT_EQ(status, 204u);
+}
+
+// (d) A miss leaves the caller's status variable untouched.
+TEST_F(PluginManagerTest, Route_StatusUntouchedWhenNoHandler)
+{
+    unsigned int status = 0;
+    EXPECT_TRUE(pm.Route(RequestContext{}, "GET", "/api/nothing/here", "{}", &status).empty());
+    EXPECT_EQ(status, 0u);
+}
+
+// (e) The error envelope beats any declared success status (B5 table): a
+// 201-registered handler returning an error envelope must NOT answer 201.
+TEST_F(PluginManagerTest, ResolveResponseStatus_ErrorEnvelopeBeatsDeclaredStatus)
+{
+    const auto envelope = [](const std::string& code)
+    {
+        return "{\"error\":{\"code\":\"" + code + "\",\"message\":\"m\"}}";
+    };
+    EXPECT_EQ(ResolveResponseStatus(envelope("INVALID_KEY"), 201u), 400u);
+    EXPECT_EQ(ResolveResponseStatus(envelope("PARSE_ERROR"), 201u), 400u);
+    EXPECT_EQ(ResolveResponseStatus(envelope("INVALID_PATH"), 201u), 404u);
+    EXPECT_EQ(ResolveResponseStatus(envelope("NOT_FOUND"), 201u), 404u);
+    EXPECT_EQ(ResolveResponseStatus(envelope("STORAGE_ERROR"), 201u), 500u);
+    EXPECT_EQ(ResolveResponseStatus(envelope("SOMETHING_ELSE"), 201u), 500u);
+}
+
+// (f) Non-error bodies apply the declared status unchanged: normal JSON, an
+// empty body, arbitrary non-JSON text, and a non-envelope "error" member.
+TEST_F(PluginManagerTest, ResolveResponseStatus_NonErrorAppliesDeclared)
+{
+    EXPECT_EQ(ResolveResponseStatus(R"({"total":0})", 200u), 200u);
+    EXPECT_EQ(ResolveResponseStatus("", 204u), 204u);
+    EXPECT_EQ(ResolveResponseStatus("not json at all", 201u), 201u);
+    EXPECT_EQ(ResolveResponseStatus(R"({"error":"not the envelope shape"})", 200u), 200u);
+}

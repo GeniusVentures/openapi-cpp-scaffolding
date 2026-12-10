@@ -348,9 +348,10 @@ private:
                 }
             }
 
-            std::string result = g_pluginManager->Route(ctx, method, target, body);
+            unsigned int status = 0;
+            std::string result = g_pluginManager->Route(ctx, method, target, body, &status);
 
-            if (result.empty())
+            if (status == 0)
             {
                 m_response.result(http::status::not_found);
                 m_response.body() =
@@ -358,8 +359,16 @@ private:
             }
             else
             {
-                m_response.result(http::status::ok);
-                m_response.body() = result;
+                status = ResolveResponseStatus(result, status);
+                m_response.result(static_cast<http::status>(status));
+                if (status == 204)
+                {
+                    m_response.body().clear();
+                }
+                else
+                {
+                    m_response.body() = result;
+                }
             }
         }
 

@@ -316,7 +316,9 @@ def _generate_register_stub_handlers(operations):
 
     One lambda-wrapped pm->RegisterHandler(...) call per handler, in sorted
     operation order. Uses kStubHandlerPriority (direct constexpr from
-    PluginManager.hpp — no macro).
+    PluginManager.hpp — no macro). The spec-declared 2xx success status is
+    passed as the trailing RegisterHandler argument, but only when it
+    differs from the default 200.
     """
     lines = []
     lines.append('    virtual void RegisterStubHandlers(PluginManager* pm)')
@@ -330,7 +332,10 @@ def _generate_register_stub_handlers(operations):
             f'            [this](const RequestContext& ctx, const std::string& m, '
             f'const std::string& p, const std::string& b) {{')
         lines.append(f'                return {op_id}(ctx, m, p, b);')
-        lines.append(f'            }}, GetName(), kStubHandlerPriority);')
+        registration_tail = 'GetName(), kStubHandlerPriority'
+        if op['success_status'] != 200:
+            registration_tail += f', {op["success_status"]}u'
+        lines.append(f'            }}, {registration_tail});')
     lines.append('    }')
     return '\n'.join(lines)
 
@@ -361,11 +366,17 @@ def generate(spec_path: str, output_path: str):
                 op_id = op.get('operationId', '')
                 if op_id:
                     entity = extract_entity(path)
+                    responses = op.get('responses', {})
+                    success_codes = sorted(
+                        int(code) for code in responses
+                        if code.isdigit() and 200 <= int(code) < 300
+                    )
                     operations.append({
                         'path': path,
                         'method': method.upper(),
                         'operationId': op_id,
                         'entity': entity,
+                        'success_status': success_codes[0] if success_codes else 200,
                     })
 
     # Build URL path strings for REGISTER_PLUGIN

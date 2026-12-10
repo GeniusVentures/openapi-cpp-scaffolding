@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include "Platform.hpp"
@@ -64,7 +65,8 @@ void PluginManager::RegisterHandler(const std::string& method,
                                      const std::string& functionName,
                                      const HandlerFn&   fn,
                                      const std::string& ownerPluginName,
-                                     unsigned int       priority)
+                                     unsigned int       priority,
+                                     unsigned int       successStatus)
 {
     if (!fn)
     {
@@ -79,6 +81,7 @@ void PluginManager::RegisterHandler(const std::string& method,
     entry.ownerPluginName = ownerPluginName;
     entry.functionName    = functionName;
     entry.hash            = gnus::hash::Fnv1a(functionName);
+    entry.successStatus   = successStatus;
 
     // Key is "METHOD /path" for exact match lookup
     std::string key = method + " " + urlPath;
@@ -297,7 +300,8 @@ bool PluginManager::MatchesPattern(const std::string& pattern,
 std::string PluginManager::Route(const RequestContext& ctx,
                                   const std::string& method,
                                   const std::string& urlPath,
-                                  const std::string& jsonBody)
+                                  const std::string& jsonBody,
+                                  unsigned int*      statusOut)
 {
     // Try exact match first: "METHOD /path"
     std::string key = method + " " + urlPath;
@@ -305,6 +309,10 @@ std::string PluginManager::Route(const RequestContext& ctx,
     if (handlerIt != m_handlers.end() && !handlerIt->second.empty())
     {
         const auto& topHandler = handlerIt->second.rbegin()->second;
+        if (statusOut != nullptr)
+        {
+            *statusOut = topHandler.successStatus;
+        }
         return topHandler.fn(ctx, method, urlPath, jsonBody);
     }
 
@@ -331,6 +339,10 @@ std::string PluginManager::Route(const RequestContext& ctx,
 
     if (bestMatch != nullptr)
     {
+        if (statusOut != nullptr)
+        {
+            *statusOut = bestMatch->successStatus;
+        }
         return bestMatch->fn(ctx, method, urlPath, jsonBody);
     }
 
@@ -350,4 +362,45 @@ size_t PluginManager::GetHandlerCount() const noexcept
         count += kv.second.size();
     }
     return count;
+}
+
+unsigned int ResolveResponseStatus(const std::string& handlerBody,
+                                   unsigned int      handlerStatus)
+{
+    if (handlerBody.empty())
+    {
+        return handlerStatus;
+    }
+    try
+    {
+        const auto doc = nlohmann::json::parse(handlerBody);
+        if (!doc.is_object())
+        {
+            return handlerStatus;
+        }
+        const auto errorIt = doc.find("error");
+        if (errorIt == doc.end() || !errorIt->is_object())
+        {
+            return handlerStatus;
+        }
+        const auto codeIt = errorIt->find("code");
+        if (codeIt == errorIt->end() || !codeIt->is_string())
+        {
+            return handlerStatus;
+        }
+        const std::string code = codeIt->get<std::string>();
+        if (code == "INVALID_KEY" || code == "PARSE_ERROR")
+        {
+            return 400;
+        }
+        if (code == "INVALID_PATH" || code == "NOT_FOUND")
+        {
+            return 404;
+        }
+        return 500;
+    }
+    catch (const nlohmann::json::exception&)
+    {
+        return handlerStatus;
+    }
 }
