@@ -11,6 +11,11 @@ target_include_directories(response_status PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/.
 target_link_libraries(response_status PRIVATE nlohmann_json::nlohmann_json)
 project_install(response_status)
 
+# Plugins link these archives into SHARED libraries; PIC keeps the
+# relocations linkable on toolchains that do not default to PIE.
+set_target_properties(idtime response_status PROPERTIES
+    POSITION_INDEPENDENT_CODE ON)
+
 add_executable(genius_ai_server
     main.cpp
 )
