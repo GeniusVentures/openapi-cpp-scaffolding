@@ -47,6 +47,98 @@ def pascal_case(slug: str) -> str:
     return slug[0].upper() + slug[1:]
 
 
+def _cap_first(name: str) -> str:
+    """Uppercase the first character of an identifier."""
+    return name[0].upper() + name[1:] if name else name
+
+
+def _resolve_component_ref(node: dict, components: dict) -> dict:
+    """Follow one #/components/... $ref; the node itself when it is not one."""
+    ref = node.get('$ref', '')
+    if not ref.startswith('#/components/'):
+        return node
+    target = components
+    for part in ref.split('/')[2:]:
+        if not isinstance(target, dict) or part not in target:
+            return {}
+        target = target[part]
+    return target if isinstance(target, dict) else {}
+
+
+def _generate_spec_constants(spec: dict, spec_ns: str):
+    """Collect spec-derived constant blocks and per-op limit defaults.
+
+    Returns (blocks, limit_defaults): blocks is the body of the generated
+    model constants header; limit_defaults maps an operationId to the
+    namespaced constant naming its 'limit' default. Everything is read
+    from the spec — string enum vocabularies, object field lists and
+    integer query parameter bounds — so a spec edit regenerates instead
+    of going stale in a second copy.
+    """
+    components = spec.get('components', {})
+    schemas = components.get('schemas', {})
+
+    blocks = []
+    for name in sorted(schemas):
+        schema = schemas[name]
+        if not isinstance(schema, dict):
+            continue
+        slug = slugify(name)
+        if schema.get('type') == 'string' and isinstance(schema.get('enum'), list) \
+                and schema['enum'] and all(isinstance(v, str) for v in schema['enum']):
+            values = ', '.join(f'"{v}"' for v in schema['enum'])
+            blocks.append(
+                f'/// {name} vocabulary (components.schemas.{name}.enum)\n'
+                f'inline constexpr std::array<std::string_view, '
+                f'{len(schema["enum"])}> k{slug}Values = {{ {values} }};\n')
+        elif schema.get('type') == 'object' and isinstance(schema.get('properties'), dict) \
+                and schema['properties']:
+            fields = ', '.join(f'"{p}"' for p in schema['properties'])
+            blocks.append(
+                f'/// {name} fields (components.schemas.{name}.properties)\n'
+                f'inline constexpr std::array<std::string_view, '
+                f'{len(schema["properties"])}> k{slug}Fields = {{ {fields} }};\n')
+
+    limit_defaults = {}
+    for path in sorted(spec.get('paths', {})):
+        for method in ['get', 'post', 'put', 'patch', 'delete']:
+            op = spec['paths'][path].get(method)
+            if not isinstance(op, dict):
+                continue
+            op_id = op.get('operationId', '')
+            if not op_id:
+                continue
+            op_prefix = f'k{_cap_first(slugify(op_id))}'
+            for param in op.get('parameters', []):
+                if not isinstance(param, dict) or param.get('in') != 'query':
+                    continue
+                schema = _resolve_component_ref(param.get('schema', {}), components)
+                if schema.get('type') != 'integer':
+                    continue
+                entries = []
+                for suffix, key in (('Default', 'default'), ('Min', 'minimum'),
+                                    ('Max', 'maximum')):
+                    value = schema.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        entries.append(
+                            (f'{op_prefix}{_cap_first(slugify(param["name"]))}{suffix}',
+                             value))
+                if not entries:
+                    continue
+                signed = any(value < 0 for _, value in entries)
+                ctype = 'std::int64_t' if signed else 'std::uint64_t'
+                decls = ' '.join(f'inline constexpr {ctype} {n} = {v};'
+                                 for n, v in entries)
+                blocks.append(
+                    f'/// {op_id} {param["name"]} bounds '
+                    f'(paths.{path}.{method}.parameters)\n{decls}\n')
+                if param.get('name') == 'limit':
+                    for const_name, _ in entries:
+                        if const_name.endswith('Default'):
+                            limit_defaults[op_id] = f'{spec_ns}::{const_name}'
+    return blocks, limit_defaults
+
+
 def extract_entity(path: str) -> str:
     """Extract the entity name from a URL path.
 
@@ -86,7 +178,8 @@ def classify_operation(method: str, path: str) -> str:
 
 
 def generate_handler_method(operation_id: str, method: str, path: str,
-                            domain: str, entity: str) -> str:
+                            domain: str, entity: str,
+                            limit_expr: str = 'kDefaultPaginationLimit') -> str:
     """Generate a CRUD handler instance method for an endpoint.
 
     Returns the body of a protected virtual instance method (no leading
@@ -97,7 +190,7 @@ def generate_handler_method(operation_id: str, method: str, path: str,
     if op_type == 'create':
         return _generate_create_handler(operation_id, domain, entity)
     elif op_type == 'list':
-        return _generate_list_handler(operation_id, domain, entity)
+        return _generate_list_handler(operation_id, domain, entity, limit_expr)
     elif op_type == 'get':
         return _generate_get_handler(operation_id, domain, entity)
     elif op_type == 'update':
@@ -171,7 +264,8 @@ def _generate_create_handler(operation_id: str, domain: str, entity: str) -> str
     }}'''
 
 
-def _generate_list_handler(operation_id: str, domain: str, entity: str) -> str:
+def _generate_list_handler(operation_id: str, domain: str, entity: str,
+                           limit_expr: str) -> str:
     decl = _handler_decl(operation_id)
     return f'''///
 /// CRUD handler for {operation_id} — list {entity} entities
@@ -200,7 +294,7 @@ def _generate_list_handler(operation_id: str, domain: str, entity: str) -> str:
         json response;
         response["data"] = result;
         json pagination;
-        pagination["limit"] = kDefaultPaginationLimit;
+        pagination["limit"] = {limit_expr};
         pagination["has_more"] = false;
         response["pagination"] = pagination;
         return response.dump();
@@ -388,6 +482,12 @@ def generate(spec_path: str, output_path: str):
     # Class name: PascalCase the slug + 'Plugin'
     class_name = f'{pascal_case(tag_slug)}Plugin'
 
+    # Spec-derived constants land in the generated model layer so domain
+    # services can consume them without the transport plugin header.
+    spec_ns = f'{pascal_case(tag_slug)}Spec'
+    constants_blocks, limit_defaults = _generate_spec_constants(spec, spec_ns)
+    constants_guard = f'{tag_slug.upper()}_SPEC_CONSTANTS_HPP'
+
     # Derive .hpp path from the .cpp output path
     if output_path.endswith('.cpp'):
         hpp_path = output_path[:-4] + '.hpp'
@@ -420,6 +520,7 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'#define {header_guard}')
     lines.append(f'')
     lines.append(f'#include "base/IdTime.hpp"')
+    lines.append(f'#include "model/SpecConstants.hpp"')
     lines.append(f'#include "singleton/IPlugin.hpp"')
     lines.append(f'#include "singleton/PluginRegistration.hpp"')
     lines.append(f'#include "singleton/PluginManager.hpp"')
@@ -466,7 +567,8 @@ def generate(spec_path: str, output_path: str):
     # Handler stub methods — protected virtual instance methods
     for op in operations:
         fn_body = generate_handler_method(
-            op['operationId'], op['method'], op['path'], domain, op['entity'])
+            op['operationId'], op['method'], op['path'], domain, op['entity'],
+            limit_defaults.get(op['operationId'], 'kDefaultPaginationLimit'))
         lines.append(fn_body)
         lines.append(f'')
 
@@ -512,6 +614,42 @@ def generate(spec_path: str, output_path: str):
         f.write('\n'.join(lines))
 
     print(f'Generated {hpp_path} ({len(operations)} handlers, {len(url_path_list)} paths)')
+
+    # Write the model-layer spec constants header next to the plugin.
+    constants_path = os.path.join(hpp_dir, 'model', 'SpecConstants.hpp')
+    os.makedirs(os.path.dirname(constants_path), exist_ok=True)
+    with open(constants_path, 'w') as f:
+        f.write(
+            '/**\n'
+            ' * @file       SpecConstants.hpp\n'
+            f' * @brief      Auto-generated spec-derived constants for {title}\n'
+            ' * @date       auto-generated\n'
+            ' *\n'
+            f' * DO NOT EDIT — regenerated from {os.path.basename(spec_path)}\n'
+            ' *\n'
+            ' * One source of truth for values the plugin stubs and the domain\n'
+            ' * services share: schema vocabularies, schema field lists and\n'
+            ' * list query bounds, all read from the spec at generation time.\n'
+            ' */\n'
+            '\n'
+            f'#ifndef {constants_guard}\n'
+            f'#define {constants_guard}\n'
+            '\n'
+            '#include <array>\n'
+            '#include <cstdint>\n'
+            '#include <string_view>\n'
+            '\n'
+            f'namespace {spec_ns}\n'
+            '{\n'
+            '\n'
+            + '\n'.join(constants_blocks)
+            + '\n'
+            f'}} // namespace {spec_ns}\n'
+            '\n'
+            f'#endif // {constants_guard}\n'
+        )
+
+    print(f'Generated {constants_path} ({len(constants_blocks)} constant blocks)')
 
     # ------------------------------------------------------------------
     # Build the .cpp export shim (3 lines of content)

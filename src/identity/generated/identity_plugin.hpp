@@ -14,6 +14,7 @@
 #define IDENTITY_PLUGIN_HPP
 
 #include "base/IdTime.hpp"
+#include "model/SpecConstants.hpp"
 #include "singleton/IPlugin.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
@@ -225,7 +226,7 @@ protected:
         json response;
         response["data"] = result;
         json pagination;
-        pagination["limit"] = kDefaultPaginationLimit;
+        pagination["limit"] = IdentitySpec::kListRolesLimitDefault;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
         return response.dump();
@@ -396,7 +397,7 @@ protected:
         json response;
         response["data"] = result;
         json pagination;
-        pagination["limit"] = kDefaultPaginationLimit;
+        pagination["limit"] = IdentitySpec::kListUsersLimitDefault;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
         return response.dump();

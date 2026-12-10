@@ -14,6 +14,7 @@
 #define JOBS_PLUGIN_HPP
 
 #include "base/IdTime.hpp"
+#include "model/SpecConstants.hpp"
 #include "singleton/IPlugin.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
@@ -103,7 +104,7 @@ protected:
         json response;
         response["data"] = result;
         json pagination;
-        pagination["limit"] = kDefaultPaginationLimit;
+        pagination["limit"] = JobsSpec::kListJobsLimitDefault;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
         return response.dump();
