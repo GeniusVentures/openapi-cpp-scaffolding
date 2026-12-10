@@ -1,0 +1,3 @@
+# Python bytecode written when the build runs scripts/generate_plugin.py
+__pycache__/
+*.pyc
