@@ -305,6 +305,33 @@ TEST_F(PluginManagerTest, Route_MultiplePluginsDifferentPaths)
     EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/events/recent",        R"({"action":"get"})"), "events");
 }
 
+// A concrete id only ever reaches the pattern fallback (the literal "{id}"
+// string would hit the exact-match map), so a priority-0 pattern handler —
+// the priority every generated stub registers at — must dispatch there.
+TEST_F(PluginManagerTest, Route_PatternZeroPriority_MatchesConcreteId)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn itf = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "inventory-item"; };
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item", itf, "InventoryPlugin", kStubHandlerPriority);
+
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/inventory/items/abc123", R"({"action":"get"})"), "inventory-item");
+}
+
+TEST_F(PluginManagerTest, Route_PatternOverrideBeatsZeroPriority)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn stub = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "stub"; };
+    HandlerFn over = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "override"; };
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item",         stub, "InventoryPlugin", kStubHandlerPriority);
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item_override", over, "InventoryPlugin", kOverrideHandlerPriority);
+
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/inventory/items/abc123", R"({"action":"get"})"), "override");
+}
+
 TEST_F(PluginManagerTest, Route_NoMatchingRouteReturnsEmpty)
 {
     std::string result = pm.Route(RequestContext{}, "GET", "/api/nonexistent", R"({"action":"foo"})");

@@ -322,7 +322,7 @@ std::string PluginManager::Route(const RequestContext& ctx,
         {
             continue;
         }
-        if (pe.priority > bestPriority)
+        if (bestMatch == nullptr || pe.priority > bestPriority)
         {
             bestPriority = pe.priority;
             bestMatch = &pe.handler;
