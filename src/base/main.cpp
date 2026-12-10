@@ -304,6 +304,9 @@ private:
 
             // Build request context
             RequestContext ctx;
+            ctx.query = (queryPos != std::string::npos)
+                ? fullTarget.substr(queryPos + 1)
+                : std::string{};
 
             // Paths that do not require JWT authentication
             const bool isUnauthenticatedPath =

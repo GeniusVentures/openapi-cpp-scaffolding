@@ -24,6 +24,8 @@ struct RequestContext
     std::string organizationId;
     std::string userId;
     std::string locationId;
+    /// Raw query string without the leading '?', empty when absent.
+    std::string query;
     bool        authenticated = false;
 };
 
