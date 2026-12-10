@@ -8,7 +8,7 @@
  * to register real auth handlers (login, /me, refresh, logout) at
  * kOverrideHandlerPriority (200), superseding the generated CRUD stubs.
  *
- * USE_DERIVED_CLASS=ON in CMakeLists.txt skips the generated export shim;
+ * IDENTITY_USE_DERIVED_CLASS=ON in CMakeLists.txt skips the generated export shim;
  * EXPORT_PLUGIN lives here instead.
  */
 #include "identity_plugin.hpp"

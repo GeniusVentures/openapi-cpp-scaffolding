@@ -2,7 +2,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake")
 include(DomainPlugin)
 
 # Provide a derived class with real auth handlers instead of CRUD stubs
-set(USE_DERIVED_CLASS ON)
+set(IDENTITY_USE_DERIVED_CLASS ON)
 build_domain_plugin(identity generated)
 
 add_library(auth_utils STATIC auth_utils.cpp)
