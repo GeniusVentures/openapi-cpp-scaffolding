@@ -11,9 +11,16 @@ target_include_directories(response_status PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/.
 target_link_libraries(response_status PRIVATE nlohmann_json::nlohmann_json)
 project_install(response_status)
 
+# Tenant scoping and schema-field filtering for the generated CRUD stubs,
+# one copy for every generated domain.
+add_library(row_access STATIC RowAccess.cpp)
+target_include_directories(row_access PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
+target_link_libraries(row_access PUBLIC nlohmann_json::nlohmann_json)
+project_install(row_access)
+
 # Plugins link these archives into SHARED libraries; PIC keeps the
 # relocations linkable on toolchains that do not default to PIE.
-set_target_properties(idtime response_status PROPERTIES
+set_target_properties(idtime response_status row_access PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
 
 add_executable(genius_ai_server

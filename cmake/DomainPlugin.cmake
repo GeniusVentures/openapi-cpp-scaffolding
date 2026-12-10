@@ -49,6 +49,7 @@ macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
         component_factory
         storage
         idtime
+        row_access
     )
 
     # Depend on the ExternalProject that generates code + plugin wrapper

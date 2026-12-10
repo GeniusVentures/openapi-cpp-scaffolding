@@ -14,6 +14,7 @@
 #define JOBS_PLUGIN_HPP
 
 #include "base/IdTime.hpp"
+#include "base/RowAccess.hpp"
 #include "model/SpecConstants.hpp"
 #include "singleton/IPlugin.hpp"
 #include "singleton/PluginRegistration.hpp"
@@ -45,14 +46,18 @@ protected:
 
 protected:
 ///
-/// CRUD handler for getEvidence — get a single evidence entity
+/// CRUD handler for getEvidence — get a single evidence entity of the caller's tenant
 ///
     virtual std::string getEvidence(
-        const RequestContext& /*ctx*/,
+        const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*body*/)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
 
         auto keyResult = KeyBuilder::Build("jobs", "evidence", id);
@@ -67,42 +72,55 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        json item = json::parse(value);
-        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        auto item = gnus::base::ParseRow(value);
+        // A foreign-tenant or corrupt row answers exactly like a missing one.
+        if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
+        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
+        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kEvidenceFields).dump();
     }
 
 ///
-/// CRUD handler for listJobs — list jobs entities
+/// CRUD handler for listJobs — list jobs entities of the caller's tenant
 ///
     virtual std::string listJobs(
-        const RequestContext& /*ctx*/,
+        const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*body*/)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string prefix = KeyBuilder::MakePrefix("jobs", "jobs");
         auto scanResult = m_storage->Scan(prefix);
 
-        json result = json::array();
+        json items = json::array();
         for (const auto& [k, v] : scanResult)
         {
-            json item = json::parse(v);
+            auto item = gnus::base::ParseRow(v);
+            if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+            {
+                continue;
+            }
             // Backfill multi-tenant fields for records created before
             // tenant stamping was added to create handlers.
-            if (!item.contains("tenant_id"))
+            if (!item->contains("tenant_id"))
             {
-                item["tenant_id"] = "default";
+                (*item)["tenant_id"] = "default";
             }
-            if (!item.contains("organization_id"))
+            if (!item->contains("organization_id"))
             {
-                item["organization_id"] = "default";
+                (*item)["organization_id"] = "default";
             }
-            result.push_back(item);
+            items.push_back(gnus::base::ProjectDeclaredFields(*item, JobsSpec::kJobFields));
         }
         json response;
-        response["data"] = result;
+        response["data"] = items;
         json pagination;
         pagination["limit"] = JobsSpec::kListJobsLimitDefault;
         pagination["has_more"] = false;
@@ -119,9 +137,19 @@ protected:
         const std::string& /*urlPath*/,
         const std::string& body)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         try
         {
-            json requestData = json::parse(body);
+            json bodyJson = json::parse(body);
+            if (!bodyJson.is_object())
+            {
+                return R"({"error":{"code":"PARSE_ERROR","message":"Request body must be a JSON object"}})";
+            }
+            json requestData = json::object();
+            gnus::base::MergeDeclaredFields(requestData, bodyJson, JobsSpec::kJobCreateFields);
             std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -140,7 +168,7 @@ protected:
             {
                 return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
             }
-            return requestData.dump();
+            return gnus::base::ProjectDeclaredFields(requestData, JobsSpec::kJobFields).dump();
         }
         catch (const json::parse_error&)
         {
@@ -149,14 +177,18 @@ protected:
     }
 
 ///
-/// CRUD handler for getJob — get a single jobs entity
+/// CRUD handler for getJob — get a single jobs entity of the caller's tenant
 ///
     virtual std::string getJob(
-        const RequestContext& /*ctx*/,
+        const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*body*/)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
 
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
@@ -171,21 +203,30 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        json item = json::parse(value);
-        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        auto item = gnus::base::ParseRow(value);
+        // A foreign-tenant or corrupt row answers exactly like a missing one.
+        if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
+        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
+        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kJobFields).dump();
     }
 
 ///
-/// CRUD handler for updateJob — update an existing jobs entity
+/// CRUD handler for updateJob — update an existing jobs entity of the caller's tenant
 ///
     virtual std::string updateJob(
-        const RequestContext& /*ctx*/,
+        const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
 
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
@@ -200,18 +241,28 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
+        auto item = gnus::base::ParseRow(existing);
+        // A foreign-tenant or corrupt row answers exactly like a missing one.
+        if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
 
         try
         {
-            json updated = json::parse(existing);
-            updated.update(json::parse(body));
-            updated["updated_at"] = gnus::base::UtcNow();
+            json patch = json::parse(body);
+            if (!patch.is_object())
+            {
+                return R"({"error":{"code":"PARSE_ERROR","message":"Request body must be a JSON object"}})";
+            }
+            gnus::base::MergeDeclaredFields(*item, patch, JobsSpec::kJobUpdateFields);
+            (*item)["updated_at"] = gnus::base::UtcNow();
 
-            if (!m_storage->Put(key, updated.dump()))
+            if (!m_storage->Put(key, item->dump()))
             {
                 return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
             }
-            return updated.dump();
+            return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kJobFields).dump();
         }
         catch (const json::parse_error&)
         {
@@ -220,14 +271,18 @@ protected:
     }
 
 ///
-/// CRUD handler for deleteJob — delete a jobs entity
+/// CRUD handler for deleteJob — delete a jobs entity of the caller's tenant
 ///
     virtual std::string deleteJob(
-        const RequestContext& /*ctx*/,
+        const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*body*/)
     {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
 
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
@@ -237,6 +292,19 @@ protected:
         }
         const std::string& key = keyResult.value();
 
+        std::string existing;
+        if (!m_storage->Get(key, existing))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
+        auto item = gnus::base::ParseRow(existing);
+        // A foreign-tenant or corrupt row answers exactly like a missing one;
+        // another tenant's row is never removed.
+        if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
+
         if (!m_storage->Delete(key))
         {
             return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
@@ -245,96 +313,66 @@ protected:
     }
 
 ///
-/// CRUD handler for listEvidence — get a single evidence entity
+/// Fallback handler for listEvidence — operation not supported; fails closed
 ///
     virtual std::string listEvidence(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
-        const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*urlPath*/,
+        const std::string& /*body*/)
     {
-        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
-
-        auto keyResult = KeyBuilder::Build("jobs", "evidence", id);
-        if (!keyResult.has_value())
-        {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
-        }
-        const std::string& key = keyResult.value();
-
-        std::string value;
-        if (!m_storage->Get(key, value))
-        {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
-        }
-        json item = json::parse(value);
-        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
     }
 
 ///
-/// Fallback handler for createReport — operation type not recognized
+/// Fallback handler for createReport — operation not supported; fails closed
 ///
     virtual std::string createReport(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
-        const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*urlPath*/,
+        const std::string& /*body*/)
     {
         return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
     }
 
 ///
-/// CRUD handler for listReviews — get a single reviews entity
+/// Fallback handler for listReviews — operation not supported; fails closed
 ///
     virtual std::string listReviews(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
-        const std::string& urlPath,
-        const std::string& body)
-    {
-        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
-
-        auto keyResult = KeyBuilder::Build("jobs", "reviews", id);
-        if (!keyResult.has_value())
-        {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
-        }
-        const std::string& key = keyResult.value();
-
-        std::string value;
-        if (!m_storage->Get(key, value))
-        {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
-        }
-        json item = json::parse(value);
-        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
-    }
-
-///
-/// Fallback handler for createReview — operation type not recognized
-///
-    virtual std::string createReview(
-        const RequestContext& /*ctx*/,
-        const std::string& /*method*/,
-        const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*urlPath*/,
+        const std::string& /*body*/)
     {
         return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
     }
 
 ///
-/// CRUD handler for getReport — get a single reports entity
+/// Fallback handler for createReview — operation not supported; fails closed
 ///
-    virtual std::string getReport(
+    virtual std::string createReview(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
-        const std::string& urlPath,
-        const std::string& body)
+        const std::string& /*urlPath*/,
+        const std::string& /*body*/)
     {
+        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+    }
+
+///
+/// CRUD handler for getReport — get a single reports entity of the caller's tenant
+///
+    virtual std::string getReport(
+        const RequestContext& ctx,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& /*body*/)
+    {
+        if (ctx.tenantId.empty())
+        {
+            return gnus::base::EmptyTenantError();
+        }
         std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
 
         auto keyResult = KeyBuilder::Build("jobs", "reports", id);
@@ -349,10 +387,15 @@ protected:
         {
             return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
         }
-        json item = json::parse(value);
-        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        auto item = gnus::base::ParseRow(value);
+        // A foreign-tenant or corrupt row answers exactly like a missing one.
+        if (!item || !gnus::base::RowBelongsToTenant(*item, ctx.tenantId))
+        {
+            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        }
+        if (!item->contains("tenant_id")) { (*item)["tenant_id"] = "default"; }
+        if (!item->contains("organization_id")) { (*item)["organization_id"] = "default"; }
+        return gnus::base::ProjectDeclaredFields(*item, JobsSpec::kReportFields).dump();
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
