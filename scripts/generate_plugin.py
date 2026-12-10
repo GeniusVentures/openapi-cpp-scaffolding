@@ -144,11 +144,11 @@ def _generate_create_handler(operation_id: str, domain: str, entity: str) -> str
         try
         {{
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("{domain}", "{entity}", id);
@@ -261,7 +261,7 @@ def _generate_update_handler(operation_id: str, domain: str, entity: str) -> str
         {{
             json updated = json::parse(existing);
             updated.update(json::parse(body));
-            updated["updated_at"] = GetCurrentTimestamp();
+            updated["updated_at"] = gnus::base::UtcNow();
 
             if (!m_storage->Put(key, updated.dump()))
             {{
@@ -419,6 +419,7 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'#ifndef {header_guard}')
     lines.append(f'#define {header_guard}')
     lines.append(f'')
+    lines.append(f'#include "base/IdTime.hpp"')
     lines.append(f'#include "singleton/IPlugin.hpp"')
     lines.append(f'#include "singleton/PluginRegistration.hpp"')
     lines.append(f'#include "singleton/PluginManager.hpp"')
@@ -426,12 +427,6 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'#include "storage/KeyBuilder.hpp"')
     lines.append(f'#include "nlohmann/json.hpp"')
     lines.append(f'')
-    lines.append(f'#include <chrono>')
-    lines.append(f'#include <cstdint>')
-    lines.append(f'#include <ctime>')
-    lines.append(f'#include <iomanip>')
-    lines.append(f'#include <random>')
-    lines.append(f'#include <sstream>')
     lines.append(f'#include <string>')
     lines.append(f'')
     lines.append(f'using json = nlohmann::json;')
@@ -453,8 +448,6 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'protected:')
     lines.append(f'    static constexpr unsigned int kDefaultPluginPriority  = 100;')
     lines.append(f'    static constexpr unsigned int kDefaultPaginationLimit = 50;')
-    lines.append(f'    static constexpr unsigned int kUuidHexLength         = 32;')
-    lines.append(f'    static constexpr uint8_t      kHexDigitMax           = 15;')
     lines.append(f'    static constexpr char         kPathSeparator         = \'/\';')
     lines.append(f'')
     lines.append(f'    IStorageEngine* m_storage = nullptr;')
@@ -465,37 +458,9 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'    REGISTER_PLUGIN(kDefaultPluginPriority, ({{{paths_init}}}))')
     lines.append(f'')
 
-    # Helper static methods — public so derived classes and the domain
-    # services behind them reuse the same id/timestamp rules.
-    lines.append(f'public:')
-    lines.append(f'    /// Generate a random UUID (32 hex characters, no hyphens)')
-    lines.append(f'    static std::string GenerateUuid()')
-    lines.append(f'    {{')
-    lines.append(f'        static thread_local std::mt19937 rng(std::random_device{{}}());')
-    lines.append(f'        static thread_local std::uniform_int_distribution<int> dist(0, kHexDigitMax);')
-    lines.append(f'        static constexpr const char* kHexChars = "0123456789abcdef";')
-    lines.append(f'')
-    lines.append(f'        std::string result;')
-    lines.append(f'        result.reserve(kUuidHexLength);')
-    lines.append(f'        for (unsigned int i = 0; i < kUuidHexLength; ++i)')
-    lines.append(f'        {{')
-    lines.append(f'            result += kHexChars[dist(rng)];')
-    lines.append(f'        }}')
-    lines.append(f'        return result;')
-    lines.append(f'    }}')
-    lines.append(f'')
-    lines.append(f'    /// Get current UTC timestamp in ISO 8601 format')
-    lines.append(f'    static std::string GetCurrentTimestamp()')
-    lines.append(f'    {{')
-    lines.append(f'        auto now = std::chrono::system_clock::now();')
-    lines.append(f'        auto time = std::chrono::system_clock::to_time_t(now);')
-    lines.append(f'        std::tm tmBuf{{}};')
-    lines.append(f'        gmtime_r(&time, &tmBuf);')
-    lines.append(f'        std::ostringstream oss;')
-    lines.append(f'        oss << std::put_time(&tmBuf, "%Y-%m-%dT%H:%M:%SZ");')
-    lines.append(f'        return oss.str();')
-    lines.append(f'    }}')
-    lines.append(f'')
+    # Handler stub methods — protected virtual instance methods. Ids and
+    # timestamps come from the shared scaffold helper (base/IdTime.hpp),
+    # not from methods on the generated class.
     lines.append(f'protected:')
 
     # Handler stub methods — protected virtual instance methods

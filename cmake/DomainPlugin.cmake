@@ -48,6 +48,7 @@ macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
     target_link_libraries(${PREFIX}_api PRIVATE
         component_factory
         storage
+        idtime
     )
 
     # Depend on the ExternalProject that generates code + plugin wrapper

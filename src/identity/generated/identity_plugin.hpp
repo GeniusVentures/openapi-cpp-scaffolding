@@ -13,6 +13,7 @@
 #ifndef IDENTITY_PLUGIN_HPP
 #define IDENTITY_PLUGIN_HPP
 
+#include "base/IdTime.hpp"
 #include "singleton/IPlugin.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
@@ -20,12 +21,6 @@
 #include "storage/KeyBuilder.hpp"
 #include "nlohmann/json.hpp"
 
-#include <chrono>
-#include <cstdint>
-#include <ctime>
-#include <iomanip>
-#include <random>
-#include <sstream>
 #include <string>
 
 using json = nlohmann::json;
@@ -41,42 +36,11 @@ class IdentityPlugin : public IPlugin
 protected:
     static constexpr unsigned int kDefaultPluginPriority  = 100;
     static constexpr unsigned int kDefaultPaginationLimit = 50;
-    static constexpr unsigned int kUuidHexLength         = 32;
-    static constexpr uint8_t      kHexDigitMax           = 15;
     static constexpr char         kPathSeparator         = '/';
 
     IStorageEngine* m_storage = nullptr;
 
     REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}"}))
-
-public:
-    /// Generate a random UUID (32 hex characters, no hyphens)
-    static std::string GenerateUuid()
-    {
-        static thread_local std::mt19937 rng(std::random_device{}());
-        static thread_local std::uniform_int_distribution<int> dist(0, kHexDigitMax);
-        static constexpr const char* kHexChars = "0123456789abcdef";
-
-        std::string result;
-        result.reserve(kUuidHexLength);
-        for (unsigned int i = 0; i < kUuidHexLength; ++i)
-        {
-            result += kHexChars[dist(rng)];
-        }
-        return result;
-    }
-
-    /// Get current UTC timestamp in ISO 8601 format
-    static std::string GetCurrentTimestamp()
-    {
-        auto now = std::chrono::system_clock::now();
-        auto time = std::chrono::system_clock::to_time_t(now);
-        std::tm tmBuf{};
-        gmtime_r(&time, &tmBuf);
-        std::ostringstream oss;
-        oss << std::put_time(&tmBuf, "%Y-%m-%dT%H:%M:%SZ");
-        return oss.str();
-    }
 
 protected:
 ///
@@ -91,11 +55,11 @@ protected:
         try
         {
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("identity", "login", id);
@@ -129,11 +93,11 @@ protected:
         try
         {
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("identity", "logout", id);
@@ -204,11 +168,11 @@ protected:
         try
         {
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("identity", "refresh", id);
@@ -279,11 +243,11 @@ protected:
         try
         {
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("identity", "roles", id);
@@ -362,7 +326,7 @@ protected:
         {
             json updated = json::parse(existing);
             updated.update(json::parse(body));
-            updated["updated_at"] = GetCurrentTimestamp();
+            updated["updated_at"] = gnus::base::UtcNow();
 
             if (!m_storage->Put(key, updated.dump()))
             {
@@ -450,11 +414,11 @@ protected:
         try
         {
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+            std::string id = gnus::base::GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
-            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["created_at"] = gnus::base::UtcNow();
             requestData["updated_at"] = requestData["created_at"];
 
             auto keyResult = KeyBuilder::Build("identity", "users", id);
@@ -533,7 +497,7 @@ protected:
         {
             json updated = json::parse(existing);
             updated.update(json::parse(body));
-            updated["updated_at"] = GetCurrentTimestamp();
+            updated["updated_at"] = gnus::base::UtcNow();
 
             if (!m_storage->Put(key, updated.dump()))
             {
