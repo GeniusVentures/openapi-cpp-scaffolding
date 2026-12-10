@@ -71,9 +71,9 @@ def _generate_spec_constants(spec: dict, spec_ns: str):
     Returns (blocks, limit_defaults): blocks is the body of the generated
     model constants header; limit_defaults maps an operationId to the
     namespaced constant naming its 'limit' default. Everything is read
-    from the spec — string enum vocabularies, object field lists and
-    integer query parameter bounds — so a spec edit regenerates instead
-    of going stale in a second copy.
+    from the spec — string enum vocabularies, object field and
+    required-field lists, and integer query parameter bounds — so a spec
+    edit regenerates instead of going stale in a second copy.
     """
     components = spec.get('components', {})
     schemas = components.get('schemas', {})
@@ -98,6 +98,14 @@ def _generate_spec_constants(spec: dict, spec_ns: str):
                 f'/// {name} fields (components.schemas.{name}.properties)\n'
                 f'inline constexpr std::array<std::string_view, '
                 f'{len(schema["properties"])}> k{slug}Fields = {{ {fields} }};\n')
+            required = schema.get('required')
+            if isinstance(required, list) and required \
+                    and all(isinstance(v, str) for v in required):
+                values = ', '.join(f'"{v}"' for v in required)
+                blocks.append(
+                    f'/// {name} required fields (components.schemas.{name}.required)\n'
+                    f'inline constexpr std::array<std::string_view, '
+                    f'{len(required)}> k{slug}Required = {{ {values} }};\n')
 
     limit_defaults = {}
     for path in sorted(spec.get('paths', {})):
@@ -628,8 +636,9 @@ def generate(spec_path: str, output_path: str):
             f' * DO NOT EDIT — regenerated from {os.path.basename(spec_path)}\n'
             ' *\n'
             ' * One source of truth for values the plugin stubs and the domain\n'
-            ' * services share: schema vocabularies, schema field lists and\n'
-            ' * list query bounds, all read from the spec at generation time.\n'
+            ' * services share: schema vocabularies, schema field and\n'
+            ' * required-field lists, and list query bounds, all read from the\n'
+            ' * spec at generation time.\n'
             ' */\n'
             '\n'
             f'#ifndef {constants_guard}\n'
