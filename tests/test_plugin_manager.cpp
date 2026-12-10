@@ -629,28 +629,21 @@ TEST_F(PluginManagerTest, Route_StatusUntouchedWhenNoHandler)
     EXPECT_EQ(status, 0u);
 }
 
-// (e) The error envelope beats any declared success status (B5 table): a
-// 201-registered handler returning an error envelope must NOT answer 201.
-TEST_F(PluginManagerTest, ResolveResponseStatus_ErrorEnvelopeBeatsDeclaredStatus)
+// (e) A handler registered with a declared success status that answers an
+// error envelope still reports the declared status through Route and the
+// envelope body verbatim — the HTTP adapter decides how the pair is sent.
+TEST_F(PluginManagerTest, Route_EnvelopeBodyKeepsDeclaredStatusAndBody)
 {
-    const auto envelope = [](const std::string& code)
-    {
-        return "{\"error\":{\"code\":\"" + code + "\",\"message\":\"m\"}}";
-    };
-    EXPECT_EQ(ResolveResponseStatus(envelope("INVALID_KEY"), 201u), 400u);
-    EXPECT_EQ(ResolveResponseStatus(envelope("PARSE_ERROR"), 201u), 400u);
-    EXPECT_EQ(ResolveResponseStatus(envelope("INVALID_PATH"), 201u), 404u);
-    EXPECT_EQ(ResolveResponseStatus(envelope("NOT_FOUND"), 201u), 404u);
-    EXPECT_EQ(ResolveResponseStatus(envelope("STORAGE_ERROR"), 201u), 500u);
-    EXPECT_EQ(ResolveResponseStatus(envelope("SOMETHING_ELSE"), 201u), 500u);
-}
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
 
-// (f) Non-error bodies apply the declared status unchanged: normal JSON, an
-// empty body, arbitrary non-JSON text, and a non-envelope "error" member.
-TEST_F(PluginManagerTest, ResolveResponseStatus_NonErrorAppliesDeclared)
-{
-    EXPECT_EQ(ResolveResponseStatus(R"({"total":0})", 200u), 200u);
-    EXPECT_EQ(ResolveResponseStatus("", 204u), 204u);
-    EXPECT_EQ(ResolveResponseStatus("not json at all", 201u), 201u);
-    EXPECT_EQ(ResolveResponseStatus(R"({"error":"not the envelope shape"})", 200u), 200u);
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string {
+        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+    };
+    pm.RegisterHandler("POST", "/api/commerce/orders", "create_order", fn, "CommercePlugin", kStubHandlerPriority, 201);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "POST", "/api/commerce/orders", "{}", &status);
+    EXPECT_EQ(body, R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+    EXPECT_EQ(status, 201u);
 }

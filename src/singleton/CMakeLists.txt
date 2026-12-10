@@ -16,8 +16,6 @@ target_link_libraries(component_factory
     outcome
     Boost::headers
     spdlog::spdlog
-    PRIVATE
-    nlohmann_json::nlohmann_json
 )
 
 project_install(component_factory)

@@ -149,19 +149,4 @@ public:
     size_t GetHandlerCount() const noexcept;
 };
 
-///
-/// Resolve the HTTP status for a handler response body. A body shaped like
-/// the generator error envelope (a JSON object whose "error" member is an
-/// object with a string "code") maps the code to an HTTP status: INVALID_KEY
-/// and PARSE_ERROR to 400, INVALID_PATH and NOT_FOUND to 404, STORAGE_ERROR
-/// and any unknown code to 500. Every other body applies handlerStatus
-/// unchanged. Never throws.
-///
-/// @param  handlerBody    Raw handler response body
-/// @param  handlerStatus  The handler's declared success status
-/// @return                The HTTP status the adapter should send
-///
-unsigned int ResolveResponseStatus(const std::string& handlerBody,
-                                   unsigned int      handlerStatus);
-
 #endif // PLUGINMANAGER_HPP
