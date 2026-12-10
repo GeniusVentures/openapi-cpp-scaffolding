@@ -22,6 +22,7 @@ enum class StorageError : uint8_t
     IO_ERROR,            ///< Filesystem or I/O failure
     INVALID_ARGUMENT,    ///< Bad parameter passed to storage method
     INVALID_KEY,         ///< Key format validation failed (e.g. contains '..' or '/')
+    INVALID_DOMAIN,      ///< Domain value has no registered key prefix
     UNKNOWN              ///< Unrecognized error
 };
 
