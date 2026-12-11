@@ -198,6 +198,30 @@ inline PrivateFileResult WritePrivateFile(const std::string& path, const std::st
     return PrivateFileResult::Created;
 }
 
+/// Mode bits any group/other access sets — the user-only rule's mask.
+///
+constexpr mode_t kNonOwnerAccessBits = 0077;
+
+///
+/// Report whether an existing file is reachable ONLY by its owner — the
+/// user-only rule WritePrivateFile keeps and the JWT secret loader fails
+/// closed on. POSIX reads the real access-mode bits: any group/other bit
+/// means another local account can reach the file. A file that cannot be
+/// inspected is NOT user-only — callers fail closed.
+///
+/// @param  path  File to inspect
+/// @return true only when no non-owner access bit is set
+///
+inline bool IsFileUserOnly(const std::string& path)
+{
+    struct stat s;
+    if (::stat(path.c_str(), &s) != 0)
+    {
+        return false;
+    }
+    return (s.st_mode & kNonOwnerAccessBits) == 0;
+}
+
 } // namespace genius::os
 
 #endif // GENIUS_OS_PLATFORM_HPP

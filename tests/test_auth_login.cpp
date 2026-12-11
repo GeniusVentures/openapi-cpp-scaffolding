@@ -4241,21 +4241,14 @@ TEST_F(AuthLoginTest, RealHandler_CredentialHygiene_MissingAccountAndWrongPasswo
 constexpr size_t kJwtSecretMinChars = 32;
 
 /// Mode bits any group/other access sets — mirrors LoadJwtSecret's
-/// VerifyJwtSecretFileIsUserOnly rule. POSIX effective mode is what these
-/// cases verify; the CRT's stat() maps no ACL into group/other bits on
-/// Windows, so the user-only DACL's effective access there is the Windows
-/// CI lane's proof (the recorded verification limit).
-constexpr unsigned int kNonOwnerAccessBits = 0077;
-
-/// The low nine mode bits, for mode comparisons.
+/// The low nine mode bits, for mode comparisons (POSIX-only reporting —
+/// the user-only RULE itself is the platform abstraction
+/// genius::os::IsFileUserOnly; the CRT's stat() synthesizes 0666 for every
+/// writable file on Windows, so mode bits prove nothing there).
 constexpr unsigned int kAccessModeMask = 0777;
 
 /// Fresh generation's shape: 64 hex characters.
 constexpr size_t kGeneratedSecretHexChars = 64;
-
-/// POSIX shape for "owner read/write only" — the mode a private-at-create
-/// publication keeps (the CRT reports the same bits for a writable file).
-constexpr unsigned int kOwnerReadWriteMode = 0600;
 
 /// Read a file's full contents — empty on failure or a genuinely empty
 /// file (main.cpp ReadFile's shape).
@@ -4298,15 +4291,12 @@ static unsigned int ObservedAccessMode(const fs::path& path)
 }
 
 /// The user-only rule — LoadJwtSecret's VerifyJwtSecretFileIsUserOnly
-/// shape: no group/other access bit may be set.
+/// shape, delegated to the platform abstraction: POSIX mode bits, Windows
+/// DACL (the CRT's stat() synthesizes 0666 for writable files there, so
+/// mode bits would reject every DACL-private file).
 static bool FileIsUserOnly(const fs::path& path)
 {
-    struct stat s;
-    if (stat(path.string().c_str(), &s) != 0)
-    {
-        return false;
-    }
-    return (s.st_mode & kNonOwnerAccessBits) == 0;
+    return genius::os::IsFileUserOnly(path.string());
 }
 
 /// Count a directory's entries (the temp-litter assertion).
@@ -4460,7 +4450,7 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_NewCreationIsExclusiveAndP
     const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
     EXPECT_EQ(candidate, published);
     EXPECT_EQ(kGeneratedSecretHexChars, published.size());
-    EXPECT_EQ(kOwnerReadWriteMode, ObservedAccessMode(secretPath));
+    EXPECT_TRUE(genius::os::IsFileUserOnly(secretPath.string()));
 }
 
 ///
@@ -4672,6 +4662,6 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExpo
     EXPECT_EQ(kGeneratedSecretHexChars, published.size());
 
     // Private from creation, and both temps cleaned up.
-    EXPECT_EQ(kOwnerReadWriteMode, ObservedAccessMode(secretPath));
+    EXPECT_TRUE(genius::os::IsFileUserOnly(secretPath.string()));
     EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
 }

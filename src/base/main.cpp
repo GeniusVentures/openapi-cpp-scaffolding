@@ -87,37 +87,24 @@ constexpr size_t kJwtSecretByteLength = 32;
 /// Hex rendering of kJwtSecretByteLength bytes — the generated secret's shape.
 constexpr size_t kJwtSecretHexChars = 64;
 
-/// Mode bits any group/other access sets — a key file carrying any of these
-/// is reachable by other local accounts and fails closed.
-constexpr unsigned int kNonOwnerAccessBits = 0077;
-
-/// The low nine mode bits, for reporting the observed file mode.
-constexpr unsigned int kAccessModeMask = 0777;
-
 ///
 /// Verify the JWT secret file is USER-ONLY (P-08/B-H post-publication
 /// verification): a signing secret readable by any other local account can
 /// mint tokens for every tenant, so a violation fails closed — the server
-/// never runs with it. POSIX reads the real mode bits; on Windows the CRT's
-/// stat() maps no ACL into group/other bits, so the user-only DACL's
-/// effective access is proven in the Windows CI lane (recorded
-/// verification limit).
+/// never runs with it. The check delegates to the platform abstraction
+/// (os/GENIUS_PLATFORM/Platform.hpp IsFileUserOnly): POSIX reads the real
+/// mode bits; Windows reads the file's DACL (the CRT's stat() synthesizes
+/// 0666 for every writable file, so mode bits there prove nothing).
 ///
 void VerifyJwtSecretFileIsUserOnly(const std::string& secretPath)
 {
-    struct stat s;
-    if (stat(secretPath.c_str(), &s) != 0)
-    {
-        SPDLOG_ERROR("JWT secret file {} could not be inspected — refusing to run.",
-                     secretPath);
-        std::exit(1);
-    }
-    if ((s.st_mode & kNonOwnerAccessBits) != 0)
+    if (!genius::os::IsFileUserOnly(secretPath))
     {
         SPDLOG_ERROR("JWT secret file {} is accessible to non-owner accounts "
-                     "(mode {:o}) — restrict it to user-only (chmod 600 {}), or "
-                     "deliver the configured secret through GENIUS_JWT_SECRET.",
-                     secretPath, (s.st_mode & kAccessModeMask), secretPath);
+                     "— restrict it to user-only (POSIX: chmod 600; Windows: a "
+                     "DACL granting only the service account), or deliver the "
+                     "configured secret through GENIUS_JWT_SECRET.",
+                     secretPath);
         std::exit(1);
     }
 }

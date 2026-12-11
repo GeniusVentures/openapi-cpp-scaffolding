@@ -28,10 +28,15 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <stdlib.h>
 #include <sys/stat.h>
+
+// GetNamedSecurityInfoA (the DACL query in IsFileUserOnly below) is
+// declared here; with WIN32_LEAN_AND_MEAN it is not pulled in transitively.
+#include <aclapi.h>
 
 namespace genius::os
 {
@@ -280,6 +285,96 @@ inline PrivateFileResult WritePrivateFile(const std::string& path, const std::st
         return PrivateFileResult::Failed;
     }
     return PrivateFileResult::Created;
+}
+
+///
+/// Report whether an existing file is reachable ONLY by the current user —
+/// the user-only rule WritePrivateFile keeps and the JWT secret loader
+/// fails closed on. Windows has no POSIX mode bits: the CRT's stat()
+/// synthesizes 0666 for every writable file regardless of ACEs (an
+/// observable trap — the mode-bit check that works on POSIX rejects every
+/// DACL-private file here), so the rule is proven on the ACTUAL
+/// authorization surface, the file's DACL. User-only means: a DACL is
+/// present, and every ACE is an allow-ACE naming the current user's SID
+/// alone — a NULL DACL (grants everyone), a missing DACL, or any ACE
+/// naming another principal (Everyone, Administrators, ...) fails. A file
+/// that cannot be inspected is NOT user-only — callers fail closed.
+///
+/// @param  path  File to inspect
+/// @return true only when the DACL grants access to the current user alone
+///
+inline bool IsFileUserOnly(const std::string& path)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        return false;
+    }
+    DWORD userSize = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &userSize);
+    if (userSize == 0)
+    {
+        CloseHandle(token);
+        return false;
+    }
+    std::vector<unsigned char> userBuffer(userSize, 0);
+    if (!GetTokenInformation(token, TokenUser, userBuffer.data(), userSize, &userSize))
+    {
+        CloseHandle(token);
+        return false;
+    }
+    auto* tokenUser = reinterpret_cast<TOKEN_USER*>(userBuffer.data());
+    if (!IsValidSid(tokenUser->User.Sid))
+    {
+        CloseHandle(token);
+        return false;
+    }
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    const DWORD queryResult = GetNamedSecurityInfoA(path.c_str(), SE_FILE_OBJECT,
+                                                     DACL_SECURITY_INFORMATION, nullptr,
+                                                     nullptr, &dacl, nullptr, &descriptor);
+    if (queryResult != ERROR_SUCCESS || dacl == nullptr)
+    {
+        // No DACL (or the query failed): access is not restricted to the
+        // user — not user-only.
+        if (descriptor != nullptr)
+        {
+            LocalFree(descriptor);
+        }
+        CloseHandle(token);
+        return false;
+    }
+
+    bool userOnly = true;
+    for (DWORD i = 0; i < dacl->AceCount; ++i)
+    {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace))
+        {
+            userOnly = false;
+            break;
+        }
+        const auto* header = static_cast<const ACE_HEADER*>(ace);
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+        {
+            userOnly = false;
+            break;
+        }
+        const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace);
+        const PSID aceSid = reinterpret_cast<PSID>(
+            const_cast<unsigned char*>(reinterpret_cast<const unsigned char*>(allowed))
+            + offsetof(ACCESS_ALLOWED_ACE, SidStart));
+        if (!EqualSid(aceSid, tokenUser->User.Sid))
+        {
+            userOnly = false;
+            break;
+        }
+    }
+    LocalFree(descriptor);
+    CloseHandle(token);
+    return userOnly;
 }
 
 } // namespace genius::os
