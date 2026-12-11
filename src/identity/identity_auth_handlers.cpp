@@ -98,9 +98,9 @@ static std::string GenerateSessionId() noexcept
 }
 
 /// Sane upper bound for a stored password_iterations value (G1-01): no hash
-/// this codebase mints exceeds it, so a row claiming more (or a non-positive
-/// count) is corrupt — honoring it would pin the single-threaded server
-/// inside PBKDF2 long past any request budget.
+/// this codebase mints exceeds it, so a row claiming more (or a non-integer
+/// or non-positive count) is corrupt — honoring it would pin the
+/// single-threaded server inside PBKDF2 long past any request budget.
 static constexpr int kMaxPasswordIterations = 1000000;
 
 /**
@@ -111,6 +111,12 @@ static constexpr int kMaxPasswordIterations = 1000000;
  * merge). The parse is contained HERE — a corrupt row yields an empty
  * PasswordHash whose salt fails VerifyPassword's size guard — instead of an
  * exception escaping a noexcept boundary into std::terminate.
+ *
+ * G1-01 residual: password_iterations must be a JSON INTEGER inside
+ * [1, kMaxPasswordIterations] — value()'s truncating numeric conversion
+ * turned a fractional count (e.g. 100000.5) into the minted count, so a
+ * corrupt row could still verify against a valid hash. Only a MISSING key
+ * falls back to PasswordHash's default count.
  */
 static PasswordHash BuildStoredHash(const json& u)
 {
@@ -121,11 +127,21 @@ static PasswordHash BuildStoredHash(const json& u)
         auto hb = HexDecode(u["password_hash"].get<std::string>());
         auto sb = HexDecode(u["password_salt"].get<std::string>());
         s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
-        s.iterations = u.value("password_iterations", 100000);
-        if (s.iterations <= 0 || s.iterations > kMaxPasswordIterations)
+        if (!u.contains("password_iterations")) return s;
+        // Narrow through int64 BEFORE the range check so an oversized
+        // unsigned count can only land out of range (negative on every
+        // two's-complement toolchain), never wrap back into [1, max].
+        const json& iterations = u["password_iterations"];
+        if (!iterations.is_number_integer())
         {
             return PasswordHash{};
         }
+        const std::int64_t stored = iterations.get<std::int64_t>();
+        if (stored < 1 || stored > static_cast<std::int64_t>(kMaxPasswordIterations))
+        {
+            return PasswordHash{};
+        }
+        s.iterations = static_cast<int>(stored);
         return s;
     }
     catch (const json::exception&)
@@ -911,7 +927,7 @@ static std::string GetCurrentTimestamp() noexcept
  * digest of the credential — never the credential itself (A-08/WR-10) — and
  * is NOT written here: the commit goes through the SessionStore mutation the
  * caller performs (ReplaceSession at login, RotateIfDigestMatches at
- * refresh), the single writer of identity/refresh_tokens/* (D-02).
+ * refresh), the single writer of the identity/refresh_tokens/ records (D-02).
  *
  * @param      userId    User the credential belongs to (record key + sub claim)
  * @param      tenantId  Tenant claim (from the current user document)

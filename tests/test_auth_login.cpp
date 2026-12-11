@@ -3615,6 +3615,23 @@ TEST_F(AuthLoginTest, RealHandler_Containment_CorruptCredentialRowDeniedNotCrash
     EXPECT_EQ("INVALID_CREDENTIALS",
               badHash.at("error").at("code").get<std::string>());
 
+    // The iteration cases below need an otherwise-VALID hash row: against
+    // the corrupt hash above, the credential parse denies before any
+    // iteration bound is consulted. Re-seed the minted credential first.
+    SeedUser(kTestEmail, kTestPassword, "user-test-001");
+
+    // A FRACTIONAL count must be rejected as a type, before any numeric
+    // conversion (G1-01 residual): under truncating conversion
+    // <minted>.5 narrows to the minted count and the corrupt row still
+    // VERIFIES against the valid hash.
+    const json fractionalIterations =
+        static_cast<double>(HashPassword(kTestPassword).iterations) + 0.5;
+    OverwriteUserField("user-test-001", "password_iterations", fractionalIterations);
+    const auto badFraction = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badFraction.contains("error")) << badFraction.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badFraction.at("error").at("code").get<std::string>());
+
     // An absurd iteration count is rejected by the sane bound (G1-01)
     // instead of pinning the single thread inside PBKDF2 for hours — same
     // denial envelope; without the bound this login would never return.

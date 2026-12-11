@@ -43,6 +43,24 @@ inline constexpr unsigned int kSetupConnectRetryMs = 1000;  ///< Delay between c
 inline constexpr char kDefaultTunnelName[] = "genius-server"; ///< Default tunnel name
 inline constexpr char kDefaultServiceUrl[] = "http://localhost:3000"; ///< Default service URL
 
+///
+/// Error envelope for tunnel handler failures (G2-WR-02). Built through
+/// nlohmann — the identity handlers' IN-02 pattern — so a quote, backslash
+/// or newline inside an upstream Cloudflare diagnostic can never produce
+/// invalid JSON. Never concatenate upstream text into a raw JSON string.
+///
+/// @param code     Machine-readable error code
+/// @param message  Human-readable message (may embed upstream diagnostics)
+/// @return Serialized {"error":{"code":...,"message":...}} envelope
+///
+static std::string TunnelError(const char* code, const std::string& message)
+{
+    return json{{"error",
+                 {{"code", code},
+                  {"message", message}}}}
+        .dump();
+}
+
 // ============================================================================
 // Tunnel configuration structure
 // ============================================================================
@@ -678,8 +696,8 @@ static std::string setupTunnel(
         if (!tempClient.CreateTunnel(accountId, tunnelName, tunnelInfo))
         {
             SPDLOG_ERROR("setupTunnel — CreateTunnel failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"TUNNEL_CREATE_FAILED","message":"Failed to create tunnel: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("TUNNEL_CREATE_FAILED",
+                               "Failed to create tunnel: " + tempClient.GetLastError());
         }
 
         SPDLOG_INFO("setupTunnel — tunnel created: {} ({})", tunnelInfo.tunnel_name,
@@ -702,8 +720,8 @@ static std::string setupTunnel(
         if (!tempClient.SetTunnelConfig(accountId, tunnelInfo.tunnel_id, config))
         {
             SPDLOG_ERROR("setupTunnel — SetTunnelConfig failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"INGRESS_CONFIG_FAILED","message":"Failed to configure tunnel ingress: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("INGRESS_CONFIG_FAILED",
+                               "Failed to configure tunnel ingress: " + tempClient.GetLastError());
         }
 
         SPDLOG_DEBUG("setupTunnel — ingress configured: {} -> {}", hostname, mainRule.service);
@@ -736,8 +754,8 @@ static std::string setupTunnel(
         if (!tempClient.GetTunnelToken(accountId, tunnelInfo.tunnel_id, tunnelToken))
         {
             SPDLOG_ERROR("setupTunnel — GetTunnelToken failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"TOKEN_FETCH_FAILED","message":"Failed to retrieve tunnel token: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("TOKEN_FETCH_FAILED",
+                               "Failed to retrieve tunnel token: " + tempClient.GetLastError());
         }
 
         SPDLOG_DEBUG("setupTunnel — tunnel token retrieved");
@@ -841,8 +859,7 @@ static std::string setupTunnel(
     catch (const std::exception& e)
     {
         SPDLOG_ERROR("setupTunnel — unexpected error: {}", e.what());
-        return R"({"error":{"code":"INTERNAL_ERROR","message":"Unexpected error: )"
-               + std::string(e.what()) + R"("}})";
+        return TunnelError("INTERNAL_ERROR", std::string("Unexpected error: ") + e.what());
     }
 }
 
