@@ -4633,7 +4633,14 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExpo
             }
             else
             {
-                barrierCv.wait(lock, [&arrived] { return arrived == kContenderCount; });
+                // Init-capture, the form portable across both toolchains:
+                // MSVC rejects the un-captured constexpr comparison
+                // (C3493), while clang -Werror=unused-lambda-capture
+                // rejects capturing a constant that needs no capture —
+                // an init-capture creates the variable BY the capture,
+                // so it is required on every compiler.
+                barrierCv.wait(
+                    lock, [&arrived, expected = kContenderCount] { return arrived == expected; });
             }
         }
         result = genius::os::WritePrivateFile(secretPath.string(), candidate);
