@@ -9,6 +9,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// WinSock v1 must never leak from the platform header: consumers that
+// later include Boost.Asio hit `#error: WinSock.h has already been
+// included` on MSVC (asio/socket_types.hpp) unless windows.h is asked
+// to stay lean. Asio brings winsock2.h itself when it needs sockets.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 
 // The private-at-create DACL construction below uses the advapi32
