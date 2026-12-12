@@ -22,6 +22,8 @@ OUTCOME_CPP_DEFINE_CATEGORY(StorageError, e)
             return "invalid argument";
         case StorageError::INVALID_KEY:
             return "invalid key format";
+        case StorageError::INVALID_DOMAIN:
+            return "unmapped domain";
         case StorageError::UNKNOWN:
             return "unknown error";
         default:

@@ -23,11 +23,14 @@ macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
     # Model sources from OpenAPI-generated code (cpp-pistache-server template)
     file(GLOB MODEL_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/generated/model/*.cpp")
 
-    option(USE_DERIVED_CLASS "Provide a hand-written derived plugin class with its own EXPORT_PLUGIN" OFF)
-
-    # When ON, skip the generated export shim — the module adds its own .cpp with
-    # EXPORT_PLUGIN for the derived class.
-    if(NOT USE_DERIVED_CLASS)
+    # Per-domain switch: the caller sets ${UPPERCASE_PREFIX}_USE_DERIVED_CLASS
+    # in the scope that calls this macro when the domain provides a
+    # hand-written derived plugin class with its own EXPORT_PLUGIN. A normal
+    # variable, not a cache option, so one domain's choice cannot leak into
+    # another's. When set, skip the generated export shim — the module adds
+    # its own .cpp with EXPORT_PLUGIN for the derived class.
+    string(TOUPPER "${PREFIX}" _UC_PREFIX)
+    if(NOT ${_UC_PREFIX}_USE_DERIVED_CLASS)
         set(_PLUGIN_SOURCES ${PLUGIN_CPP} ${MODEL_SOURCES})
     else()
         set(_PLUGIN_SOURCES ${MODEL_SOURCES})
@@ -45,6 +48,8 @@ macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
     target_link_libraries(${PREFIX}_api PRIVATE
         component_factory
         storage
+        idtime
+        row_access
     )
 
     # Depend on the ExternalProject that generates code + plugin wrapper

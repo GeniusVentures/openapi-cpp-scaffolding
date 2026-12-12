@@ -305,6 +305,33 @@ TEST_F(PluginManagerTest, Route_MultiplePluginsDifferentPaths)
     EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/events/recent",        R"({"action":"get"})"), "events");
 }
 
+// A concrete id only ever reaches the pattern fallback (the literal "{id}"
+// string would hit the exact-match map), so a priority-0 pattern handler —
+// the priority every generated stub registers at — must dispatch there.
+TEST_F(PluginManagerTest, Route_PatternZeroPriority_MatchesConcreteId)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn itf = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "inventory-item"; };
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item", itf, "InventoryPlugin", kStubHandlerPriority);
+
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/inventory/items/abc123", R"({"action":"get"})"), "inventory-item");
+}
+
+TEST_F(PluginManagerTest, Route_PatternOverrideBeatsZeroPriority)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn stub = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "stub"; };
+    HandlerFn over = [](const RequestContext& /*ctx*/, const std::string&, const std::string&, const std::string&) -> std::string { return "override"; };
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item",         stub, "InventoryPlugin", kStubHandlerPriority);
+    pm.RegisterHandler("GET", "/api/inventory/items/{id}", "get_item_override", over, "InventoryPlugin", kOverrideHandlerPriority);
+
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/inventory/items/abc123", R"({"action":"get"})"), "override");
+}
+
 TEST_F(PluginManagerTest, Route_NoMatchingRouteReturnsEmpty)
 {
     std::string result = pm.Route(RequestContext{}, "GET", "/api/nonexistent", R"({"action":"foo"})");
@@ -543,4 +570,80 @@ TEST_F(PluginManagerTest, RegisterHandler_OverwritesAcrossPlugins_ForSameMethodP
     // Same priority slot -> second registration wins; handler count is 1.
     EXPECT_EQ(pm.GetHandlerCount(), 1);
     EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/x/data", "{}"), "from-B");
+}
+// ---------------------------------------------------------------------------
+// Declared success statuses (P4)
+// ---------------------------------------------------------------------------
+
+// (a) A handler registered with successStatus 201 dispatches unchanged and
+// reports 201 through the Route out-parameter (exact-match dispatch).
+TEST_F(PluginManagerTest, Route_EmitsRegisteredSuccessStatus)
+{
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return R"({"id":"j1"})"; };
+    pm.RegisterHandler("POST", "/api/commerce/orders", "create_order", fn, "CommercePlugin", kStubHandlerPriority, 201);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "POST", "/api/commerce/orders", "{}", &status);
+    EXPECT_EQ(body, R"({"id":"j1"})");
+    EXPECT_EQ(status, 201u);
+}
+
+// (b) Handlers registered without an explicit status default to 200.
+TEST_F(PluginManagerTest, Route_DefaultStatusIs200)
+{
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return "ok"; };
+    pm.RegisterHandler("GET", "/api/commerce/items", "list_items", fn, "CommercePlugin", kStubHandlerPriority);
+
+    unsigned int status = 0;
+    EXPECT_EQ(pm.Route(RequestContext{}, "GET", "/api/commerce/items", "{}", &status), "ok");
+    EXPECT_EQ(status, 200u);
+}
+
+// (c) A priority-0 PATTERN handler with successStatus 204 dispatches on a
+// concrete id and reports 204 — jointly re-proves the P5 fix and P4.
+TEST_F(PluginManagerTest, Route_PatternStatusThroughPriorityZero)
+{
+    auto inventory = MakeMock("InventoryPlugin");
+    pm.RegisterPlugin(inventory, 100, {"/api/inventory"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string { return R"({"deleted":true})"; };
+    pm.RegisterHandler("DELETE", "/api/inventory/items/{id}", "delete_item", fn, "InventoryPlugin", kStubHandlerPriority, 204);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "DELETE", "/api/inventory/items/abc123", "{}", &status);
+    EXPECT_EQ(body, R"({"deleted":true})");
+    EXPECT_EQ(status, 204u);
+}
+
+// (d) A miss leaves the caller's status variable untouched.
+TEST_F(PluginManagerTest, Route_StatusUntouchedWhenNoHandler)
+{
+    unsigned int status = 0;
+    EXPECT_TRUE(pm.Route(RequestContext{}, "GET", "/api/nothing/here", "{}", &status).empty());
+    EXPECT_EQ(status, 0u);
+}
+
+// (e) A handler registered with a declared success status that answers an
+// error envelope still reports the declared status through Route and the
+// envelope body verbatim — the HTTP adapter decides how the pair is sent.
+TEST_F(PluginManagerTest, Route_EnvelopeBodyKeepsDeclaredStatusAndBody)
+{
+    auto commerce = MakeMock("CommercePlugin");
+    pm.RegisterPlugin(commerce, 100, {"/api/commerce"});
+
+    HandlerFn fn = [](const RequestContext&, const std::string&, const std::string&, const std::string&) -> std::string {
+        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+    };
+    pm.RegisterHandler("POST", "/api/commerce/orders", "create_order", fn, "CommercePlugin", kStubHandlerPriority, 201);
+
+    unsigned int status = 0;
+    const std::string body = pm.Route(RequestContext{}, "POST", "/api/commerce/orders", "{}", &status);
+    EXPECT_EQ(body, R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+    EXPECT_EQ(status, 201u);
 }

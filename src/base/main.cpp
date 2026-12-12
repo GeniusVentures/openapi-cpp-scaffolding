@@ -19,6 +19,7 @@
 #include <boost/beast.hpp>
 
 #include "Platform.hpp"
+#include "base/ResponseStatus.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
@@ -304,6 +305,9 @@ private:
 
             // Build request context
             RequestContext ctx;
+            ctx.query = (queryPos != std::string::npos)
+                ? fullTarget.substr(queryPos + 1)
+                : std::string{};
 
             // Paths that do not require JWT authentication
             const bool isUnauthenticatedPath =
@@ -345,9 +349,10 @@ private:
                 }
             }
 
-            std::string result = g_pluginManager->Route(ctx, method, target, body);
+            unsigned int status = 0;
+            std::string result = g_pluginManager->Route(ctx, method, target, body, &status);
 
-            if (result.empty())
+            if (status == 0)
             {
                 m_response.result(http::status::not_found);
                 m_response.body() =
@@ -355,8 +360,27 @@ private:
             }
             else
             {
-                m_response.result(http::status::ok);
-                m_response.body() = result;
+                // A routed result historically went out as HTTP 200 with its
+                // body, error envelopes included. ResolveWireResponse keeps
+                // that contract: a declared success status applies only to a
+                // non-envelope body, an envelope rides 200, and a 204 clears
+                // the body only on success.
+                const gnus::http::WireResponse wire =
+                    gnus::http::ResolveWireResponse(status, result);
+                m_response.result(static_cast<http::status>(wire.status));
+                if (wire.clearBody)
+                {
+                    m_response.body().clear();
+                }
+                else
+                {
+                    m_response.body() = result;
+                }
+                if (wire.clearContentType)
+                {
+                    // A bodyless 204 carries no Content-Type.
+                    m_response.erase(http::field::content_type);
+                }
             }
         }
 
@@ -553,7 +577,7 @@ int main(int argc, char* argv[])
     gsmConfig.databasePath = g_exeDir + "/data/db";
     std::filesystem::create_directories(gsmConfig.databasePath);
 
-    auto storageResult = gsm::storage::GsmStorageManager::Create(gsmConfig);
+    auto storageResult = gsm::storage::GsmStorageManager::Create(gsmConfig.databasePath);
     if (!storageResult.has_value())
     {
         SPDLOG_ERROR("Failed to create storage manager at {}", gsmConfig.databasePath);
@@ -563,7 +587,7 @@ int main(int argc, char* argv[])
     serviceLocator.RegisterService(
         gnus::hash::Fnv1a("StorageManager"), storageManager.get());
     serviceLocator.RegisterService(
-        gnus::hash::Fnv1a("StorageEngine"), &storageManager->Engine());
+        gnus::hash::Fnv1a("StorageEngine"), &storageManager->LegacyEngine());
     SPDLOG_INFO("Storage manager initialized at {}", gsmConfig.databasePath);
 
     SPDLOG_INFO("Loading plugins from {}...", pluginDir);
