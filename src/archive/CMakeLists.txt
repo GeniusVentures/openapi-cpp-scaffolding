@@ -19,6 +19,9 @@ target_include_directories(archive_api PRIVATE
 
 target_link_libraries(archive_api PRIVATE
     component_factory
+    # The handlers call the public HasPermission check owned by the
+    # identity module's auth_utils library (the one grant test).
+    auth_utils
     storage
     Boost::headers
     nlohmann_json::nlohmann_json

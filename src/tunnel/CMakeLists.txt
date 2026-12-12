@@ -20,6 +20,9 @@ target_include_directories(tunnel_api PRIVATE
 
 target_link_libraries(tunnel_api PRIVATE
     component_factory
+    # The handlers call the public HasPermission check owned by the
+    # identity module's auth_utils library (the one grant test).
+    auth_utils
     storage
     Boost::filesystem
     Boost::headers
