@@ -4537,15 +4537,15 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_LoserOfConcurrentCreationA
 {
     const fs::path secretPath = SecretPath();
     // The winner's key: a configured-format secret (B-H — not necessarily
-    // 64-hex), user-only mode.
+    // 64-hex), already published user-only. The winner's file is created
+    // through the production private-at-create mechanism itself: an
+    // ofstream + fs::permissions(0600) file is user-only only on POSIX —
+    // on Windows fs::permissions toggles just the read-only attribute and
+    // the inherited default DACL (Administrators/SYSTEM) remains, which
+    // IsFileUserOnly correctly reports as NOT user-only.
     const std::string winnerKey = "winner-configured-format-secret-0123456789ab";
-    {
-        std::ofstream out(secretPath, std::ios::binary);
-        out << winnerKey;
-    }
-    fs::permissions(secretPath,
-                    fs::perms::owner_read | fs::perms::owner_write,
-                    fs::perm_options::replace);
+    ASSERT_EQ(genius::os::PrivateFileResult::Created,
+              genius::os::WritePrivateFile(secretPath.string(), winnerKey));
 
     const auto result = genius::os::WritePrivateFile(secretPath.string(), HexCandidate('b'));
     ASSERT_EQ(genius::os::PrivateFileResult::Exists, result);
