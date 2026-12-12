@@ -153,6 +153,10 @@ add_executable(test_archive_handlers
 )
 target_link_libraries(test_archive_handlers PRIVATE
     component_factory
+    # auth_utils BEFORE storage: auth_utils.o references KeyBuilder from the
+    # storage library, and GNU ld is single-pass (DEF-01 class) — the
+    # dependency must be named before the library whose members it pulls.
+    auth_utils
     storage
     GTest::gtest_main
     Boost::headers
@@ -182,6 +186,10 @@ add_executable(test_tunnel_setup
 )
 target_link_libraries(test_tunnel_setup PRIVATE
     component_factory
+    # auth_utils BEFORE storage: auth_utils.o references KeyBuilder from the
+    # storage library, and GNU ld is single-pass (DEF-01 class) — the
+    # dependency must be named before the library whose members it pulls.
+    auth_utils
     storage
     GTest::gtest_main
     Boost::headers

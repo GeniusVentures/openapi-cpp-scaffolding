@@ -581,13 +581,14 @@ static std::string CheckRoleAssignmentAuthority(
     }
 
     // (4) Delegation ceiling: every permission carried by the grant must be
-    // held by the caller as an EXACT flattened string.
+    // held by the caller as an EXACT flattened string — through the ONE
+    // public grant test (wildcard callers already returned at step 2, so
+    // HasPermission here is exact-match-or-nothing).
     for (const Grant& grant : grants)
     {
         for (const std::string& permission : grant.permissions)
         {
-            if (std::find(ctx.permissions.begin(), ctx.permissions.end(), permission)
-                == ctx.permissions.end())
+            if (!HasPermission(ctx, permission))
             {
                 return kAssignmentDeniedEnvelope;
             }
