@@ -160,6 +160,9 @@ target_link_libraries(test_archive_handlers PRIVATE
     OpenSSL::Crypto
     OpenSSL::SSL
     spdlog::spdlog
+    # The included plugin source calls the public HasPermission check —
+    # the auth_utils library owns it (and carries jwt-cpp's includes).
+    auth_utils
 )
 target_include_directories(test_archive_handlers PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
@@ -188,6 +191,9 @@ target_link_libraries(test_tunnel_setup PRIVATE
     OpenSSL::Crypto
     OpenSSL::SSL
     spdlog::spdlog
+    # The included plugin source calls the public HasPermission check —
+    # the auth_utils library owns it (and carries jwt-cpp's includes).
+    auth_utils
 )
 target_include_directories(test_tunnel_setup PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"

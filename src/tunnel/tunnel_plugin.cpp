@@ -6,6 +6,7 @@
  */
 
 #include "singleton/IPlugin.hpp"
+#include "identity/auth_utils.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/IServiceLocator.hpp"
@@ -208,7 +209,7 @@ static std::string configureTunnel(
     // 23.2-05 (A-06): infrastructure control plane — deny by default. A
     // caller without the tunnel write grant never reaches the credential
     // write or the cloudflared lifecycle.
-    if (!CallerCan(ctx, kTunnelWritePermission))
+    if (!HasPermission(ctx, kTunnelWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
     }
@@ -309,7 +310,7 @@ static std::string tunnelStatus(
 {
     // 23.2-05 (A-06): status carries process and remote-connection
     // detail — read-gated.
-    if (!CallerCan(ctx, kTunnelReadPermission))
+    if (!HasPermission(ctx, kTunnelReadPermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
     }
@@ -389,7 +390,7 @@ static std::string tunnelStatus(
  * @return JSON success or error response
  */
 /// The start implementation shared by the start and restart routes —
-/// each route runs its own CallerCan gate first (23.2-05 A-06); the impl
+/// each route runs its own HasPermission gate first (23.2-05 A-06); the impl
 /// is never called with an ungated context.
 static std::string startTunnelImpl()
 {
@@ -436,7 +437,7 @@ static std::string startTunnel(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
-    if (!CallerCan(ctx, kTunnelWritePermission))
+    if (!HasPermission(ctx, kTunnelWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
     }
@@ -458,7 +459,7 @@ static std::string stopTunnel(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
-    if (!CallerCan(ctx, kTunnelWritePermission))
+    if (!HasPermission(ctx, kTunnelWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
     }
@@ -489,7 +490,7 @@ static std::string restartTunnel(
     // 23.2-05 (A-06): a lifecycle mutation — write-gated. The not-running
     // branch delegates to startTunnelImpl (this route's own gate already
     // ran — the impl is never reached ungated).
-    if (!CallerCan(ctx, kTunnelWritePermission))
+    if (!HasPermission(ctx, kTunnelWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
     }
@@ -529,7 +530,7 @@ static std::string tunnelLogs(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): cloudflared log lines — read-gated.
-    if (!CallerCan(ctx, kTunnelReadPermission))
+    if (!HasPermission(ctx, kTunnelReadPermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
     }
@@ -611,7 +612,7 @@ static std::string setupTunnel(
 {
     // 23.2-05 (A-06): the setup wizard provisions tunnel, DNS and the
     // subprocess end to end — write-gated like every mutating route.
-    if (!CallerCan(ctx, kTunnelWritePermission))
+    if (!HasPermission(ctx, kTunnelWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
     }

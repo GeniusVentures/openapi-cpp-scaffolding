@@ -458,6 +458,22 @@ bool ValidateActiveSession(const RequestContext& ctx,
 }
 
 // ============================================================================
+// Permission checking
+// ============================================================================
+
+bool HasPermission(const RequestContext& ctx, std::string_view permission) noexcept
+{
+    for (const std::string& granted : ctx.permissions)
+    {
+        if (granted == permission || granted == kAdminWildcardPermission)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
 // Password Hashing Utilities
 // ============================================================================
 

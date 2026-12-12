@@ -34,29 +34,6 @@ struct RequestContext
 };
 
 ///
-/// The ONE shared grant test every plugin's handlers call (23.2-05 D-06):
-/// true when the caller's flattened permission list contains the requested
-/// {domain}:{action} EXACTLY, or the exact admin wildcard "*:*". An empty
-/// permission list grants nothing.
-///
-/// @param ctx         Request context carrying the caller's flattened grants
-/// @param permission  Required {domain}:{action} string
-/// @return true when the caller holds the exact permission or the wildcard
-///
-inline bool CallerCan(const RequestContext& ctx, const std::string& permission)
-{
-    constexpr const char* kWildcardPermission = "*:*";
-    for (const std::string& granted : ctx.permissions)
-    {
-        if (granted == permission || granted == kWildcardPermission)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-///
 /// Function signature for plugin request handlers.
 /// Accepts the request context, HTTP method, URL path, and raw JSON body string.
 /// Returns a raw JSON response string.

@@ -6,6 +6,7 @@
  */
 
 #include "singleton/IPlugin.hpp"
+#include "identity/auth_utils.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/IServiceLocator.hpp"
@@ -166,7 +167,7 @@ static std::string configureArchive(
     // 23.2-05 (A-06): infrastructure control plane — deny by default. A
     // caller without the archive write grant never reaches the config
     // write or the worker lifecycle.
-    if (!CallerCan(ctx, kArchiveWritePermission))
+    if (!HasPermission(ctx, kArchiveWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
     }
@@ -239,7 +240,7 @@ static std::string archiveStatus(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): status carries operational detail — read-gated.
-    if (!CallerCan(ctx, kArchiveReadPermission))
+    if (!HasPermission(ctx, kArchiveReadPermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:read permission"}})";
     }
@@ -278,7 +279,7 @@ static std::string archivePause(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
-    if (!CallerCan(ctx, kArchiveWritePermission))
+    if (!HasPermission(ctx, kArchiveWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
     }
@@ -307,7 +308,7 @@ static std::string archiveResume(
     const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
-    if (!CallerCan(ctx, kArchiveWritePermission))
+    if (!HasPermission(ctx, kArchiveWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
     }
@@ -342,7 +343,7 @@ static std::string archiveTestConnection(
 {
     // 23.2-05 (A-06): the test route dials the configured S3 endpoint —
     // write-gated like every mutating route.
-    if (!CallerCan(ctx, kArchiveWritePermission))
+    if (!HasPermission(ctx, kArchiveWritePermission))
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
     }
