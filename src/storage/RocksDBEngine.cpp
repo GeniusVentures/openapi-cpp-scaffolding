@@ -199,6 +199,23 @@ bool RocksDBEngine::Get(
     return status.ok();
 }
 
+ReadResult RocksDBEngine::TryGet(
+    const std::string& key,
+    std::string& value_out) noexcept
+{
+    rocksdb::Status status = m_db->Get( m_readOptions, key, &value_out );
+
+    if ( status.ok() )
+    {
+        return ReadResult::Found;
+    }
+    if ( status.IsNotFound() )
+    {
+        return ReadResult::NotFound;
+    }
+    return ReadResult::Error;
+}
+
 bool RocksDBEngine::Delete(const std::string& key) noexcept
 {
     rocksdb::Status status = m_db->Delete( m_writeOptions, key );
@@ -214,6 +231,32 @@ RocksDBEngine::Scan(const std::string& prefix) noexcept
 {
     std::vector<std::pair<std::string, std::string>> results;
 
+    // Scan's contract stays the rows-only view: the completion status is
+    // discarded, so an early stop still returns the rows visited so far.
+    static_cast<void>( IteratePrefix( prefix, results ) );
+
+    return results;
+}
+
+ScanResult RocksDBEngine::TryScan(
+    const std::string& prefix,
+    std::vector<std::pair<std::string, std::string>>& results_out ) noexcept
+{
+    results_out.clear();
+
+    const ScanResult status = IteratePrefix( prefix, results_out );
+    if ( status != ScanResult::Complete )
+    {
+        results_out.clear();
+    }
+
+    return status;
+}
+
+ScanResult RocksDBEngine::IteratePrefix(
+    const std::string& prefix,
+    std::vector<std::pair<std::string, std::string>>& results_out ) noexcept
+{
     std::unique_ptr<rocksdb::Iterator> iter( m_db->NewIterator( m_readOptions ) );
 
     for ( iter->Seek( prefix ); iter->Valid(); iter->Next() )
@@ -231,12 +274,12 @@ RocksDBEngine::Scan(const std::string& prefix) noexcept
             break;
         }
 
-        results.emplace_back(
+        results_out.emplace_back(
             key.ToString(),
             iter->value().ToString() );
     }
 
-    return results;
+    return iter->status().ok() ? ScanResult::Complete : ScanResult::Error;
 }
 
 bool RocksDBEngine::WriteBatch(
