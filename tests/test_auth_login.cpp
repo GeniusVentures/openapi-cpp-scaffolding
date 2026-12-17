@@ -14,11 +14,17 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 
+#include "Platform.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "singleton/IServiceLocator.hpp"
@@ -26,13 +32,71 @@
 #include "storage/KeyBuilder.hpp"
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
+#include "identity/SessionStore.hpp"
 #include "identity/identity_auth_handlers.hpp"
+#include "base/DeploymentMode.hpp"
 #include "base/http_error_status.hpp"
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
 using namespace gnus::hash;
 namespace fs = std::filesystem;
+
+// ============================================================================
+// 23.2-05 InfraGates substrate — BOTH infrastructure plugins reach this
+// fixture through their registration entry points (Initialize). Each
+// plugin .cpp is compiled into its OWN plugin-named namespace: the two
+// files each define file-scope statics under the same names (g_storage,
+// g_config, ...) so they cannot share one scope. The dlopen C-ABI entry
+// point (EXPORT_PLUGIN's extern "C" CreatePlugin) cannot exist twice in
+// one binary — this test never dlopens the plugins, so each include maps
+// the export to a plain uniquely-named function; Initialize is the entry
+// point the fixture actually drives. Their support classes are
+// pre-included at GLOBAL scope so the plugin code binds to the SAME
+// types the separately compiled support TUs define (tests/CMakeLists.txt
+// adds those TUs to this target).
+// ============================================================================
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <vector>
+
+#include <spdlog/spdlog.h>
+
+// Guard-set at GLOBAL scope BEFORE the plugin includes below (their
+// in-namespace include of this header must be a no-op, or the header's
+// real EXPORT_PLUGIN would clobber the test override mid-include).
+#include "singleton/PluginRegistration.hpp"
+#include "archive/S3Client.hpp"
+#include "archive/StreamingWorker.hpp"
+#include "tunnel/BinaryDiscovery.hpp"
+#include "tunnel/CloudflareClient.hpp"
+#include "tunnel/SubprocessManager.hpp"
+
+#undef EXPORT_PLUGIN
+#define EXPORT_PLUGIN(ClassName) \
+    IPlugin* TestCreate_##ClassName() { return new ClassName(); }
+namespace archive_plugin_test
+{
+#include "archive/archive_plugin.cpp"
+} // namespace archive_plugin_test
+
+namespace tunnel_plugin_test
+{
+#include "tunnel/tunnel_plugin.cpp"
+} // namespace tunnel_plugin_test
+#undef EXPORT_PLUGIN
+
+/// The plugin classes, for the fixture's registration helper.
+using ArchivePlugin = archive_plugin_test::ArchivePlugin;
+using TunnelPlugin = tunnel_plugin_test::TunnelPlugin;
 
 // ============================================================================
 // Stub handler — mimics auto-generated at priority 100
@@ -70,6 +134,10 @@ protected:
     CServiceLocator m_locator;
     fs::path m_tempPath;
     RequestContext m_ctx;
+    /// D-03/Pitfall 4: the seed path is mode-gated; the pre-existing cases
+    /// depend on the dev/test fixtures. Test mode is registered beside the
+    /// test JwtSecret so mode-gating skips nothing for them.
+    DeploymentMode m_testMode{DeploymentMode::Test};
 
     static inline const std::string kTestSecret = "test-secret-key-for-jwt-signing-32bytes!";
     static constexpr const char* kTestEmail = "admin@test.com";
@@ -95,6 +163,10 @@ protected:
         m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
         m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
         m_locator.RegisterService(Fnv1a("JwtSecret"), const_cast<std::string*>(&kTestSecret));
+        // Pitfall 4: Test mode beside the test JwtSecret — without this the
+        // mode-gated seed path defaults to Production and every seed-dependent
+        // pre-existing case fails.
+        m_locator.RegisterService(Fnv1a("DeploymentMode"), &m_testMode);
 
         // Default caller: the tenant-default admin (wildcard permission).
         // Negative security tests override these to model narrower callers.
@@ -156,8 +228,12 @@ protected:
         ASSERT_TRUE(userKey.has_value());
         ASSERT_TRUE(m_engine->Put(userKey.value(), userJson.dump()));
 
-        std::string emailKey = "identity/users_by_email/" + email;
-        ASSERT_TRUE(m_engine->Put(emailKey, userId));
+        // A-20: the login index through the SAME normalized key the
+        // production writers and login use (KeyBuilder::StripHyphens) —
+        // a verbatim seed key diverges for any hyphenated email.
+        auto emailKey = KeyBuilder::Build("identity", "users_by_email", email);
+        ASSERT_TRUE(emailKey.has_value());
+        ASSERT_TRUE(m_engine->Put(emailKey.value(), userId));
     }
 
     /// Puts a minimal user record WITHOUT hashing — for pagination tests
@@ -190,6 +266,185 @@ protected:
         ASSERT_TRUE(m_engine->Put(key.value(), rawValue));
     }
 
+    /// Overwrite one field of a stored user row (the record-mutation
+    /// pattern) — how the status-enforcement cases seed the account status
+    /// DIRECTLY (D-05 item 10: enforcement only, no status writer ships).
+    void OverwriteUserField(const std::string& userId, const std::string& field,
+                            const json& value)
+    {
+        auto key = KeyBuilder::Build("identity", "users", userId);
+        ASSERT_TRUE(key.has_value());
+        std::string stored;
+        ASSERT_TRUE(m_engine->Get(key.value(), stored));
+        json user = json::parse(stored);
+        if (value.is_null())
+        {
+            user.erase(field);
+        }
+        else
+        {
+            user[field] = value;
+        }
+        ASSERT_TRUE(m_engine->Put(key.value(), user.dump()));
+    }
+
+    /// Put a contract-complete LIVE role row (B-J(c)): the resolvable shape
+    /// the live permission resolution reads — identity/roles/<roleId> with
+    /// a permissions array. Since 23.2-04 the id-less embedded snapshots
+    /// reconcile to EMPTY permissions, so every positive grant fixture
+    /// seeds resolvable live role rows.
+    void PutLiveRole(const std::string& roleId,
+                     const std::vector<std::string>& permissions)
+    {
+        json role;
+        role["id"]              = roleId;
+        role["name"]            = "role-" + roleId;
+        role["permissions"]     = permissions;
+        role["tenant_id"]       = "default";
+        role["organization_id"] = "default";
+        role["created_at"]      = "2026-01-01T00:00:00Z";
+        role["updated_at"]      = "2026-01-01T00:00:00Z";
+        role["scope"]           = "tenant";
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), role.dump()));
+    }
+
+    /// Seed a login-able user whose grants resolve from LIVE role rows
+    /// (B-J(c): role_ids + real role records — the resolvable shape). One
+    /// live role row is stored per (id, permissions) pair; the user doc
+    /// carries the authoritative role_ids list plus the embedded display
+    /// copies (the DefaultAdminRoles shape).
+    void SeedUserWithLiveRoles(
+        const std::string& email,
+        const std::string& password,
+        const std::string& userId,
+        const std::vector<std::pair<std::string, std::vector<std::string>>>& roleSpecs)
+    {
+        json roles   = json::array();
+        json roleIds = json::array();
+        for (const auto& [roleId, permissions] : roleSpecs)
+        {
+            PutLiveRole(roleId, permissions);
+            json embedded;
+            embedded["id"]          = roleId;
+            embedded["name"]        = "role-" + roleId;
+            embedded["permissions"] = permissions;
+            roles.push_back(embedded);
+            roleIds.push_back(roleId);
+        }
+        SeedUser(email, password, userId, roles);
+        auto userKey = KeyBuilder::Build("identity", "users", userId);
+        ASSERT_TRUE(userKey.has_value());
+        std::string stored;
+        ASSERT_TRUE(m_engine->Get(userKey.value(), stored));
+        json user  = json::parse(stored);
+        user["role_ids"] = roleIds;
+        ASSERT_TRUE(m_engine->Put(userKey.value(), user.dump()));
+    }
+
+    /// The caller context the middleware would build from an access token:
+    /// userId + sessionId (plus every claim ValidateJwtToken extracts).
+    /// PutLiveRole with an explicit scope and organization (23.2-05): the
+    /// assignment gate reads the LIVE record's scope, so the gate fixtures
+    /// must pin scope/organization per case instead of relying on the
+    /// default "tenant"/"default" stamp.
+    void PutLiveRoleScoped(const std::string& roleId,
+                           const std::vector<std::string>& permissions,
+                           const std::string& scope,
+                           const std::string& organizationId)
+    {
+        json role;
+        role["id"]              = roleId;
+        role["name"]            = "role-" + roleId;
+        role["permissions"]     = permissions;
+        role["tenant_id"]       = "default";
+        role["organization_id"] = organizationId;
+        role["created_at"]      = "2026-01-01T00:00:00Z";
+        role["updated_at"]      = "2026-01-01T00:00:00Z";
+        role["scope"]           = scope;
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), role.dump()));
+    }
+
+    /// Seed a CALLER user record plus its live role row and point m_ctx at
+    /// it (23.2-05): the assignment gate resolves the caller's OWN live
+    /// roles for provenance (B-G), so positive-control callers must be
+    /// establishable. The test still sets m_ctx.permissions itself (the
+    /// route grants plus every delegated permission — the ceiling reads
+    /// the flattened claim, the provenance reads these live rows).
+    void SeedCaller(const std::string& callerId,
+                    const std::string& organizationId,
+                    const std::string& callerRoleId,
+                    const std::vector<std::string>& callerPermissions,
+                    const std::string& callerScope)
+    {
+        PutLiveRoleScoped(callerRoleId, callerPermissions, callerScope, organizationId);
+        json user;
+        user["id"]              = callerId;
+        user["email"]           = callerId + "@caller.test";
+        user["display_name"]    = callerId;
+        user["tenant_id"]       = "default";
+        user["organization_id"] = organizationId;
+        user["status"]          = "active";
+        json embedded;
+        embedded["id"]          = callerRoleId;
+        embedded["name"]        = "role-" + callerRoleId;
+        embedded["permissions"] = callerPermissions;
+        user["roles"]           = json::array({embedded});
+        user["role_ids"]        = json::array({callerRoleId});
+        user["created_at"]      = "2026-01-01T00:00:00Z";
+        user["updated_at"]      = "2026-01-01T00:00:00Z";
+        auto key = KeyBuilder::Build("identity", "users", callerId);
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(m_engine->Put(key.value(), user.dump()));
+        m_ctx.userId         = callerId;
+        m_ctx.organizationId = organizationId;
+    }
+
+    /// 23.2-05 InfraGates: register BOTH infrastructure plugins on the
+    /// fixture's PluginManager through their real registration entry
+    /// points (Initialize) with the locator carrying the storage engine —
+    /// their admin routes then dispatch through m_pm.Route exactly as the
+    /// server dispatches them.
+    void InitInfrastructurePlugins()
+    {
+        auto archive = std::make_shared<ArchivePlugin>();
+        m_pm.RegisterPlugin(archive, archive_plugin_test::kArchivePluginPriority,
+            {"/api/v1/admin/archive/configure",
+             "/api/v1/admin/archive/status",
+             "/api/v1/admin/archive/pause",
+             "/api/v1/admin/archive/resume",
+             "/api/v1/admin/archive/test"});
+        ASSERT_TRUE(archive->Initialize(m_locator));
+
+        auto tunnel = std::make_shared<TunnelPlugin>();
+        m_pm.RegisterPlugin(tunnel, tunnel_plugin_test::kTunnelPluginPriority,
+            {"/api/v1/admin/tunnel/configure",
+             "/api/v1/admin/tunnel/status",
+             "/api/v1/admin/tunnel/start",
+             "/api/v1/admin/tunnel/stop",
+             "/api/v1/admin/tunnel/restart",
+             "/api/v1/admin/tunnel/logs",
+             "/api/v1/admin/tunnel/setup"});
+        ASSERT_TRUE(tunnel->Initialize(m_locator));
+    }
+
+    /// The normalized login-index key for an email (the A-20 one-home key
+    /// — the same representation production writers and login use).
+    static std::string TestEmailIndexKey(const std::string& email)
+    {
+        return KeyBuilder::Build("identity", "users_by_email", email).value();
+    }
+
+    RequestContext CtxFromAccessToken(const std::string& accessToken)
+    {
+        RequestContext ctx;
+        EXPECT_TRUE(ValidateJwtToken(accessToken, kTestSecret, ctx));
+        return ctx;
+    }
+
     /// Registers real auth handler at priority 200, overriding stub at 100
     void RegisterRealLogin()
     {
@@ -204,9 +459,11 @@ protected:
             std::string email = req["email"].get<std::string>();
             std::string password = req["password"].get<std::string>();
 
-            std::string emailKey = "identity/users_by_email/" + email;
+            // A-20: same normalized login-index key as the production
+            // writers (one home for the identity rule).
+            auto emailKey = KeyBuilder::Build("identity", "users_by_email", email);
             std::string userId;
-            if (!m_engine->Get(emailKey, userId))
+            if (!emailKey.has_value() || !m_engine->Get(emailKey.value(), userId))
             {
                 return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
             }
@@ -841,6 +1098,14 @@ TEST_F(AuthLoginTest, UsersList_MalformedRecordsSkippedNotFatal)
     // JSON record whose id key holds a number — storable today via the
     // generic update stub's body merge; WR-01: must not throw type_error.
     PutRawUserRecord("user-broken-id", R"({"id":123,"email":"x@y.z"})");
+    // JSON record whose tenant_id holds a number — G1-05: RowTenantId's
+    // value() throws type_error on it, so the tenant read must sit inside
+    // the per-record try; the row is skipped, not fatal for the list.
+    PutRawUserRecord("user-broken-tenant", R"({"id":"user-broken-tenant","tenant_id":123})");
+    // JSON record whose tenant_id holds a number — G1-05: RowTenantId's
+    // value() throws type_error on it, so the tenant read must sit inside
+    // the per-record try; the row is skipped, not fatal for the list.
+    PutRawUserRecord("user-broken-tenant", R"({"id":"user-broken-tenant","tenant_id":123})");
 
     m_ctx.queryString = "";
     auto resp = json::parse(m_pm.Route(m_ctx, "GET", "/api/v1/users", ""));
@@ -860,6 +1125,8 @@ TEST_F(AuthLoginTest, UsersList_MalformedRecordsSkippedNotFatal)
         if (id == "user-test-001") { found = true; }
         EXPECT_NE("user-broken-json", id);
         EXPECT_NE("user-broken-id", id);
+        EXPECT_NE("user-broken-tenant", id);
+        EXPECT_NE("user-broken-tenant", id);
     }
     EXPECT_TRUE(found) << "valid user must survive malformed neighbors: "
                        << resp.dump();
@@ -1348,13 +1615,13 @@ TEST_F(AuthLoginTest, UsersList_LegacyRoleName_StableIdAcrossReads)
 TEST_F(AuthLoginTest, RealHandler_Login_IncludesPermissionsFlattenedFromRoles)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("roles@test.com", kTestPassword, "user-roles-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read", "orders:write"})}},
-                 json{{"name", "inventory"},
-                      {"permissions", json::array({"orders:read", "inventory:read"})}},
-             }));
+    // B-J(c): the positive grant fixture seeds RESOLVABLE live role rows
+    // (role records + the authoritative role_ids list) — the id-less
+    // embedded snapshots reconcile to EMPTY permissions since 23.2-04.
+    SeedUserWithLiveRoles(
+        "roles@test.com", kTestPassword, "user-roles-001",
+        {{"posrole00000000000000000000000001", {"orders:read", "orders:write"}},
+         {"posrole00000000000000000000000002", {"orders:read", "inventory:read"}}});
 
     json body;
     body["email"] = "roles@test.com";
@@ -1364,7 +1631,8 @@ TEST_F(AuthLoginTest, RealHandler_Login_IncludesPermissionsFlattenedFromRoles)
     auto data = json::parse(response);
     ASSERT_FALSE(data.contains("error")) << response;
 
-    // Flattened in first-seen order with duplicates removed across roles.
+    // Flattened from the LIVE role rows in first-seen order with duplicates
+    // removed across roles.
     EXPECT_EQ(json::array({"orders:read", "orders:write", "inventory:read"}),
               data.at("permissions"))
         << response;
@@ -1429,11 +1697,10 @@ TEST_F(AuthLoginTest, RealHandler_Login_NumberEmail_ReturnsInvalidRequest)
 TEST_F(AuthLoginTest, RealHandler_Refresh_IncludesPermissionsAndNewToken)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("refresh@test.com", kTestPassword, "user-refresh-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read"})}},
-             }));
+    // B-J(c): resolvable live role row (role record + role_ids).
+    SeedUserWithLiveRoles(
+        "refresh@test.com", kTestPassword, "user-refresh-001",
+        {{"refreshrole0000000000000000000001", {"orders:read"}}});
 
     json loginBody;
     loginBody["email"] = "refresh@test.com";
@@ -1479,11 +1746,11 @@ TEST_F(AuthLoginTest, RealHandler_Refresh_IncludesPermissionsAndNewToken)
 TEST_F(AuthLoginTest, RealHandler_Refresh_AfterRoleRevocation_DropsPermissions)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("revoke@test.com", kTestPassword, "user-revoke-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read", "orders:write"})}},
-             }));
+    // B-J(c): resolvable live role row — the revocation below deletes the
+    // LIVE record, the shape a revoked/deleted role actually leaves behind.
+    SeedUserWithLiveRoles(
+        "revoke@test.com", kTestPassword, "user-revoke-001",
+        {{"revokerole000000000000000000000001", {"orders:read", "orders:write"}}});
 
     json loginBody;
     loginBody["email"] = "revoke@test.com";
@@ -1492,14 +1759,11 @@ TEST_F(AuthLoginTest, RealHandler_Refresh_AfterRoleRevocation_DropsPermissions)
     auto login = json::parse(loginResponse);
     ASSERT_FALSE(login.contains("error")) << loginResponse;
 
-    // Revoke every role in storage AFTER the token was minted.
-    auto userKey = KeyBuilder::Build("identity", "users", "user-revoke-001");
-    ASSERT_TRUE(userKey.has_value());
-    std::string stored;
-    ASSERT_TRUE(m_engine->Get(userKey.value(), stored));
-    json user = json::parse(stored);
-    user["roles"] = json::array();
-    ASSERT_TRUE(m_engine->Put(userKey.value(), user.dump()));
+    // Revoke the role AFTER the token was minted: delete the live role
+    // record — a missing (revoked/deleted) role contributes nothing.
+    auto roleKey = KeyBuilder::Build("identity", "roles", "revokerole000000000000000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(roleKey.value()));
 
     json refreshBody;
     refreshBody["refresh_token"] = login.at("refresh_token").get<std::string>();
@@ -1611,25 +1875,34 @@ TEST_F(AuthLoginTest, RealHandler_Login_IssuesRefreshToken)
     EXPECT_TRUE(loginRole.contains("id")) << loginRole.dump();
     EXPECT_TRUE(loginRole.contains("scope")) << loginRole.dump();
 
-    // The engine holds the latest-wins record and it carries exactly the
-    // credential that was returned.
+    // The engine holds the latest-wins session record. 23.2-03 record-shape
+    // migration (B-J(b), retire-with-mapping discipline): the OLD assertion
+    //     EXPECT_EQ(issued, record.at("token").get<std::string>());
+    // read the pre-upgrade plaintext record shape; the record now stores the
+    // SHA-256 DIGEST of the issued credential plus the session_id (never the
+    // credential itself — A-08/WR-10), so the same coverage intent asserts
+    // refresh_digest == Sha256Hex(issued) here. Coverage is unchanged — the
+    // stored record still pins exactly the credential that was returned.
     auto recordKey = KeyBuilder::Build("identity", "refresh_tokens", "user-rotate-001");
     ASSERT_TRUE(recordKey.has_value());
     std::string recordStr;
     ASSERT_TRUE(m_engine->Get(recordKey.value(), recordStr));
     json record = json::parse(recordStr);
-    EXPECT_EQ(issued, record.at("token").get<std::string>())
-        << "the stored latest-wins record must equal the issued credential";
+    EXPECT_EQ(Sha256Hex(issued), record.at("refresh_digest").get<std::string>())
+        << "the stored latest-wins record must carry the digest of the issued credential";
+    EXPECT_FALSE(record.contains("token"))
+        << "the plaintext credential must never be stored (A-08/WR-10)";
+    EXPECT_FALSE(record.at("session_id").get<std::string>().empty())
+        << "the session record must carry its session_id (D-15)";
 }
 
 TEST_F(AuthLoginTest, RealHandler_Refresh_RotatesLatestWins)
 {
     init_identity_overrides(&m_pm, m_locator);
-    SeedUser("rot2@test.com", kTestPassword, "user-rot2-001",
-             json::array({
-                 json{{"name", "pos"},
-                      {"permissions", json::array({"orders:read"})}},
-             }));
+    // B-J(c): resolvable live role row (role record + role_ids).
+    SeedUserWithLiveRoles(
+        "rot2@test.com", kTestPassword, "user-rot2-001",
+        {{"rotrole00000000000000000000000001", {"orders:read"}}});
 
     json loginBody;
     loginBody["email"] = "rot2@test.com";
@@ -2035,4 +2308,2360 @@ TEST_F(AuthLoginTest, UsersUpdate_MaliciousRoleId_KeepsEnvelopeValid)
     EXPECT_EQ(genius::os::HttpStatusForBody(response),
               boost::beast::http::status::ok)
         << "the injected second code must not re-status the response 401";
+}
+
+// ============================================================================
+// D-03 — deployment mode, seed gating, secure production bootstrap
+// ============================================================================
+//
+// P-12a: the AuthLoginTest SetUp seeds a user BEFORE the fixture body runs,
+// so "production seeds nothing" assertions against its engine never see an
+// empty users prefix. The deployment-mode/bootstrap cases below run against
+// genuinely empty storage: EmptyDbAuthTest holds ONLY engine + locator +
+// PluginManager — no user seeding, no pre-populated rows; each test registers
+// the mode it exercises.
+
+/// Test-local engine decorator (B-C iii): forwards every call to the wrapped
+/// engine and can inject one-shot failures — a read (Get or TryGet: both map
+/// to the ReadResult triage the session machinery consumes), a Put, a
+/// Delete, or a WriteBatch. Records whether a WriteBatch was ATTEMPTED so a
+/// test can prove the bootstrap reached the batch and failed there rather
+/// than being skipped. Every flag is ONE-SHOT: the next matching call fails
+/// once, then the flag clears itself.
+class FailingEngine : public IStorageEngine
+{
+public:
+    explicit FailingEngine(IStorageEngine& wrapped)
+        : m_wrapped(wrapped)
+    {
+    }
+
+    bool m_failNextWriteBatch = false;  ///< Arm the next WriteBatch to fail
+    bool m_writeBatchAttempted = false; ///< Set when WriteBatch is reached
+    bool m_failNextGet = false;         ///< Arm the next read (Get or TryGet) to fail
+    bool m_failNextPut = false;         ///< Arm the next Put to fail
+    bool m_failNextDelete = false;      ///< Arm the next Delete to fail
+
+    bool Put(const std::string& key, const std::string& value) noexcept override
+    {
+        if (m_failNextPut)
+        {
+            m_failNextPut = false;
+            return false;
+        }
+        return m_wrapped.Put(key, value);
+    }
+
+    bool Get(const std::string& key, std::string& value_out) noexcept override
+    {
+        if (m_failNextGet)
+        {
+            m_failNextGet = false;
+            value_out.clear();
+            return false;
+        }
+        return m_wrapped.Get(key, value_out);
+    }
+
+    ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override
+    {
+        if (m_failNextGet)
+        {
+            m_failNextGet = false;
+            value_out.clear();
+            return ReadResult::Error;
+        }
+        return m_wrapped.TryGet(key, value_out);
+    }
+
+    bool Delete(const std::string& key) noexcept override
+    {
+        if (m_failNextDelete)
+        {
+            m_failNextDelete = false;
+            return false;
+        }
+        return m_wrapped.Delete(key);
+    }
+
+    std::vector<std::pair<std::string, std::string>>
+        Scan(const std::string& prefix) noexcept override
+    {
+        return m_wrapped.Scan(prefix);
+    }
+
+    bool WriteBatch(
+        const std::vector<std::pair<std::string, std::string>>& puts,
+        const std::vector<std::string>& deletes) noexcept override
+    {
+        m_writeBatchAttempted = true;
+        if (m_failNextWriteBatch)
+        {
+            m_failNextWriteBatch = false;
+            return false;
+        }
+        return m_wrapped.WriteBatch(puts, deletes);
+    }
+
+    void RegisterChangeCallback(ChangeCallback callback) noexcept override
+    {
+        m_wrapped.RegisterChangeCallback(std::move(callback));
+    }
+
+private:
+    IStorageEngine& m_wrapped;
+};
+
+class EmptyDbAuthTest : public ::testing::Test
+{
+protected:
+    std::unique_ptr<RocksDBEngine> m_engine;
+    PluginManager m_pm;
+    CServiceLocator m_locator;
+    fs::path m_tempPath;
+    RequestContext m_ctx;
+    /// The mode this test exercises — a fixture member so the registered
+    /// pointer outlives the locator call.
+    DeploymentMode m_mode{DeploymentMode::Test};
+    /// Bootstrap credential values the main()-shaped handoff registers —
+    /// the same locator names the server entry point uses (B-C i).
+    std::string m_bootstrapEmail;
+    std::string m_bootstrapPassword;
+
+    /// Test JWT secret — an instance member (registered by pointer), so no
+    /// static-storage std::string initialization can throw.
+    std::string m_testSecret = "test-secret-key-for-jwt-signing-32bytes!";
+    /// Fixture bootstrap credentials (test data, never a real secret).
+    static constexpr const char* kBootstrapEmail    = "bootstrap.admin@test.local";
+    static constexpr const char* kBootstrapPassword = "bootstrap-password-32-chars-test!!";
+    /// Mirrors the handlers' kAdminRoleId (deterministic canonical role id).
+    static constexpr const char* kAdminRoleIdSeed =
+        "adminrole00000000000000000000001";
+
+    void SetUp() override
+    {
+        auto base = fs::current_path();
+        auto timestamp = std::chrono::steady_clock::now()
+            .time_since_epoch().count();
+        m_tempPath = base / ("test_auth_login_empty_" + std::to_string(timestamp));
+        fs::create_directories(m_tempPath);
+
+        auto result = RocksDBEngine::Create(m_tempPath.string());
+        ASSERT_TRUE(result.has_value()) << "Failed to create engine: "
+                                         << result.error().message();
+        m_engine = std::move(result.value());
+
+        m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
+        m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
+        m_locator.RegisterService(Fnv1a("JwtSecret"), &m_testSecret);
+
+        m_ctx.tenantId = "default";
+        m_ctx.permissions = {"*:*"};
+    }
+
+    void TearDown() override
+    {
+        // P-12b: restore environment state on every exit path (ASSERT
+        // failures return mid-body); clearing an unset variable is a no-op.
+        genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL");
+        genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD");
+        m_engine.reset();
+        fs::remove_all(m_tempPath);
+    }
+
+    /// Register the deployment mode this test exercises (the locator allows
+    /// re-registration — the fixture member's address is stable).
+    void RegisterMode(DeploymentMode mode)
+    {
+        m_mode = mode;
+        m_locator.RegisterService(Fnv1a("DeploymentMode"), &m_mode);
+    }
+
+    /// The main()-shaped credential handoff, exactly as production performs
+    /// it (B-C i): getenv-read -> locator-register -> os::ClearEnvVar — all
+    /// before init_identity_overrides. P-12b: environment access goes
+    /// through the os:: seam, never raw setenv/unsetenv.
+    void PerformAdminBootstrapHandoff()
+    {
+        const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+        const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+        m_bootstrapEmail = (email != nullptr) ? email : "";
+        m_bootstrapPassword = (password != nullptr) ? password : "";
+        m_locator.RegisterService(Fnv1a("AdminBootstrapEmail"), &m_bootstrapEmail);
+        m_locator.RegisterService(Fnv1a("AdminBootstrapPassword"), &m_bootstrapPassword);
+        ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL"));
+        ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD"));
+    }
+
+    /// The bootstrap completion marker's storage key (the handlers write
+    /// identity/bootstrap/completed atomically with the account — P-05).
+    static std::string BootstrapMarkerKey()
+    {
+        return KeyBuilder::Build("identity", "bootstrap", "completed").value();
+    }
+};
+
+/// Parse contract: missing (nullptr) and empty BOTH mean Production
+/// (fail-safe default); exact lowercase strings map to their modes;
+/// anything else — including wrong casing — is invalid (nullopt), never a
+/// guess from build type, hostname, address or platform.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_InvalidModeValueRejected)
+{
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode(nullptr));
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode(""));
+    EXPECT_EQ(DeploymentMode::Test, ParseDeploymentMode("test"));
+    EXPECT_EQ(DeploymentMode::Development, ParseDeploymentMode("development"));
+    EXPECT_EQ(DeploymentMode::Production, ParseDeploymentMode("production"));
+    EXPECT_FALSE(ParseDeploymentMode("staging").has_value());
+    EXPECT_FALSE(ParseDeploymentMode("PRODUCTION").has_value())
+        << "exact lowercase only — casing must not be forgiven";
+}
+
+/// A fresh database in production mode seeds NOTHING: no admin fixture, no
+/// PIN fixture, no role row — and no bootstrap marker (D-03/A-01).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker))
+        << "nothing at all may be written in production mode";
+}
+
+/// The mode gate gates BOTH directions: Test mode authorization runs the
+/// same admin and PIN fixtures the production-mode case proves absent.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_TestModeSeedsRun)
+{
+    RegisterMode(DeploymentMode::Test);
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto adminKey = KeyBuilder::Build("identity", "users",
+                                      "admin-00000000000000000000000000000001");
+    ASSERT_TRUE(adminKey.has_value());
+    std::string adminRow;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(adminKey.value(), adminRow))
+        << "test mode must seed the admin fixture";
+
+    auto pinIndexKey = KeyBuilder::Build("identity", "users_by_email",
+                                         "pin_user_0000@touchpos.local");
+    ASSERT_TRUE(pinIndexKey.has_value());
+    std::string pinUserId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(pinIndexKey.value(), pinUserId));
+    auto pinKey = KeyBuilder::Build("identity", "users", pinUserId);
+    ASSERT_TRUE(pinKey.has_value());
+    std::string pinRow;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(pinKey.value(), pinRow))
+        << "test mode must seed the touch-pos PIN fixture";
+}
+
+/// Deleting a dev fixture and restarting in production mode does not
+/// recreate it — the roma.gnus.ai recreate-on-restart defect (A-01's
+/// second half).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_RestartDoesNotRecreateDeletedSeedInProduction)
+{
+    RegisterMode(DeploymentMode::Test);
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto pinIndexKey = KeyBuilder::Build("identity", "users_by_email",
+                                         "pin_user_0000@touchpos.local");
+    ASSERT_TRUE(pinIndexKey.has_value());
+    std::string pinUserId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(pinIndexKey.value(), pinUserId));
+    auto pinKey = KeyBuilder::Build("identity", "users", pinUserId);
+    ASSERT_TRUE(pinKey.has_value());
+
+    // Remove the fixture the way an operator removes an account: user row +
+    // email index via the engine.
+    ASSERT_TRUE(m_engine->Delete(pinKey.value()));
+    ASSERT_TRUE(m_engine->Delete(pinIndexKey.value()));
+
+    // Restart in production mode.
+    RegisterMode(DeploymentMode::Production);
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string resurrected;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(pinIndexKey.value(), resurrected))
+        << "production mode must never recreate a deleted dev fixture";
+    for (const auto& entry : m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")))
+    {
+        const json row = json::parse(entry.second);
+        EXPECT_NE("pin_user_0000@touchpos.local", row.value("email", std::string()))
+            << "the deleted PIN user row must stay deleted in production";
+    }
+}
+
+/// The production bootstrap writes account + email index + canonical role
+/// row + completion marker atomically; the fresh administrator actually
+/// authenticates through the live login path (P-02); re-running with the
+/// same env is idempotent (P-05).
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapCreatesAdminRoleAndMarkerAtomically)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The email index resolves the account...
+    auto emailKey = KeyBuilder::Build("identity", "users_by_email", kBootstrapEmail);
+    ASSERT_TRUE(emailKey.has_value());
+    std::string adminId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(emailKey.value(), adminId));
+
+    // ...whose row stores a password HASH (never the plaintext) plus the
+    // wildcard role assignment.
+    auto userKey = KeyBuilder::Build("identity", "users", adminId);
+    ASSERT_TRUE(userKey.has_value());
+    std::string userRow;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(userKey.value(), userRow));
+    const json user = json::parse(userRow);
+    ASSERT_TRUE(user.contains("password_hash"));
+    ASSERT_TRUE(user.contains("password_salt"));
+    EXPECT_NE(kBootstrapPassword, user.value("password_hash", std::string()))
+        << "the bootstrap password must never be stored in plaintext";
+    ASSERT_TRUE(user.at("roles").is_array());
+    ASSERT_FALSE(user.at("roles").empty());
+    EXPECT_EQ("*:*",
+              user.at("roles").at(0).at("permissions").at(0).get<std::string>());
+
+    // P-02: the bootstrap wrote the AUTHORITATIVE canonical role row
+    // (production skips the dev/test role seed) — without it the fresh
+    // admin could never resolve live permissions.
+    auto roleKey = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    ASSERT_TRUE(roleKey.has_value());
+    std::string roleRow;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(roleKey.value(), roleRow));
+    const json role = json::parse(roleRow);
+    EXPECT_EQ(kAdminRoleIdSeed, role.value("id", std::string()));
+
+    // P-05: the completion marker exists.
+    std::string marker;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), marker));
+
+    // P-02: the fresh administrator actually authenticates through the live
+    // login path with the wildcard permission.
+    json loginBody;
+    loginBody["email"] = kBootstrapEmail;
+    loginBody["password"] = kBootstrapPassword;
+    const auto login = json::parse(
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", loginBody.dump()));
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    EXPECT_FALSE(login.at("access_token").get<std::string>().empty());
+    bool hasWildcard = false;
+    for (const auto& permission : login.at("permissions"))
+    {
+        if (permission.get<std::string>() == "*:*")
+        {
+            hasWildcard = true;
+        }
+    }
+    EXPECT_TRUE(hasWildcard) << "the bootstrapped admin must carry *:*";
+
+    // Idempotent: re-supply the same env (the handoff cleared it — B-C iv)
+    // and init again; exactly ONE user with that email, one role row, and
+    // the marker is still present.
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    unsigned int usersWithEmail = 0;
+    for (const auto& entry : m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")))
+    {
+        const json row = json::parse(entry.second);
+        if (row.value("email", std::string()) == kBootstrapEmail)
+        {
+            ++usersWithEmail;
+        }
+    }
+    EXPECT_EQ(1u, usersWithEmail) << "the bootstrap must be idempotent";
+    EXPECT_EQ(1u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    std::string markerStill;
+    EXPECT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), markerStill));
+}
+
+/// The marker — not email absence — is the completion gate (P-05's headline
+/// case): deleting the bootstrapped administrator and restarting with the
+/// credentials explicitly re-supplied does NOT recreate it.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapMarkerPreventsRecreationAfterDeletion)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto emailKey = KeyBuilder::Build("identity", "users_by_email", kBootstrapEmail);
+    ASSERT_TRUE(emailKey.has_value());
+    std::string adminId;
+    ASSERT_EQ(ReadResult::Found, m_engine->TryGet(emailKey.value(), adminId));
+
+    // The runbook's account removal: user row + email index via the engine.
+    auto userKey = KeyBuilder::Build("identity", "users", adminId);
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+    ASSERT_TRUE(m_engine->Delete(emailKey.value()));
+
+    // RE-SUPPLY the inputs EXPLICITLY (B-C iv: the handoff cleared them
+    // after the first read — a test that does not re-supply passes
+    // vacuously).
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The deleted administrator was NOT recreated.
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty())
+        << "the marker must prevent recreation of the deleted administrator";
+    std::string indexResurrected;
+    EXPECT_EQ(ReadResult::NotFound,
+              m_engine->TryGet(emailKey.value(), indexResurrected));
+}
+
+/// Production with no bootstrap credentials creates nothing at all — the
+/// handoff registers the (empty) services exactly as the entry point does.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapWithoutEnvCreatesNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL"));
+    ASSERT_TRUE(genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD"));
+    PerformAdminBootstrapHandoff();
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker));
+}
+
+/// The handoff closes the inheritance path (P-05/T-23.2-02-08): after the
+/// main()-shaped sequence, BOTH env vars are gone — not just the password
+/// (B-C iv). The probe values are never printed.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_EnvSecretClearedAfterBootstrap)
+{
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", "probe-email@test.local"));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", "probe-value"));
+
+    // The main()-shaped handoff EXACTLY as production performs it:
+    // getenv-read -> locator-register -> os::ClearEnvVar.
+    PerformAdminBootstrapHandoff();
+
+    const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+    const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+    EXPECT_TRUE(email == nullptr || email[0] == '\0')
+        << "the bootstrap email must be consumed and cleared";
+    EXPECT_TRUE(password == nullptr || password[0] == '\0')
+        << "the bootstrap password must be consumed and cleared";
+}
+
+/// A failed bootstrap transaction is all-or-nothing (B-C iii): with the
+/// WriteBatch armed to fail, the bootstrap REACHES the batch (attempt
+/// recorded), nothing is written — user row, email index, canonical role
+/// row and completion marker are ALL absent — and the bootstrap is not
+/// marked complete.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapFailedBatchWritesNothing)
+{
+    RegisterMode(DeploymentMode::Production);
+    // The PRODUCTION HANDOFF FIRST so the locator carries the credentials
+    // exactly as the live server would.
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_EMAIL", kBootstrapEmail));
+    ASSERT_TRUE(genius::os::SetEnvVar("GENIUS_ADMIN_PASSWORD", kBootstrapPassword));
+    PerformAdminBootstrapHandoff();
+
+    // Wrap the engine: every call forwards to RocksDB; the next WriteBatch
+    // fails and the attempt is recorded.
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    failingEngine.m_failNextWriteBatch = true;
+
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The bootstrap REACHED the batch and failed there — not skipped.
+    EXPECT_TRUE(failingEngine.m_writeBatchAttempted)
+        << "the bootstrap must have attempted its transaction";
+
+    // All four keys stay absent — the failed batch wrote nothing.
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
+    EXPECT_TRUE(failingEngine.Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    std::string marker;
+    EXPECT_EQ(ReadResult::NotFound, failingEngine.TryGet(BootstrapMarkerKey(), marker))
+        << "a failed bootstrap must not be marked complete";
+}
+
+// ============================================================================
+// Session-revocation contract (23.2-03, D-02/D-15): the ONE serialized
+// session-mutation mechanism — sid mint/preserve/revoke, digest records,
+// single-use rotation, real logout, batch admin revocation — plus the D-02
+// atomicity correction (storage failure is never success; a superseded
+// logout cannot touch its successor) and the P-03/P-04/P-11 read-triage and
+// commit-recheck cases. Every case is a synchronous m_pm.Route dispatch on
+// the fresh RocksDB fixture — zero timed waits.
+// ============================================================================
+
+/// The session-record key for a user (the SessionStore-owned key), for
+/// direct engine probes in the revocation contract tests.
+static std::string SessionRecordKeyFor(const std::string& userId)
+{
+    return KeyBuilder::Build("identity", "refresh_tokens", userId).value();
+}
+
+/// Route a login through the REAL handler and return the parsed response.
+static json LoginViaRoute(PluginManager&        pm,
+                          const RequestContext& ctx,
+                          const std::string&     email,
+                          const std::string&     password)
+{
+    json body;
+    body["email"]    = email;
+    body["password"] = password;
+    return json::parse(pm.Route(ctx, "POST", "/api/v1/auth/login", body.dump()));
+}
+
+/// Route a refresh through the REAL handler and return the parsed response.
+static json RefreshViaRoute(PluginManager& pm, const RequestContext& ctx, const std::string& refreshToken)
+{
+    json body;
+    body["refresh_token"] = refreshToken;
+    return json::parse(pm.Route(ctx, "POST", "/api/v1/auth/refresh", body.dump()));
+}
+
+/// True when every char is a lowercase hex digit.
+static bool IsLowercaseHex(const std::string& value)
+{
+    for (const char c : value)
+    {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LoginMintsSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    ASSERT_TRUE(record.contains("session_id"));
+    const std::string sid = record.at("session_id").get<std::string>();
+    ASSERT_EQ(32u, sid.size()) << "the session id is 16 bytes hex-encoded (D-15)";
+    EXPECT_TRUE(IsLowercaseHex(sid)) << "the session id is lowercase hex: " << sid;
+
+    // Claim plumbing end to end: the access token carries the same sid.
+    RequestContext tokenCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(),
+                                 kTestSecret, tokenCtx));
+    EXPECT_EQ(sid, tokenCtx.sessionId);
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_SecondLoginRotatesSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto first = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const auto second = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump();
+
+    RequestContext firstCtx;
+    ASSERT_TRUE(ValidateJwtToken(first.at("access_token").get<std::string>(), kTestSecret, firstCtx));
+    RequestContext secondCtx;
+    ASSERT_TRUE(ValidateJwtToken(second.at("access_token").get<std::string>(), kTestSecret, secondCtx));
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+
+    EXPECT_NE(firstCtx.sessionId, secondCtx.sessionId)
+        << "each login mints a fresh session id (D-15)";
+    EXPECT_EQ(secondCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the record carries the SECOND login's session (latest-login-wins)";
+    EXPECT_NE(firstCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the first token's session is no longer the record's";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LogoutDeletesRecord)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // The caller ctx the middleware would build: userId + sid from the token.
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+
+    // CR-01: the record is GONE.
+    std::string leftover;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-test-001"), leftover))
+        << "logout must delete the session record";
+
+    // The pre-logout ctx no longer matches any record: the refresh credential
+    // is dead too.
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a logged-out session must not refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LogoutWithoutUserIdReturnsUnauthorized)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    RequestContext anonCtx; // no userId
+    auto resp = json::parse(m_pm.Route(anonCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("UNAUTHORIZED", resp.at("error").at("code").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_RefreshPreservesSessionId)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const std::string originalSid =
+        json::parse(recordStr).at("session_id").get<std::string>();
+
+    const auto refreshed =
+        RefreshViaRoute(m_pm, m_ctx, login.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(refreshed.contains("error")) << refreshed.dump();
+
+    std::string rotatedStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), rotatedStr));
+    const json rotated = json::parse(rotatedStr);
+    EXPECT_EQ(originalSid, rotated.at("session_id").get<std::string>())
+        << "rotation must PRESERVE the session — no self-eviction (D-15)";
+
+    RequestContext tokenCtx;
+    ASSERT_TRUE(ValidateJwtToken(refreshed.at("access_token").get<std::string>(),
+                                 kTestSecret, tokenCtx));
+    EXPECT_EQ(originalSid, tokenCtx.sessionId);
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_MissingRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // The record-mutation pattern (the established direct-engine way): remove
+    // the record, then prove the mechanism fails closed at its boundary.
+    ASSERT_TRUE(m_engine->Delete(SessionRecordKeyFor("user-test-001")));
+
+    json candidate;
+    candidate["session_id"]     = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    candidate["refresh_digest"] = Sha256Hex("candidate-credential");
+    candidate["updated_at"]     = "2026-01-01T00:00:00Z";
+    SessionStore store(*m_engine);
+    EXPECT_EQ(SessionMutationResult::NoMatch,
+              store.RotateIfDigestMatches("user-test-001", Sha256Hex(issuedRefresh), candidate))
+        << "rotation must fail closed on an absent record";
+
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a session with no record must not refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_PreUpgradeRecordWithoutSessionIdFailsRefresh)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // Hand-craft the pre-upgrade shape (plaintext token, no session_id, no
+    // refresh_digest) over the live record — the direct-engine mutation way.
+    json legacy;
+    legacy["token"]      = issuedRefresh;
+    legacy["updated_at"] = "2026-01-01T00:00:00Z";
+    ASSERT_TRUE(m_engine->Put(SessionRecordKeyFor("user-test-001"), legacy.dump()));
+
+    auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a pre-upgrade sessionless record must never refresh — reject-on-read "
+           "is revocation (A-08/A-15), one re-login";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_UserDeleteRevokesSession)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("victim-session@test.com", kTestPassword, "user-victim-session-001");
+
+    // Log in as the target — its session record is live.
+    const auto login = LoginViaRoute(m_pm, m_ctx, "victim-session@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    std::string present;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-victim-session-001"), present))
+        << "precondition: the target holds a live session record";
+
+    // Admin caller (the fixture default carries identity:users:write via *:*).
+    auto resp = json::parse(
+        m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-victim-session-001", ""));
+    ASSERT_FALSE(resp.contains("error")) << resp.dump();
+
+    std::string leftover;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-victim-session-001"), leftover))
+        << "users_delete must revoke the session in the same WriteBatch (D-15c)";
+}
+
+// ----------------------------------------------------------------------------
+// The owner's D-02 atomicity correction: storage failure is never success,
+// and a superseded session can never delete or restore its successor.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_LogoutStorageFailureReturnsStorageError)
+{
+    // Wrap FIRST so init binds the handlers' store to the decorator.
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    failingEngine.m_failNextDelete = true;
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("STORAGE_ERROR", resp.at("error").at("code").get<std::string>())
+        << "a failed Delete must never report the session revoked (D-02)";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_SupersededLogoutCannotDeleteSuccessor)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto first = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const auto second = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump();
+
+    RequestContext staleCtx;
+    ASSERT_TRUE(ValidateJwtToken(first.at("access_token").get<std::string>(), kTestSecret, staleCtx));
+
+    // A superseded logout answers success — but reveals nothing and TOUCHES
+    // nothing: the successor's record survives (the D-02 headline case).
+    auto resp = json::parse(m_pm.Route(staleCtx, "POST", "/api/v1/auth/logout", ""));
+    EXPECT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    RequestContext successorCtx;
+    ASSERT_TRUE(ValidateJwtToken(second.at("access_token").get<std::string>(), kTestSecret, successorCtx));
+    EXPECT_EQ(successorCtx.sessionId, record.at("session_id").get<std::string>())
+        << "the successor's session survived the superseded logout";
+    EXPECT_EQ(Sha256Hex(second.at("refresh_token").get<std::string>()),
+              record.at("refresh_digest").get<std::string>())
+        << "the successor's credential digest is untouched";
+
+    // ...and the successor's token still refreshes.
+    auto refreshed =
+        RefreshViaRoute(m_pm, m_ctx, second.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(refreshed.contains("error")) << refreshed.dump();
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_RotateStorageFailureLeavesRecordIntact)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), before));
+
+    failingEngine.m_failNextPut = true;
+    auto failed = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(failed.contains("error")) << failed.dump();
+    EXPECT_EQ("STORAGE_ERROR", failed.at("error").at("code").get<std::string>())
+        << "a failed rotation write is an error, never success (D-02)";
+
+    // The record is UNCHANGED — single-use did not consume the credential.
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), after));
+    EXPECT_EQ(json::parse(before), json::parse(after))
+        << "the failed rotation must leave session_id and refresh_digest intact";
+
+    // The old credential still works once the one-shot failure cleared.
+    auto retried = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_FALSE(retried.contains("error")) << retried.dump()
+        << "the previous digest must survive a failed rotation (P-04)";
+}
+
+// ----------------------------------------------------------------------------
+// Read-failure triage and the serialized commit (P-03/P-04/P-11): a read
+// failure is a STORAGE_ERROR never mistaken for absence, a failed mutation
+// never strands the client, rotation is single-use, and the login commit
+// revalidates the account inside the mutex.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_LogoutReadErrorReturnsStorageErrorNotSuccess)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    RequestContext logoutCtx;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
+
+    failingEngine.m_failNextGet = true;
+    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("STORAGE_ERROR", resp.at("error").at("code").get<std::string>())
+        << "logout never reports success on a failed read — the session may "
+           "still be live (P-03)";
+
+    // The failure flag was one-shot: a direct engine Get shows the record
+    // STILL PRESENT with its original digest.
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    EXPECT_EQ(Sha256Hex(issuedRefresh), record.at("refresh_digest").get<std::string>())
+        << "the failed read must not have mutated the session";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_RefreshSucceedsOnSecondAttemptAfterReadFailure)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    failingEngine.m_failNextGet = true;
+    auto failed = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(failed.contains("error")) << failed.dump();
+    EXPECT_EQ("STORAGE_ERROR", failed.at("error").at("code").get<std::string>())
+        << "a mutation-time read error is a storage error, never absence (P-03)";
+
+    // The previous digest is intact: the retry with the SAME credential
+    // succeeds (the P-04 no-strand contract)...
+    auto retried = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_FALSE(retried.contains("error")) << retried.dump()
+        << "a failed mutation never strands the client";
+
+    // ...and the returned credential works on the NEXT refresh.
+    auto next = RefreshViaRoute(m_pm, m_ctx, retried.at("refresh_token").get<std::string>());
+    ASSERT_FALSE(next.contains("error")) << next.dump()
+        << "the credential returned after the failed attempt must be live";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_ConcurrentRotationCommitsExactlyOneSuccessor)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+    const std::string presentedDigest = Sha256Hex(issuedRefresh);
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const std::string preservedSid =
+        json::parse(recordStr).at("session_id").get<std::string>();
+
+    // Deterministic interleaving at the owning-module boundary (synchronous):
+    // two immediate-succession rotations with the SAME presented digest but
+    // two different candidates — exactly ONE commits (single-use, A-13).
+    auto candidate = [&preservedSid](const std::string& seed)
+    {
+        json record;
+        record["session_id"]     = preservedSid;
+        record["refresh_digest"] = Sha256Hex(seed);
+        record["updated_at"]     = "2026-01-01T00:00:00Z";
+        return record;
+    };
+
+    SessionStore store(*m_engine);
+    const SessionMutationResult first =
+        store.RotateIfDigestMatches("user-test-001", presentedDigest, candidate("first-candidate"));
+    const SessionMutationResult second =
+        store.RotateIfDigestMatches("user-test-001", presentedDigest, candidate("second-candidate"));
+
+    EXPECT_EQ(SessionMutationResult::Success, first);
+    EXPECT_EQ(SessionMutationResult::NoMatch, second)
+        << "the second presentation of the same digest is dead — single-use";
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), after));
+    EXPECT_EQ(Sha256Hex("first-candidate"),
+              json::parse(after).at("refresh_digest").get<std::string>())
+        << "the stored digest is the SUCCESS candidate's";
+}
+
+TEST_F(AuthLoginTest, RealHandler_SessionRevocation_ReadFailure_LoginCommitFailsForDeletedUser)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The commit-time account revalidation (P-11), aimed DIRECTLY at the
+    // mechanism: routing a full login after deleting the user row never
+    // reaches the commit recheck (the handler's own credential lookup
+    // rejects first, so a Route-level case would pass vacuously). REMOVE
+    // the recheck inside ReplaceSession and this test MUST FAIL.
+    auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+
+    json candidate;
+    candidate["session_id"]     = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    candidate["refresh_digest"] = Sha256Hex("candidate-credential");
+    candidate["updated_at"]     = "2026-01-01T00:00:00Z";
+
+    SessionStore store(*m_engine);
+    EXPECT_EQ(SessionMutationResult::NoMatch, store.ReplaceSession("user-test-001", candidate))
+        << "the serialized commit must revalidate the account inside the mutex";
+
+    std::string written;
+    EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-test-001"), written))
+        << "no session row may be written for a deleted user";
+}
+
+// ----------------------------------------------------------------------------
+// Purpose claims (D-05): typ enforcement at the refresh boundary, and the
+// record stores a digest, never the credential.
+// ----------------------------------------------------------------------------
+
+TEST_F(AuthLoginTest, RealHandler_PurposeClaims_RefreshRejectsAccessTokenCredential)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Present the ACCESS token where only a refresh credential belongs —
+    // typ enforcement at the refresh boundary (A-07/IN-06).
+    auto denied = RefreshViaRoute(m_pm, m_ctx, login.at("access_token").get<std::string>());
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_PurposeClaims_RecordStoresDigestNotCredential)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+
+    EXPECT_EQ(std::string::npos, recordStr.find(issuedRefresh))
+        << "the plaintext credential must never appear in the record bytes (A-08)";
+    const json record = json::parse(recordStr);
+    const std::string digest = record.at("refresh_digest").get<std::string>();
+    EXPECT_EQ(64u, digest.size()) << "the digest is SHA-256 hex";
+    EXPECT_TRUE(IsLowercaseHex(digest)) << "the digest is lowercase hex: " << digest;
+}
+
+// ============================================================================
+// Account-status enforcement (23.2-04, A-04 / D-05 item 10) — the read-side
+// session check denies a non-active account at the NEXT authenticated
+// request, and the login/refresh boundaries deny it with the byte-identical
+// envelopes. Enforcement only: the status is seeded DIRECTLY via the engine
+// (no status-writer ships, per the owner directive).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserDeniedAtSessionCheck)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Seed the status directly (the record-mutation pattern).
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a disabled account must fail the next session check";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_ActiveUserPassesSessionCheck)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Explicit active seed — the guard against an over-broad deny.
+    OverwriteUserField("user-test-001", "status", "active");
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_TRUE(ValidateActiveSession(ctx, *m_engine))
+        << "an active account with a live session must pass";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_MissingStatusFieldFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Corrupt-row posture: status is spec-required and every writer emits
+    // it — a missing field is an anomaly, and the check fails closed.
+    OverwriteUserField("user-test-001", "status", nullptr);
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a user row without a status field must deny";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DeletedUserRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    ASSERT_TRUE(m_engine->Delete(userKey.value()));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a deleted account must fail the session check";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserCannotSignIn)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Seed the status directly, then sign in with the CORRECT credentials.
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(login.contains("error")) << login.dump();
+    // The byte-identical wrong-password envelope (plan 03's boundary gate):
+    // no account-status oracle in the body.
+    EXPECT_EQ("INVALID_CREDENTIALS", login.at("error").at("code").get<std::string>());
+    EXPECT_EQ("Invalid email or password",
+              login.at("error").at("message").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserCannotRefresh)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Login while active — the session record is live.
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // Then the account is disabled.
+    OverwriteUserField("user-test-001", "status", "disabled");
+
+    const auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a disabled account must not refresh";
+
+    // The denied refresh consumed/rotated NOTHING (the pre-mutation status
+    // gate): the stored digest still names the issued credential.
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    const json record = json::parse(recordStr);
+    EXPECT_EQ(Sha256Hex(issuedRefresh),
+              record.at("refresh_digest").get<std::string>())
+        << "the denied refresh must leave the session record untouched";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_AbsentSessionRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // The middleware deny path at the predicate level: logout/admin
+    // revocation deletes the record, and the next check must fail closed
+    // (plan 03's MissingRecordFailsClosed pins the SessionStore boundary;
+    // this pins the read side).
+    ASSERT_TRUE(m_engine->Delete(SessionRecordKeyFor("user-test-001")));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a session with no record must fail the check";
+}
+
+// ============================================================================
+// Live-permission resolution (23.2-04, A-05 / P-10) — revocation is
+// effective on the NEXT resolution with no re-login and no refresh; grants
+// are REPLACED from the live role records, never appended; corrupt role
+// rows fail closed; id-less legacy assignments reconcile to zero grants.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_RoleRevocationEffectiveWithoutNewLogin)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "revoke-live@test.com", kTestPassword, "user-revoke-live-001",
+        {{"revokeliverole000000000000000000001", {"orders:read", "orders:write"}}});
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "revoke-live@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Revoke ONE grant by editing the live role record AFTER minting.
+    PutLiveRole("revokeliverole000000000000000000001", {"orders:read"});
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_NE(std::find(out.begin(), out.end(), "orders:read"), out.end())
+        << "the surviving grant stands";
+    EXPECT_EQ(std::find(out.begin(), out.end(), "orders:write"), out.end())
+        << "the revoked grant is gone from the next resolution — no re-login, no refresh";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_CorruptRoleRecordFailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "corrupt-role@test.com", kTestPassword, "user-corrupt-role-001",
+        {{"corruptrole000000000000000000000001", {"orders:read"}}});
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "corrupt-role@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    auto roleKey =
+        KeyBuilder::Build("identity", "roles", "corruptrole000000000000000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Put(roleKey.value(), "this is not json {{{"));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_FALSE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out))
+        << "a corrupt role record must fail closed";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_EmptyRolesResolveTrue)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // kTestEmail is seeded with no roles and no role_ids.
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_TRUE(out.empty()) << "no roles means no grants";
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_StaleWildcardClaimYieldsEmptyWhenLiveGrantRemoved)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUserWithLiveRoles(
+        "wild@test.com", kTestPassword, "user-wild-001",
+        {{"wildrole00000000000000000000000001", {"*:*"}}});
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, "wild@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // The minted token's perms claim carries the wildcard...
+    RequestContext minted;
+    ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(),
+                                 kTestSecret, minted));
+    ASSERT_NE(std::find(minted.permissions.begin(), minted.permissions.end(), "*:*"),
+              minted.permissions.end());
+
+    // ...then the LIVE grant is removed while the token stays
+    // signature-valid (P-10's headline case).
+    PutLiveRole("wildrole00000000000000000000000001", {});
+
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(minted, *m_engine, out))
+        << "session validity is unaffected by the grant removal";
+    EXPECT_EQ(std::find(out.begin(), out.end(), "*:*"), out.end())
+        << "REPLACE semantics: the stale claim grant is gone from effective permissions";
+    EXPECT_TRUE(out.empty());
+}
+
+TEST_F(AuthLoginTest, RealHandler_LivePermissions_IdlessLegacyRolesResolveEmpty)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The PRE-UPGRADE shape: roles embedded with names+permissions, no id,
+    // no role_ids. Resolution is true with EMPTY permissions — the
+    // fail-closed legacy reconciliation (authenticated, zero effective
+    // grants; an admin must re-assign resolvable roles — never
+    // embedded-grant restoration).
+    SeedUser("legacy-idless@test.com", kTestPassword, "user-idless-001",
+             json::array({
+                 json{{"name", "pos"},
+                      {"permissions", json::array({"orders:read"})}},
+             }));
+
+    const auto login =
+        LoginViaRoute(m_pm, m_ctx, "legacy-idless@test.com", kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump()
+        << "the legacy account still authenticates";
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    std::vector<std::string> out;
+    EXPECT_TRUE(ValidateSessionAndResolvePermissions(ctx, *m_engine, out));
+    EXPECT_TRUE(out.empty())
+        << "id-less legacy assignments reconcile to zero effective permissions";
+}
+
+// ============================================================================
+// Containment (23.2-04, A-17/WR-13) — a corrupt stored record fails closed
+// per request WITHOUT crashing the dispatch boundary, and the next request
+// is still served.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptUserRecordDoesNotCrashServer)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-001");
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    // Corrupt the caller's stored row with a non-JSON payload.
+    PutRawUserRecord("user-test-001", "this is not json {{{");
+
+    // GET /api/v1/auth/me answers the contained error envelope — NOT a
+    // crash (the handler's contained parse; the dispatch catch is the belt
+    // at the boundary below the middleware).
+    const RequestContext meCtx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    const std::string me = m_pm.Route(meCtx, "GET", "/api/v1/auth/me", "");
+    const json meDoc = json::parse(me);
+    EXPECT_TRUE(meDoc.contains("error")) << me;
+
+    // The very next request is still served — one corrupt record cannot
+    // take the server down.
+    const auto second =
+        LoginViaRoute(m_pm, m_ctx, "second@test.com", kTestPassword);
+    ASSERT_FALSE(second.contains("error")) << second.dump()
+        << "the dispatch boundary must keep serving after a corrupt-record request";
+}
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptSessionRecordDeniedNotCrash)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+
+    ASSERT_TRUE(m_engine->Put(SessionRecordKeyFor("user-test-001"), "not json {{{"));
+
+    const RequestContext ctx =
+        CtxFromAccessToken(login.at("access_token").get<std::string>());
+    EXPECT_FALSE(ValidateActiveSession(ctx, *m_engine))
+        << "a corrupt session record must deny, never crash";
+}
+
+TEST_F(AuthLoginTest, RealHandler_Containment_CorruptCredentialRowDeniedNotCrash)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A type-violating password_hash (storable via the generic update stub's
+    // body merge): the credential parse fails closed (G1-01) — the shared
+    // INVALID_CREDENTIALS envelope, never a json::exception escaping the
+    // credential reader and terminating the process.
+    OverwriteUserField("user-test-001", "password_hash", 123);
+    const auto badHash = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badHash.contains("error")) << badHash.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badHash.at("error").at("code").get<std::string>());
+
+    // The iteration cases below need an otherwise-VALID hash row: against
+    // the corrupt hash above, the credential parse denies before any
+    // iteration bound is consulted. Re-seed the minted credential first.
+    SeedUser(kTestEmail, kTestPassword, "user-test-001");
+
+    // A FRACTIONAL count must be rejected as a type, before any numeric
+    // conversion (G1-01 residual): under truncating conversion
+    // <minted>.5 narrows to the minted count and the corrupt row still
+    // VERIFIES against the valid hash.
+    const json fractionalIterations =
+        static_cast<double>(HashPassword(kTestPassword).iterations) + 0.5;
+    OverwriteUserField("user-test-001", "password_iterations", fractionalIterations);
+    const auto badFraction = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badFraction.contains("error")) << badFraction.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badFraction.at("error").at("code").get<std::string>());
+
+    // An absurd iteration count is rejected by the sane bound (G1-01)
+    // instead of pinning the single thread inside PBKDF2 for hours — same
+    // denial envelope; without the bound this login would never return.
+    OverwriteUserField("user-test-001", "password_iterations", 2000000000);
+    const auto badIterations = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(badIterations.contains("error")) << badIterations.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS",
+              badIterations.at("error").at("code").get<std::string>());
+}
+
+// ============================================================================
+// 23.2-05 — AssignmentGate: the ONE role-assignment authority gate
+// (A-02/A-03, P-01). Every case dispatches through m_pm.Route against the
+// real handlers on fresh RocksDB; negative cases override m_ctx.permissions
+// to model narrow callers and prove the denial leaves the user record and
+// the email index byte-identical (B-G: no partial write).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_UsersWriteOnlyCannotSelfPromote)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Fixture setup as the wildcard admin: a stored role carrying a
+    // permission the narrow caller will NOT hold (A-02's escalation path).
+    json roleBody;
+    roleBody["name"]        = "powerful-role";
+    roleBody["permissions"] = json::array({"identity:roles:write"});
+    roleBody["scope"]       = "tenant";
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", roleBody.dump()));
+    ASSERT_FALSE(created.contains("error")) << created.dump();
+    const std::string powerfulRoleId = created.value("id", std::string());
+    ASSERT_FALSE(powerfulRoleId.empty()) << created.dump();
+
+    // The narrow caller: users-write ONLY.
+    m_ctx.permissions = {"identity:users:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey(kTestEmail);
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    json body;
+    body["role_ids"] = json::array({powerfulRoleId});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    // The denial left NO partial write: record and login index
+    // byte-identical to their pre-request snapshots.
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_CrossTenantRoleBindDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A role row of ANOTHER tenant, carrying exactly the permissions the
+    // caller holds — only the tenant-ownership rule can deny (P-01).
+    json foreignRole;
+    foreignRole["id"]              = "foreigntenantrole00000000000001";
+    foreignRole["name"]            = "foreign-role";
+    foreignRole["permissions"]      = json::array({"identity:users:write", "identity:roles:write"});
+    foreignRole["tenant_id"]       = "other-tenant";
+    foreignRole["organization_id"]  = "";
+    foreignRole["scope"]            = "tenant";
+    const auto roleKey = KeyBuilder::Build("identity", "roles", "foreigntenantrole00000000000001");
+    ASSERT_TRUE(roleKey.has_value());
+    ASSERT_TRUE(m_engine->Put(roleKey.value(), foreignRole.dump()));
+
+    m_ctx.permissions = {"identity:users:write", "identity:roles:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({"foreigntenantrole00000000000001"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "a denied foreign-tenant bind must not touch the user record";
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_EmptyOrganizationOnOrgScopedGrantDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // An organization-scoped role carrying an EMPTY organization id: the
+    // grant's organization provenance cannot be established (B-G's
+    // scope-validation rule — deny, never grant at an assumed org).
+    PutLiveRoleScoped("orgscope-noorg-role", {"identity:users:write"},
+                      "organization", "");
+
+    m_ctx.permissions = {"identity:users:write"};
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({"orgscope-noorg-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_WildcardCallerCanAssign)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Positive control (A-03: the seeded wildcard admin is unaffected): the
+    // same role shape the escalation case uses, assigned by the wildcard
+    // caller, succeeds.
+    json roleBody;
+    roleBody["name"]        = "wildcard-assignable";
+    roleBody["permissions"] = json::array({"identity:roles:write"});
+    roleBody["scope"]       = "tenant";
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", roleBody.dump()));
+    ASSERT_FALSE(created.contains("error")) << created.dump();
+    const std::string roleId = created.value("id", std::string());
+    ASSERT_FALSE(roleId.empty()) << created.dump();
+
+    json body;
+    body["role_ids"] = json::array({roleId});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    ASSERT_TRUE(data.at("roles").is_array()) << response;
+    ASSERT_FALSE(data.at("roles").empty()) << response;
+    EXPECT_EQ(roleId, data.at("roles").at(0).value("id", std::string())) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SameTenantDifferentOrganizationDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01 organization rule: a role of the SAME tenant but another
+    // organization, carrying only permissions the caller holds.
+    PutLiveRoleScoped("crossorg-role", {"identity:users:write"}, "tenant", "org-b");
+    m_ctx.permissions    = {"identity:users:write"};
+    m_ctx.organizationId = "org-a";
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey(kTestEmail);
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    json body;
+    body["role_ids"] = json::array({"crossorg-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_CrossTenantTargetKeepsNotFoundEnvelope)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The user row moves to another tenant, then the admin PATCHes it: the
+    // established cross-tenant contract answers NOT_FOUND — the gated path
+    // introduces no new cross-tenant oracle (B-G: never both envelopes).
+    OverwriteUserField("user-test-001", "tenant_id", "other-tenant");
+
+    const auto userKey = KeyBuilder::Build("identity", "users", "user-test-001");
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+
+    json body;
+    body["role_ids"] = json::array({kAdminRoleIdSeed});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("NOT_FOUND", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("Entity not found",
+              data.at("error").at("message").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter);
+}
+
+TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SecondClaimOnSameEmailRejected)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // S-05 pin (B-J d): the login index is the uniqueness constraint — a
+    // second create claiming the same email answers the EXISTING CONFLICT
+    // envelope, and the first account is untouched.
+    json firstBody;
+    firstBody["email"]        = "dup@test.com";
+    firstBody["display_name"] = "Dup One";
+    const auto first =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", firstBody.dump()));
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    const std::string firstId = first.value("id", std::string());
+    ASSERT_FALSE(firstId.empty()) << first.dump();
+
+    const auto userKey = KeyBuilder::Build("identity", "users", firstId);
+    ASSERT_TRUE(userKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordBefore));
+    const std::string indexKey = TestEmailIndexKey("dup@test.com");
+    std::string indexBefore;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexBefore));
+
+    const auto second =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", firstBody.dump()));
+    ASSERT_TRUE(second.contains("error")) << second.dump();
+    EXPECT_EQ("CONFLICT", second.at("error").at("code").get<std::string>()) << second.dump();
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "the first user record must be untouched by the rejected claim";
+    std::string indexAfter;
+    ASSERT_TRUE(m_engine->Get(indexKey, indexAfter));
+    EXPECT_EQ(indexBefore, indexAfter)
+        << "the login index must still resolve to the FIRST account";
+}
+
+// ============================================================================
+// 23.2-05 — RolesCeiling: the delegation ceiling over the roles writers
+// (A-03, P-01) — every grant is bounded by what the caller holds, the
+// POST-PATCH effective role is what is evaluated, and the canonical admin
+// role is spelling-proof.
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CeilingBlocksUnheldPermissionGrant)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A narrow role writer (roles:write only) submits roles_create whose
+    // permission array includes a permission it does NOT hold.
+    m_ctx.permissions = {"identity:roles:write"};
+
+    const auto scanBefore =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+
+    json body;
+    body["name"]        = "over-grant";
+    body["scope"]       = "tenant";
+    body["permissions"] = json::array({"identity:users:write"});
+    const std::string response = m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    // No role row was written (Pitfall 5: the ceiling denies the GRANT,
+    // not just the delta).
+    const auto scanAfter =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size())
+        << "a refused roles_create must not leave a role row behind";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CanonicalAdminRoleDeleteRejectedIncludingHyphenatedVariant)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A-03: the hyphenated spelling maps to the SAME storage key after
+    // KeyBuilder::StripHyphens — the normalized protection must reject it
+    // exactly like the raw form.
+    const std::string hyphenated = "adminrole-00000000-00000000-0000001";
+    ASSERT_EQ(kAdminRoleIdSeed, KeyBuilder::StripHyphens(hyphenated))
+        << "precondition: the variant normalizes to the canonical id";
+
+    const std::string rawUrl = std::string("/api/v1/roles/") + kAdminRoleIdSeed;
+    const auto rawResponse   = json::parse(m_pm.Route(m_ctx, "DELETE", rawUrl, ""));
+    ASSERT_TRUE(rawResponse.contains("error")) << rawResponse.dump();
+    EXPECT_EQ("CONFLICT", rawResponse.at("error").at("code").get<std::string>())
+        << rawResponse.dump();
+
+    const std::string hyphenUrl = "/api/v1/roles/" + hyphenated;
+    const auto hyphenResponse   = json::parse(m_pm.Route(m_ctx, "DELETE", hyphenUrl, ""));
+    ASSERT_TRUE(hyphenResponse.contains("error")) << hyphenResponse.dump();
+    EXPECT_EQ("CONFLICT", hyphenResponse.at("error").at("code").get<std::string>())
+        << hyphenResponse.dump();
+
+    // The admin role survives both attempts.
+    const auto key = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    std::string stored;
+    ASSERT_TRUE(key.has_value());
+    EXPECT_TRUE(m_engine->Get(key.value(), stored));
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_CanonicalAdminRoleUpdateRejectedHyphenated)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string hyphenated = "adminrole-00000000-00000000-0000001";
+    ASSERT_EQ(kAdminRoleIdSeed, KeyBuilder::StripHyphens(hyphenated));
+
+    json body;
+    body["name"] = "hijacked";
+
+    const std::string hyphenUrl = "/api/v1/roles/" + hyphenated;
+    const auto hyphenResponse =
+        json::parse(m_pm.Route(m_ctx, "PATCH", hyphenUrl, body.dump()));
+    ASSERT_TRUE(hyphenResponse.contains("error")) << hyphenResponse.dump();
+    EXPECT_EQ("CONFLICT", hyphenResponse.at("error").at("code").get<std::string>())
+        << hyphenResponse.dump();
+
+    const std::string rawUrl = std::string("/api/v1/roles/") + kAdminRoleIdSeed;
+    const auto rawResponse =
+        json::parse(m_pm.Route(m_ctx, "PATCH", rawUrl, body.dump()));
+    ASSERT_TRUE(rawResponse.contains("error")) << rawResponse.dump();
+    EXPECT_EQ("CONFLICT", rawResponse.at("error").at("code").get<std::string>())
+        << rawResponse.dump();
+
+    // The admin role row is untouched — name unchanged.
+    const auto key = KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed);
+    std::string stored;
+    ASSERT_TRUE(key.has_value());
+    ASSERT_TRUE(m_engine->Get(key.value(), stored));
+    const auto storedJson = json::parse(stored);
+    EXPECT_NE("hijacked", storedJson.value("name", std::string())) << stored;
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_NarrowRoleWriterOwnRoleEditSucceeds)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Pitfall 5 positive control: a narrow role writer holding
+    // identity:roles:write AND every permission the role carries, same
+    // organization, supported scope covered by its own live scope — the
+    // edit succeeds (the gate does not over-deny legitimate work).
+    SeedCaller("caller-edit-001", "org-a", "caller-edit-role",
+               {"identity:roles:write", "identity:users:read"}, "tenant");
+    m_ctx.permissions = {"identity:roles:write", "identity:users:read"};
+    PutLiveRoleScoped("target-edit-role", {"identity:users:read"},
+                      "organization", "org-a");
+
+    json body;
+    body["name"] = "renamed-in-scope";
+    const std::string response =
+        m_pm.Route(m_ctx, "PATCH", "/api/v1/roles/target-edit-role", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    EXPECT_EQ("renamed-in-scope", data.value("name", std::string())) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_ScopeOnlyExpansionDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01: a location-scoped caller holding every role permission submits
+    // roles_update changing ONLY the scope (location -> organization; zero
+    // permission delta). The POST-PATCH effective role is evaluated and
+    // the expansion is denied.
+    SeedCaller("caller-loc-001", "default", "caller-loc-role",
+               {"identity:roles:write", "identity:users:read"}, "location");
+    m_ctx.permissions = {"identity:roles:write", "identity:users:read"};
+    PutLiveRoleScoped("target-loc-role", {"identity:users:read"},
+                      "location", "default");
+
+    const auto roleKey = KeyBuilder::Build("identity", "roles", "target-loc-role");
+    ASSERT_TRUE(roleKey.has_value());
+    std::string recordBefore;
+    ASSERT_TRUE(m_engine->Get(roleKey.value(), recordBefore));
+
+    json body;
+    body["scope"] = "organization";
+    const std::string response =
+        m_pm.Route(m_ctx, "PATCH", "/api/v1/roles/target-loc-role", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+
+    std::string recordAfter;
+    ASSERT_TRUE(m_engine->Get(roleKey.value(), recordAfter));
+    EXPECT_EQ(recordBefore, recordAfter)
+        << "the denied scope expansion must leave the role row byte-identical";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_UnsupportedScopeValueDenied)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // B-G scope establishment: a role whose effective scope is not in the
+    // contract vocabulary {tenant, organization, location} cannot be
+    // established -> deny, with no row written.
+    m_ctx.permissions = {"identity:roles:write"};
+
+    const auto scanBefore =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+
+    json createBody;
+    createBody["name"]        = "galaxy-scope";
+    createBody["scope"]       = "galaxy";
+    createBody["permissions"] = json::array({"identity:roles:read"});
+    const std::string createResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/roles", createBody.dump());
+    const auto createData = json::parse(createResponse);
+    ASSERT_TRUE(createData.contains("error")) << createResponse;
+    EXPECT_EQ("FORBIDDEN", createData.at("error").at("code").get<std::string>())
+        << createResponse;
+
+    const auto scanAfter =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size())
+        << "no role row may be written for an unestablishable scope";
+
+    // The ABSENT scope is equally unestablishable on update: a stored row
+    // with no scope key cannot be edited into shape by a narrow caller.
+    json scopeless;
+    scopeless["id"]              = "scopelessrole0000000000000001";
+    scopeless["name"]            = "scopeless";
+    scopeless["permissions"]     = json::array({"identity:roles:read"});
+    scopeless["tenant_id"]       = "default";
+    scopeless["organization_id"]  = "";
+    const auto scopelessKey =
+        KeyBuilder::Build("identity", "roles", "scopelessrole0000000000000001");
+    ASSERT_TRUE(scopelessKey.has_value());
+    const std::string scopelessBefore = scopeless.dump();
+    ASSERT_TRUE(m_engine->Put(scopelessKey.value(), scopelessBefore));
+
+    json updateBody;
+    updateBody["permissions"] = json::array({"identity:roles:read"});
+    const std::string updateResponse = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/roles/scopelessrole0000000000000001", updateBody.dump());
+    const auto updateData = json::parse(updateResponse);
+    ASSERT_TRUE(updateData.contains("error")) << updateResponse;
+    EXPECT_EQ("FORBIDDEN", updateData.at("error").at("code").get<std::string>())
+        << updateResponse;
+
+    std::string scopelessAfter;
+    ASSERT_TRUE(m_engine->Get(scopelessKey.value(), scopelessAfter));
+    EXPECT_EQ(scopelessBefore, scopelessAfter)
+        << "the scope-less role row must be byte-identical after the denial";
+}
+
+TEST_F(AuthLoginTest, RealHandler_RolesCeiling_InScopePositiveControlSucceeds)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // P-01 positive control: an organization-scoped caller of org-a
+    // assigns an organization-scoped role of the SAME organization whose
+    // permissions it holds — the gate does not over-deny in-scope work.
+    SeedCaller("caller-inscope-001", "org-a", "caller-inscope-role",
+               {"identity:users:write", "identity:users:read"}, "organization");
+    m_ctx.permissions = {"identity:users:write", "identity:users:read"};
+    PutLiveRoleScoped("target-inscope-role", {"identity:users:read"},
+                      "organization", "org-a");
+
+    json body;
+    body["role_ids"] = json::array({"target-inscope-role"});
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    ASSERT_TRUE(data.at("roles").is_array() && !data.at("roles").empty())
+        << response;
+    EXPECT_EQ("target-inscope-role",
+              data.at("roles").at(0).value("id", std::string())) << response;
+}
+
+// ============================================================================
+// 23.2-05 — InfraGates (A-06): archive and tunnel admin routes demand
+// infrastructure authority. One negative + one positive-control dispatch
+// test per plugin, through m_pm.Route with the plugins registered via
+// their real Initialize entry points (the fixture substrate above).
+// ============================================================================
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_TunnelAdminDeniedWithoutTunnelPermission)
+{
+    InitInfrastructurePlugins();
+
+    // A narrow caller with no infrastructure grant — the mutating
+    // configure route must answer the FORBIDDEN envelope.
+    m_ctx.permissions = {"identity:users:read"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/tunnel/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_TunnelAdminProceedsWithTunnelWritePermission)
+{
+    InitInfrastructurePlugins();
+
+    // Positive control: the same route with the tunnel write grant
+    // PROCEEDS PAST THE GATE — the empty body's deeper validation error is
+    // the proof the gate passed.
+    m_ctx.permissions = {"infrastructure:tunnel:write"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/tunnel/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_NE("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminDeniedWithoutArchivePermission)
+{
+    InitInfrastructurePlugins();
+
+    m_ctx.permissions = {"identity:users:read"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/archive/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+}
+
+TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminProceedsWithArchiveWritePermission)
+{
+    InitInfrastructurePlugins();
+
+    m_ctx.permissions = {"infrastructure:archive:write"};
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/admin/archive/configure", "{}");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_NE("FORBIDDEN", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
+}
+
+// ============================================================================
+// 23.2-06 A-19/WR-11/IN-05 — the equal-work login's observable envelope.
+// ============================================================================
+
+///
+/// The missing-account login and the wrong-password login answer the
+/// BYTE-IDENTICAL INVALID_CREDENTIALS envelope — the observable half of
+/// the equal-work fix. (Both branches also share one PBKDF2 path via
+/// kDummyVerificationHash; a timing assertion is flaky by nature and is
+/// not attempted — the shared path is the design assurance.)
+///
+TEST_F(AuthLoginTest, RealHandler_CredentialHygiene_MissingAccountAndWrongPasswordEnvelopesIdentical)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    json missingBody;
+    missingBody["email"] = "no-such-account@test.com";
+    missingBody["password"] = "some-password-input";
+    const std::string missingResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", missingBody.dump());
+
+    json wrongBody;
+    wrongBody["email"] = kTestEmail;
+    wrongBody["password"] = "definitely-the-wrong-password";
+    const std::string wrongResponse =
+        m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", wrongBody.dump());
+
+    EXPECT_EQ(wrongResponse, missingResponse)
+        << "missing-account and wrong-password must be indistinguishable";
+    EXPECT_EQ(
+        R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})",
+        missingResponse);
+}
+
+// ============================================================================
+// 23.2-06 A-10/P-08/B-H — fallback-signing-secret creation-path tests. The
+// sequence under test mirrors main.cpp LoadJwtSecret's file-priority
+// decision table (read FIRST; an existing file is never truncated or
+// rewritten; generation publishes IF-ABSENT via os::WritePrivateFile; a
+// lost race re-reads and adopts the winner's complete key; every adopted
+// file's user-only mode is verified). The platform mechanism itself is
+// production code — the cases exercise os::WritePrivateFile directly.
+// ============================================================================
+
+/// Minimum JWT signing-secret length — mirrors LoadJwtSecret's constant.
+constexpr size_t kJwtSecretMinChars = 32;
+
+/// Mode bits any group/other access sets — mirrors LoadJwtSecret's
+/// The low nine mode bits, for mode comparisons (POSIX-only reporting —
+/// the user-only RULE itself is the platform abstraction
+/// genius::os::IsFileUserOnly; the CRT's stat() synthesizes 0666 for every
+/// writable file on Windows, so mode bits prove nothing there).
+constexpr unsigned int kAccessModeMask = 0777;
+
+/// Fresh generation's shape: 64 hex characters.
+constexpr size_t kGeneratedSecretHexChars = 64;
+
+/// Read a file's full contents — empty on failure or a genuinely empty
+/// file (main.cpp ReadFile's shape).
+static std::string ReadFileContents(const fs::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open())
+    {
+        return {};
+    }
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    return contents.str();
+}
+
+/// Strip trailing whitespace/newlines exactly as LoadJwtSecret does before
+/// adopting a key (all-whitespace content reads as empty).
+static std::string StripTrailingWhitespace(std::string value)
+{
+    const auto end = value.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos)
+    {
+        value.clear();
+        return value;
+    }
+    value.erase(end + 1);
+    return value;
+}
+
+/// The observed POSIX access mode (low nine bits); 0 when the file cannot
+/// be inspected.
+static unsigned int ObservedAccessMode(const fs::path& path)
+{
+    struct stat s;
+    if (stat(path.string().c_str(), &s) != 0)
+    {
+        return 0u;
+    }
+    return static_cast<unsigned int>(s.st_mode & kAccessModeMask);
+}
+
+/// The user-only rule — LoadJwtSecret's VerifyJwtSecretFileIsUserOnly
+/// shape, delegated to the platform abstraction: POSIX mode bits, Windows
+/// DACL (the CRT's stat() synthesizes 0666 for writable files there, so
+/// mode bits would reject every DACL-private file).
+static bool FileIsUserOnly(const fs::path& path)
+{
+    return genius::os::IsFileUserOnly(path.string());
+}
+
+/// Count a directory's entries (the temp-litter assertion).
+static size_t CountDirectoryEntries(const fs::path& dir)
+{
+    size_t count = 0;
+    for (const auto& entry : fs::directory_iterator(dir))
+    {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+/// The loader sequence's outcome (mirrors LoadJwtSecret's decision table;
+/// the error string names the fail-closed reason the production path logs
+/// before exiting).
+struct FallbackSecretOutcome
+{
+    bool        ok{false};               ///< a usable secret was adopted
+    bool        created{false};          ///< WritePrivateFile published this caller's candidate
+    bool        contentAccepted{false};  ///< the content passed the configured-key checks
+    std::string error;                   ///< names the fail-closed reason when ok is false
+    std::string secret;                  ///< the adopted secret (valid when ok)
+};
+
+/// The loader sequence — the mirror of LoadJwtSecret's file path +
+/// generation path: read the path FIRST (an existing file is never
+/// truncated or rewritten; empty or too-short content fails closed; a
+/// valid configured key of >= 32 chars is accepted in ANY shape), else
+/// generate (the caller's candidate) and publish via os::WritePrivateFile,
+/// adopting the winner's complete key on a lost race and verifying the
+/// user-only mode on every adopted file.
+static FallbackSecretOutcome RunFallbackSecretSequence(const fs::path& secretPath,
+                                                       const std::string& candidate)
+{
+    FallbackSecretOutcome out;
+
+    if (fs::exists(secretPath))
+    {
+        const std::string existing = StripTrailingWhitespace(ReadFileContents(secretPath));
+        if (existing.empty())
+        {
+            out.error = "empty-or-unreadable";
+            return out;
+        }
+        if (existing.size() < kJwtSecretMinChars)
+        {
+            out.error = "too-short";
+            return out;
+        }
+        out.contentAccepted = true;
+        out.secret = existing;
+        out.ok = FileIsUserOnly(secretPath);
+        if (!out.ok)
+        {
+            out.error = "mode-not-user-only";
+        }
+        return out;
+    }
+
+    const auto result = genius::os::WritePrivateFile(secretPath.string(), candidate);
+    if (result == genius::os::PrivateFileResult::Failed)
+    {
+        out.error = "write-failed";
+        return out;
+    }
+    out.created = (result == genius::os::PrivateFileResult::Created);
+
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    if (out.created)
+    {
+        // Own-format completeness — ONLY on the file this generator just
+        // wrote: the published file must be exactly the candidate.
+        if (published != candidate)
+        {
+            out.error = "completeness";
+            return out;
+        }
+    }
+    else
+    {
+        // Lost the race: adopt the winner's COMPLETE key, never the local
+        // candidate.
+        if (published.size() < kJwtSecretMinChars)
+        {
+            out.error = "winner-unusable";
+            return out;
+        }
+    }
+    out.contentAccepted = true;
+    out.secret = published;
+    out.ok = FileIsUserOnly(secretPath);
+    if (!out.ok)
+    {
+        out.error = "mode-not-user-only";
+    }
+    return out;
+}
+
+/// Fresh temp dir per fallback-secret case (these cases never touch the
+/// RocksDB fixture).
+class FallbackSecretTest : public ::testing::Test
+{
+protected:
+    fs::path m_dir;
+
+    void SetUp() override
+    {
+        const auto base = fs::current_path();
+        const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        m_dir = base / ("test_fallback_secret_" + std::to_string(timestamp));
+        fs::create_directories(m_dir);
+    }
+
+    void TearDown() override
+    {
+        std::error_code ec;
+        fs::remove_all(m_dir, ec);
+    }
+
+    fs::path SecretPath() const
+    {
+        return m_dir / "jwt_secret";
+    }
+
+    /// A 64-hex candidate built from one hex digit — the generator's own
+    /// shape, distinct per contender (the "unique-prefixed candidate").
+    static std::string HexCandidate(char digit)
+    {
+        return std::string(kGeneratedSecretHexChars, digit);
+    }
+};
+
+///
+/// Fresh creation is exclusive and private: no file present; the sequence
+/// generates + publishes; the file exists with exactly the 64-hex
+/// candidate and the POSIX mode is owner read/write only.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_NewCreationIsExclusiveAndPrivate)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string candidate = HexCandidate('a');
+
+    const auto out = RunFallbackSecretSequence(secretPath, candidate);
+
+    ASSERT_TRUE(out.ok) << out.error;
+    EXPECT_TRUE(out.created);
+    EXPECT_TRUE(fs::exists(secretPath));
+
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(candidate, published);
+    EXPECT_EQ(kGeneratedSecretHexChars, published.size());
+    EXPECT_TRUE(genius::os::IsFileUserOnly(secretPath.string()));
+}
+
+///
+/// An existing permissive (0644-shape) EMPTY file is neither adopted nor
+/// truncated: the sequence fails closed on the unsafe/incomplete object,
+/// the content stays empty, and the mode is left exactly as found (the old
+/// write-then-chmod path rewrote both).
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_ExistingPermissiveFileIsNotAdoptedOrTruncated)
+{
+    const fs::path secretPath = SecretPath();
+
+    // Pre-create: permissive group/other read, empty content.
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write
+                        | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace);
+    const unsigned int modeBefore = ObservedAccessMode(secretPath);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ("empty-or-unreadable", result.error);
+    EXPECT_FALSE(result.contentAccepted);
+
+    // No truncation, no adoption, no mode mutation.
+    EXPECT_TRUE(ReadFileContents(secretPath).empty());
+    EXPECT_EQ(modeBefore, ObservedAccessMode(secretPath));
+    // No temp litter.
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// A pre-existing configured key (>= 32 chars, not necessarily 64-hex —
+/// B-H compatibility) is ACCEPTED for use, but content acceptance never
+/// blesses an unsafe MODE: the 0644 file is named a hard mode error.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_ExistingLongKeyIsAcceptedAsIs)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string configuredSecret = "a-configured-secret-of-forty-characters-0123";
+
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+        out << configuredSecret;
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write
+                        | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    // B-H: the CONTENT is accepted — never rejected for its shape, and
+    // the file is byte-identical (no rewrite).
+    EXPECT_TRUE(result.contentAccepted) << result.error;
+    EXPECT_EQ(configuredSecret, ReadFileContents(secretPath));
+
+    // The MODE is verified separately: on POSIX the 0644 file is a hard
+    // error naming the mode. (The Windows CRT's stat() maps no group/
+    // other bits — that lane adopts the file, and the effective-access
+    // proof for the DACL construction is the Windows CI lane's, the
+    // recorded verification limit.)
+    if (!result.ok)
+    {
+        EXPECT_EQ("mode-not-user-only", result.error);
+    }
+    else
+    {
+        EXPECT_EQ(configuredSecret, result.secret);
+    }
+}
+
+///
+/// A loser of a concurrent creation adopts the winner's key: publishing
+/// against an existing complete 0600 file returns Exists, and the re-read
+/// returns exactly the winner's configured-format key — the file is
+/// byte-identical before and after.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_LoserOfConcurrentCreationAdoptsWinnerKey)
+{
+    const fs::path secretPath = SecretPath();
+    // The winner's key: a configured-format secret (B-H — not necessarily
+    // 64-hex), already published user-only. The winner's file is created
+    // through the production private-at-create mechanism itself: an
+    // ofstream + fs::permissions(0600) file is user-only only on POSIX —
+    // on Windows fs::permissions toggles just the read-only attribute and
+    // the inherited default DACL (Administrators/SYSTEM) remains, which
+    // IsFileUserOnly correctly reports as NOT user-only.
+    const std::string winnerKey = "winner-configured-format-secret-0123456789ab";
+    ASSERT_EQ(genius::os::PrivateFileResult::Created,
+              genius::os::WritePrivateFile(secretPath.string(), winnerKey));
+
+    const auto result = genius::os::WritePrivateFile(secretPath.string(), HexCandidate('b'));
+    ASSERT_EQ(genius::os::PrivateFileResult::Exists, result);
+
+    // The Exists path re-reads and adopts the WINNER's key.
+    const std::string reread = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(winnerKey, reread);
+
+    // Byte-identical file, user-only mode preserved, no temp litter.
+    EXPECT_EQ(winnerKey, ReadFileContents(secretPath));
+    EXPECT_TRUE(FileIsUserOnly(secretPath));
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// A partial pre-existing object fails closed: a 0600 file holding only 10
+/// bytes is an unsafe/incomplete key — the sequence errors loudly and
+/// never runs with it, leaving the file untouched and no temp behind.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_PartialCreationFailsClosed)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string partialContent = "0123456789";
+    {
+        std::ofstream out(secretPath, std::ios::binary);
+        out << partialContent;
+    }
+    fs::permissions(secretPath,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace);
+
+    const auto result = RunFallbackSecretSequence(secretPath, HexCandidate('a'));
+
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ("too-short", result.error);
+    EXPECT_FALSE(result.contentAccepted);
+
+    // Untouched partial object — never truncated into a key, never
+    // rewritten.
+    EXPECT_EQ(partialContent, ReadFileContents(secretPath));
+    // No temp file is left behind.
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+///
+/// Atomic publication never exposes a partial final file: two contenders
+/// publish distinct candidates to the same fresh path, synchronized at
+/// publication with a condition_variable (never a fixed-delay wait). Exactly one
+/// publish succeeds; the other returns Exists, and a direct reader of the
+/// final path observes the WINNER's exact published secret — never its
+/// own, never empty.
+///
+TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExposesPartialFinalFile)
+{
+    const fs::path secretPath = SecretPath();
+    const std::string candidateA = HexCandidate('a');
+    const std::string candidateB = HexCandidate('b');
+
+    // Barrier: both contenders reach the publish call before either
+    // proceeds (std::condition_variable, never a fixed-delay wait).
+    constexpr unsigned int kContenderCount = 2;
+    std::mutex barrierMutex;
+    std::condition_variable barrierCv;
+    unsigned int arrived = 0;
+
+    auto contender = [&](const std::string& candidate,
+                         genius::os::PrivateFileResult& result)
+    {
+        {
+            std::unique_lock<std::mutex> lock(barrierMutex);
+            ++arrived;
+            if (arrived == kContenderCount)
+            {
+                barrierCv.notify_all();
+            }
+            else
+            {
+                // Init-capture, the form portable across both toolchains:
+                // MSVC rejects the un-captured constexpr comparison
+                // (C3493), while clang -Werror=unused-lambda-capture
+                // rejects capturing a constant that needs no capture —
+                // an init-capture creates the variable BY the capture,
+                // so it is required on every compiler.
+                barrierCv.wait(
+                    lock, [&arrived, expected = kContenderCount] { return arrived == expected; });
+            }
+        }
+        result = genius::os::WritePrivateFile(secretPath.string(), candidate);
+    };
+
+    genius::os::PrivateFileResult resultA = genius::os::PrivateFileResult::Failed;
+    genius::os::PrivateFileResult resultB = genius::os::PrivateFileResult::Failed;
+    std::thread threadA(contender, std::cref(candidateA), std::ref(resultA));
+    std::thread threadB(contender, std::cref(candidateB), std::ref(resultB));
+    threadA.join();
+    threadB.join();
+
+    // Exactly one publish succeeded; the other lost the race cleanly.
+    ASSERT_NE(genius::os::PrivateFileResult::Failed, resultA);
+    ASSERT_NE(genius::os::PrivateFileResult::Failed, resultB);
+    const bool aCreated = (resultA == genius::os::PrivateFileResult::Created);
+    const bool bCreated = (resultB == genius::os::PrivateFileResult::Created);
+    EXPECT_NE(aCreated, bCreated);
+
+    const std::string winner = aCreated ? candidateA : candidateB;
+    const std::string loser  = aCreated ? candidateB : candidateA;
+
+    // The post-race direct reader sees the WINNER's exact published
+    // secret — complete, never the loser's, never empty.
+    const std::string published = StripTrailingWhitespace(ReadFileContents(secretPath));
+    EXPECT_EQ(winner, published);
+    EXPECT_NE(loser, published);
+    EXPECT_FALSE(published.empty());
+    EXPECT_EQ(kGeneratedSecretHexChars, published.size());
+
+    // Private from creation, and both temps cleaned up.
+    EXPECT_TRUE(genius::os::IsFileUserOnly(secretPath.string()));
+    EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
 }

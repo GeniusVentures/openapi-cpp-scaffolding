@@ -29,6 +29,8 @@ struct RequestContext
     std::string queryString;   ///< Raw query string after '?', empty when absent
     std::string idempotencyKey;  ///< Idempotency-Key header value, empty when absent
     std::vector<std::string> permissions;  ///< Flattened role permissions ({domain}:{action}) from the token's perms claim
+    std::string sessionId;   ///< Session discriminator from the token's sid claim (32-hex, minted per login) — the session record's session_id it must match (D-15)
+    std::string tokenType;   ///< Credential type from the token's typ claim ("access"/"refresh"); empty on pre-claim tokens
 };
 
 ///

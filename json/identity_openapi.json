@@ -56,7 +56,7 @@
         },
         "responses": {
           "200": {
-            "description": "OK. The access_token is a signed JWT containing claims: sub (userId), tenant (tenantId), org (orgId), and perms (array of permission strings in {domain}:{action} format, flattened from all user roles). TokenResponse.permissions in the response body provides the same flattened permission list for client convenience.",
+            "description": "OK. The access_token is a signed JWT containing claims: sub (userId), tenant (tenantId), org (orgId), sid (session id), typ (credential type: access for the access token, refresh for the refresh token), and perms (array of permission strings in {domain}:{action} format, flattened from all user roles). TokenResponse.permissions in the response body provides the same flattened permission list for client convenience.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1116,6 +1116,7 @@
         },
         "required": [
           "access_token",
+          "refresh_token",
           "token_type",
           "expires_in",
           "user",

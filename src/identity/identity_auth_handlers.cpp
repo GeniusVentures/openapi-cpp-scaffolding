@@ -14,11 +14,14 @@
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
+#include "identity/SessionStore.hpp"
+#include "base/DeploymentMode.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "nlohmann/json.hpp"
 #include <spdlog/spdlog.h>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -34,6 +37,13 @@ using namespace gnus::hash;
 
 static IStorageEngine* s_storage = nullptr;
 static std::string s_jwtSecret;
+
+/// The ONE session-mutation mechanism, bound to the registered engine (P-04
+/// store lifetime): re-initialized on the engine in init_identity_overrides;
+/// every session mutation (login replace, refresh rotate, logout revoke,
+/// admin revoke) shares it — nothing else writes identity/refresh_tokens/*
+/// (D-02).
+static std::optional<SessionStore> s_sessionStore;
 
 // ============================================================================
 // Auth Constants
@@ -64,15 +74,80 @@ static std::string HexEncode(const std::string& input) noexcept
     return r;
 }
 
-static PasswordHash BuildStoredHash(const json& u) noexcept
+/**
+ * @brief      Generate a session id: 16 random bytes hex-encoded to 32 chars
+ *
+ * RAND_bytes, mirroring the auth_utils jti block — never mt19937: the sid
+ * must be unique per login with no same-second collision, because it is the
+ * session discriminator both tokens carry and the record stores (D-15).
+ *
+ * @return     32 lowercase hex chars; empty on RAND_bytes failure
+ */
+static std::string GenerateSessionId() noexcept
 {
-    PasswordHash s;
-    if (!u.contains("password_hash") || !u.contains("password_salt")) return s;
-    auto hb = HexDecode(u["password_hash"].get<std::string>());
-    auto sb = HexDecode(u["password_salt"].get<std::string>());
-    s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
-    s.iterations = u.value("password_iterations", 100000);
-    return s;
+    static constexpr size_t kSessionIdBytes = 16;
+    unsigned char sidBytes[kSessionIdBytes];
+    if (RAND_bytes(sidBytes, static_cast<int>(kSessionIdBytes)) != 1)
+    {
+        return {};
+    }
+    std::string sid;
+    sid.reserve(kSessionIdBytes * 2);
+    for (unsigned char b : sidBytes) { sid += kHex[(b>>4)&0xF]; sid += kHex[b&0xF]; }
+    return sid;
+}
+
+/// Sane upper bound for a stored password_iterations value (G1-01): no hash
+/// this codebase mints exceeds it, so a row claiming more (or a non-integer
+/// or non-positive count) is corrupt — honoring it would pin the
+/// single-threaded server inside PBKDF2 long past any request budget.
+static constexpr int kMaxPasswordIterations = 1000000;
+
+/**
+ * @brief      Parse a stored user row's credential fields, fail-closed
+ *
+ * A-17 containment (G1-01): the reads below throw json::type_error on a
+ * type-violating stored row (storable via the generic update stub's body
+ * merge). The parse is contained HERE — a corrupt row yields an empty
+ * PasswordHash whose salt fails VerifyPassword's size guard — instead of an
+ * exception escaping a noexcept boundary into std::terminate.
+ *
+ * G1-01 residual: password_iterations must be a JSON INTEGER inside
+ * [1, kMaxPasswordIterations] — value()'s truncating numeric conversion
+ * turned a fractional count (e.g. 100000.5) into the minted count, so a
+ * corrupt row could still verify against a valid hash. Only a MISSING key
+ * falls back to PasswordHash's default count.
+ */
+static PasswordHash BuildStoredHash(const json& u)
+{
+    try
+    {
+        PasswordHash s;
+        if (!u.contains("password_hash") || !u.contains("password_salt")) return s;
+        auto hb = HexDecode(u["password_hash"].get<std::string>());
+        auto sb = HexDecode(u["password_salt"].get<std::string>());
+        s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
+        if (!u.contains("password_iterations")) return s;
+        // Narrow through int64 BEFORE the range check so an oversized
+        // unsigned count can only land out of range (negative on every
+        // two's-complement toolchain), never wrap back into [1, max].
+        const json& iterations = u["password_iterations"];
+        if (!iterations.is_number_integer())
+        {
+            return PasswordHash{};
+        }
+        const std::int64_t stored = iterations.get<std::int64_t>();
+        if (stored < 1 || stored > static_cast<std::int64_t>(kMaxPasswordIterations))
+        {
+            return PasswordHash{};
+        }
+        s.iterations = static_cast<int>(stored);
+        return s;
+    }
+    catch (const json::exception&)
+    {
+        return PasswordHash{};
+    }
 }
 
 static void StripPasswordFields(json& u) noexcept { u.erase("password_hash"); u.erase("password_salt"); u.erase("password_iterations"); }
@@ -105,6 +180,15 @@ static constexpr const char* kPermUsersRead              = "identity:users:read"
 static constexpr const char* kPermUsersWrite             = "identity:users:write";
 static constexpr const char* kPermRolesRead              = "identity:roles:read";
 static constexpr const char* kPermRolesWrite             = "identity:roles:write";
+
+// Final convergence (23.2): the grant test's ONE authoritative
+// implementation is auth_utils' public HasPermission (the PR #9 lineage's
+// permission check, consumed by the parent domains through
+// SessionHasPosCapability). The 23.2-05 interim placement in
+// singleton/IPlugin.hpp (CallerCan) is superseded and removed — identity,
+// archive and tunnel call sites below all compile against the shared
+// auth_utils definition; the wildcard constant lives once
+// (kAdminWildcardPermission).
 
 /// The tenant a stored user row belongs to; pre-stamping rows count as
 /// the default tenant (same rule as the parent-domain list handlers).
@@ -207,19 +291,413 @@ static bool ResolveRoleIds(const json& roleIds, json& roles_out, std::string& er
     return true;
 }
 
-static std::string GenerateUserUuid() noexcept; // defined below (Users Create Override)
+// ============================================================================
+// Role-assignment authority gate (23.2-05 — A-02/A-03, P-01 scope-aware)
+// ============================================================================
+//
+// Role writing is privilege delegation: users_create/users_update hand a
+// principal the stored roles whose permissions flatten into its next token
+// (A-02 — ResolveRoleIds copied any stored role with no caller context),
+// and roles_create/roles_update mint the stored roles themselves (A-03 —
+// ValidatedRolePatch accepted any string array). ONE gate owns the rule
+// set for all four writers — no parallel authorization mechanism:
+//   target scope  — the target row's tenant must be the caller's; a
+//                   cross-tenant target keeps the established NOT_FOUND
+//                   envelope (B-G: never FORBIDDEN, never both);
+//   role ownership— each assigned role's LIVE record must belong to the
+//                   caller's tenant, and a role of another organization
+//                   cannot be delegated unless the caller holds the exact
+//                   wildcard (an empty organization id is legal ownership
+//                   — the writers stamp it from an organization-less
+//                   context);
+//   scope         — the effective role's scope must be one of the CONTRACT
+//                   vocabulary below (absent, malformed or unsupported =
+//                   the grant's scope cannot be established -> deny, never
+//                   a grant at an assumed scope), and an organization-
+//                   scoped grant with an EMPTY organization id is equally
+//                   unestablishable -> deny;
+//   ceiling       — every permission carried by the assigned/effective
+//                   role must be held by the caller as an EXACT
+//                   ctx.permissions string, or the caller holds the exact
+//                   "*:*" (a users-write-only caller cannot grant
+//                   identity:roles:write, and "*:*" itself is never in a
+//                   non-wildcard caller's list);
+//   provenance    — the caller's authority for each delegated permission
+//                   is established from the caller's OWN live role
+//                   assignments (live records with their scopes): a live
+//                   caller role must carry the permission AND its
+//                   established scope must cover the grant's scope.
+//                   Provenance that cannot be established denies (a
+//                   location-scoped caller cannot mint an organization-
+//                   scoped role even with a zero permission delta).
+// The exact-string wildcard caller ("*:*" — the seeded administrator) is
+// the one exemption from the caller-side rules (ceiling, organization,
+// scope establishment, provenance); the tenant rules never exempt anyone.
+
+/// RoleScopeEnum values — the CONTRACT's FULL scope vocabulary
+/// (identity_openapi.json): "tenant" included; the canonical admin role's
+/// own scope is a legal grant scope.
+static constexpr const char* kRoleScopeTenant        = "tenant";
+static constexpr const char* kRoleScopeOrganization = "organization";
+static constexpr const char* kRoleScopeLocation     = "location";
+
+/// Scope coverage ranks: tenant covers organization covers location. An
+/// unsupported or absent value establishes nothing.
+static constexpr int kScopeRankUnsupported  = -1;
+static constexpr int kScopeRankLocation     = 0;
+static constexpr int kScopeRankOrganization = 1;
+static constexpr int kScopeRankTenant       = 2;
+
+/// The gate's single denial envelope. One generic message for every rule:
+/// the denial reason is not a caller oracle.
+static constexpr const char* kAssignmentDeniedEnvelope =
+    R"({"error":{"code":"FORBIDDEN","message":"Insufficient authority for this role assignment"}})";
+
+/**
+ * @brief      Rank a scope value by delegation coverage (tenant > organization
+ *             > location); anything else establishes nothing
+ *
+ * @param      scope  Scope value from a stored role record
+ * @return     the coverage rank, or kScopeRankUnsupported for an absent,
+ *             malformed or unsupported value
+ */
+static int ScopeRank(const std::string& scope) noexcept
+{
+    if (scope == kRoleScopeTenant)       { return kScopeRankTenant; }
+    if (scope == kRoleScopeOrganization) { return kScopeRankOrganization; }
+    if (scope == kRoleScopeLocation)     { return kScopeRankLocation; }
+    return kScopeRankUnsupported;
+}
+
+/**
+ * @brief      json string array -> vector<string> (non-string entries skipped)
+ */
+static std::vector<std::string> ToStringVector(const json& array) noexcept
+{
+    std::vector<std::string> out;
+    if (!array.is_array())
+    {
+        return out;
+    }
+    for (const auto& entry : array)
+    {
+        if (entry.is_string())
+        {
+            out.push_back(entry.get<std::string>());
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief      Union of the permissions carried by an array of role records
+ *             (the users writers' resolved roles) — the delegated set the
+ *             users writers hand to the assignment gate
+ */
+static std::vector<std::string> UnionRolePermissions(const json& rolesArray) noexcept
+{
+    std::vector<std::string> delegated;
+    if (!rolesArray.is_array())
+    {
+        return delegated;
+    }
+    for (const auto& role : rolesArray)
+    {
+        if (!role.is_object())
+        {
+            continue;
+        }
+        for (const std::string& permission :
+             ToStringVector(role.value("permissions", json::array())))
+        {
+            if (std::find(delegated.begin(), delegated.end(), permission)
+                == delegated.end())
+            {
+                delegated.push_back(permission);
+            }
+        }
+    }
+    return delegated;
+}
+
+/**
+ * @brief      Canonical-admin identity compare AFTER normalization (A-03)
+ *
+ * KeyBuilder::StripHyphens maps a hyphenated spelling of the canonical id
+ * to the same storage key, so the admin-role protection must compare the
+ * NORMALIZED forms of both sides — the raw compare let a hyphenated variant
+ * through to the same row.
+ *
+ * @param      requestedId  The id from the request path
+ * @return     true when the requested id names the canonical admin role
+ */
+static bool IsCanonicalAdminRoleId(const std::string& requestedId) noexcept
+{
+    return KeyBuilder::StripHyphens(requestedId)
+        == KeyBuilder::StripHyphens(std::string(kAdminRoleId));
+}
+
+/**
+ * @brief      The ONE role-assignment authority gate (A-02/A-03, P-01)
+ *
+ * Evaluates a privilege delegation against the caller's authority. Called
+ * by users_create/users_update (role assignment through ResolveRoleIds)
+ * and roles_create/roles_update (the POST-PATCH effective role: merged
+ * stored + patch, so a scope-only change with no permission delta is
+ * still evaluated). Runs BEFORE any storage mutation in every writer — a
+ * denial leaves the user record and the email index byte-identical.
+ *
+ * Two call shapes share this one rule set:
+ *   users writers pass the assigned roleIds — each role's LIVE stored
+ *   record (tenant, organization, scope, permissions) is loaded and
+ *   evaluated per role (the LIVE record is where scope is established; a
+ *   flattened permission string carries no scope provenance);
+ *   roles writers pass an EMPTY roleIds vector with the POST-PATCH
+ *   effective role's fields (grantedPermissions, effectiveRoleScope,
+ *   effectiveRoleOrganizationId) — the record does not exist yet
+ *   (create) or differs from the stored row (update), so the caller
+ *   supplies the merged shape.
+ *
+ * The seeded wildcard administrator (exact "*:*" in ctx.permissions) is
+ * exempt from the caller-side rules; the tenant rules apply to everyone.
+ *
+ * @param      ctx                            Caller request context
+ * @param      targetTenantId                  Tenant of the target row (users: the user being patched; roles: the role row; create paths: the ctx-stamped tenant)
+ * @param      roleIds                         users writers: the assigned role ids; roles writers: empty
+ * @param      grantedPermissions              roles writers: the POST-PATCH effective role's permissions; users writers: the resolved union (the live records stay authoritative)
+ * @param      effectiveRoleScope              roles writers: the POST-PATCH effective role's scope; users writers: empty (per-role scopes come from the live records)
+ * @param      effectiveRoleOrganizationId    roles writers: the POST-PATCH effective role's organization; users writers: empty
+ *
+ * @return     empty string when the delegation is allowed; otherwise the
+ *             denial envelope to return verbatim (NOT_FOUND for a
+ *             cross-tenant target — the established contract class; the
+ *             generic FORBIDDEN envelope for every authority denial)
+ */
+static std::string CheckRoleAssignmentAuthority(
+    const RequestContext&           ctx,
+    const std::string&              targetTenantId,
+    const std::vector<std::string>& roleIds,
+    const std::vector<std::string>& grantedPermissions,
+    const std::string&              effectiveRoleScope,
+    const std::string&              effectiveRoleOrganizationId)
+{
+    // (1) Target scope: a cross-tenant target keeps the established
+    // NOT_FOUND envelope — the contract every tenant-checked path already
+    // answers (B-G: pick NOT_FOUND, never FORBIDDEN, never both).
+    if (targetTenantId != ctx.tenantId)
+    {
+        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+    }
+
+    const bool wildcardCaller = HasPermission(ctx, kAdminWildcardPermission);
+
+    // (2) The grants being evaluated.
+    struct Grant
+    {
+        std::string              scope;
+        std::string              organizationId;
+        std::vector<std::string> permissions;
+    };
+    std::vector<Grant> grants;
+    if (!roleIds.empty())
+    {
+        for (const std::string& roleId : roleIds)
+        {
+            auto key = KeyBuilder::Build("identity", "roles", roleId);
+            std::string stored;
+            if (!key.has_value() || !s_storage->Get(key.value(), stored))
+            {
+                // An unresolvable role bind is denied (unknown ids are
+                // rejected upstream; this is the belt).
+                return kAssignmentDeniedEnvelope;
+            }
+            json record;
+            try
+            {
+                record = json::parse(stored);
+            }
+            catch (const json::exception&)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            // Role ownership — tenant: a foreign-tenant role bind is denied
+            // for every caller (the users_create stamp-without-compare
+            // defect).
+            if (record.value("tenant_id", std::string()) != ctx.tenantId)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            // Role ownership — organization: a role of another organization
+            // cannot be delegated unless the caller holds the exact
+            // wildcard. An empty organization id is legal ownership.
+            const std::string recordOrg =
+                record.value("organization_id", std::string());
+            if (!wildcardCaller && !recordOrg.empty()
+                && recordOrg != ctx.organizationId)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+            grants.push_back(Grant{record.value("scope", std::string()),
+                                   recordOrg,
+                                   ToStringVector(record.value("permissions", json::array()))});
+        }
+    }
+    else
+    {
+        // roles writers: organization ownership applies to the effective
+        // role exactly as it does to an assigned record.
+        if (!wildcardCaller && !effectiveRoleOrganizationId.empty()
+            && effectiveRoleOrganizationId != ctx.organizationId)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        grants.push_back(Grant{effectiveRoleScope, effectiveRoleOrganizationId,
+                               grantedPermissions});
+    }
+
+    // The seeded wildcard administrator is the established authority for
+    // everything — the caller-side rules below do not apply.
+    if (wildcardCaller)
+    {
+        return {};
+    }
+
+    // (3) Scope establishment (B-G): the grant's scope must be one of the
+    // CONTRACT vocabulary; absent, malformed or unsupported is
+    // unestablishable -> deny. An organization-scoped grant with an EMPTY
+    // organization id is equally unestablishable.
+    for (const Grant& grant : grants)
+    {
+        if (grant.scope != kRoleScopeTenant
+            && grant.scope != kRoleScopeOrganization
+            && grant.scope != kRoleScopeLocation)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        if (grant.scope == kRoleScopeOrganization && grant.organizationId.empty())
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+    }
+
+    // (4) Delegation ceiling: every permission carried by the grant must be
+    // held by the caller as an EXACT flattened string — through the ONE
+    // public grant test (wildcard callers already returned at step 2, so
+    // HasPermission here is exact-match-or-nothing).
+    for (const Grant& grant : grants)
+    {
+        for (const std::string& permission : grant.permissions)
+        {
+            if (!HasPermission(ctx, permission))
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+        }
+    }
+
+    // (5) Caller-side provenance (B-G): resolve the caller's OWN live role
+    // assignments — a live caller role carrying the permission whose
+    // established scope covers the grant's scope. Unestablishable -> deny.
+    auto callerKey = KeyBuilder::Build("identity", "users", ctx.userId);
+    std::string callerStored;
+    if (ctx.userId.empty() || !callerKey.has_value()
+        || !s_storage->Get(callerKey.value(), callerStored))
+    {
+        return kAssignmentDeniedEnvelope;
+    }
+    json callerUser;
+    try
+    {
+        callerUser = json::parse(callerStored);
+    }
+    catch (const json::exception&)
+    {
+        return kAssignmentDeniedEnvelope;
+    }
+    // Caller role ids: role_ids first, else the embedded roles' ids — the
+    // same resolution order as the live-permission owner (auth_utils).
+    std::vector<std::string> callerRoleIds;
+    if (callerUser.contains("role_ids") && callerUser.at("role_ids").is_array()
+        && !callerUser.at("role_ids").empty())
+    {
+        callerRoleIds = ToStringVector(callerUser.at("role_ids"));
+    }
+    else if (callerUser.contains("roles") && callerUser.at("roles").is_array())
+    {
+        for (const auto& role : callerUser.at("roles"))
+        {
+            if (role.is_object() && role.contains("id") && role.at("id").is_string())
+            {
+                callerRoleIds.push_back(role.at("id").get<std::string>());
+            }
+        }
+    }
+
+    // The caller's live authority: (scope rank, permissions) per live role
+    // record. A missing role record contributes nothing; a corrupt one
+    // fails closed.
+    std::vector<std::pair<int, std::vector<std::string>>> callerAuthority;
+    for (const std::string& roleId : callerRoleIds)
+    {
+        auto key = KeyBuilder::Build("identity", "roles", roleId);
+        std::string stored;
+        if (!key.has_value() || !s_storage->Get(key.value(), stored))
+        {
+            continue;
+        }
+        json record;
+        try
+        {
+            record = json::parse(stored);
+        }
+        catch (const json::exception&)
+        {
+            return kAssignmentDeniedEnvelope;
+        }
+        callerAuthority.emplace_back(
+            ScopeRank(record.value("scope", std::string())),
+            ToStringVector(record.value("permissions", json::array())));
+    }
+
+    for (const Grant& grant : grants)
+    {
+        const int grantRank = ScopeRank(grant.scope);
+        for (const std::string& permission : grant.permissions)
+        {
+            bool established = false;
+            for (const auto& authority : callerAuthority)
+            {
+                if (authority.first >= grantRank
+                    && std::find(authority.second.begin(), authority.second.end(),
+                                 permission) != authority.second.end())
+                {
+                    established = true;
+                    break;
+                }
+            }
+            if (!established)
+            {
+                return kAssignmentDeniedEnvelope;
+            }
+        }
+    }
+    return {};
+}
+
+static std::string LegacyRoleId(const std::string& name); // defined below (Deterministic legacy role id)
 
 /**
  * @brief      Backfill the Role contract's required keys on user["roles"] in place
  *
  * For each element of user["roles"] (when it is an array), missing keys are
  * backfilled with deterministic values: id reuses the shared admin-role id
- * constant when name=="admin" (else a generated 32-hex uuid), tenant_id and
- * organization_id default to "default", created_at/updated_at to the epoch
- * constant, scope to "tenant". Existing name/permissions pass through
- * untouched so FlattenRolePermissions (ACL-CONTRACT-01) behavior is
- * unchanged. Users without a roles array (or with non-object entries) are
- * left as-is.
+ * constant when name=="admin" (else the name-derived LegacyRoleId — G1-03:
+ * never a per-read uuid mint, which gave the same stored record a new id on
+ * every read), tenant_id and organization_id default to "default",
+ * created_at/updated_at to the epoch constant, scope to "tenant". Existing
+ * name/permissions pass through untouched so the embedded display shape is
+ * stable across reads. Users without a roles array (or with non-object
+ * entries) are left as-is.
  *
  * @param      user   Stored user document (mutated in place)
  */
@@ -238,9 +716,16 @@ static void NormalizeEmbeddedRoles(json& user) noexcept
         if (!role.contains("id") || !role.at("id").is_string() ||
             role.at("id").get<std::string>().empty())
         {
-            const bool isAdminRole = role.contains("name") && role.at("name").is_string() &&
-                                     role.at("name").get<std::string>() == kAdminRoleName;
-            role["id"] = isAdminRole ? std::string(kAdminRoleId) : GenerateUserUuid();
+            // G1-03: deterministic, name-derived id — the sibling path's own
+            // LegacyRoleId remedy. A non-string or absent name reads as empty
+            // (a throwing value() would escape this noexcept helper) and
+            // derives the empty-name id; GenerateUserUuid is never called on
+            // this read path.
+            const std::string roleName = (role.contains("name") && role.at("name").is_string())
+                                             ? role.at("name").get<std::string>()
+                                             : std::string();
+            role["id"] = roleName == kAdminRoleName ? std::string(kAdminRoleId)
+                                                    : LegacyRoleId(roleName);
         }
         if (!role.contains("tenant_id"))       { role["tenant_id"]       = kRoleDefaultTenantId; }
         if (!role.contains("organization_id")) { role["organization_id"] = kRoleDefaultOrganizationId; }
@@ -434,7 +919,7 @@ static std::string GetCurrentTimestamp() noexcept
 }
 
 /**
- * @brief      Mint a rotating refresh credential and persist the latest-wins record (D-04)
+ * @brief      Mint a rotating refresh credential and build its session record (D-04/D-05)
  *
  * One refresh token per user: the record at identity/refresh_tokens/<userId>
  * is overwritten on every login/refresh, so issuing a new credential
@@ -442,37 +927,37 @@ static std::string GetCurrentTimestamp() noexcept
  * credential carries a random jti claim so two mints for the same user in the
  * same second still differ byte-for-byte.
  *
+ * The record {session_id, refresh_digest, updated_at} stores the SHA-256
+ * digest of the credential — never the credential itself (A-08/WR-10) — and
+ * is NOT written here: the commit goes through the SessionStore mutation the
+ * caller performs (ReplaceSession at login, RotateIfDigestMatches at
+ * refresh), the single writer of the identity/refresh_tokens/ records (D-02).
+ *
  * @param      userId    User the credential belongs to (record key + sub claim)
  * @param      tenantId  Tenant claim (from the current user document)
  * @param      orgId     Organization claim (from the current user document)
+ * @param      sessionId Session discriminator carried as the sid claim and stored in the record
  * @param      tokenOut  Output — the minted refresh credential (empty on failure)
+ * @param      recordOut Output — the built session record (valid only on success)
  *
  * @return     nullopt on success; the error-envelope JSON string on failure
  */
 static std::optional<std::string> IssueRefreshToken(const std::string& userId,
                                                     const std::string& tenantId,
                                                     const std::string& orgId,
-                                                    std::string&       tokenOut)
+                                                    const std::string& sessionId,
+                                                    std::string&       tokenOut,
+                                                    json&              recordOut)
 {
-    tokenOut = CreateRefreshToken(s_jwtSecret, userId, tenantId, orgId, kRefreshTokenExpirySeconds);
+    tokenOut = CreateRefreshToken(s_jwtSecret, userId, tenantId, orgId, kRefreshTokenExpirySeconds, sessionId);
     if (tokenOut.empty())
     {
         return std::optional<std::string>(R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})");
     }
 
-    auto keyResult = KeyBuilder::Build("identity", "refresh_tokens", userId);
-    if (!keyResult.has_value())
-    {
-        return std::optional<std::string>(R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
-    }
-
-    json record;
-    record["token"]      = tokenOut;
-    record["updated_at"] = GetCurrentTimestamp();
-    if (!s_storage->Put(keyResult.value(), record.dump()))
-    {
-        return std::optional<std::string>(R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
-    }
+    recordOut["session_id"]     = sessionId;
+    recordOut["refresh_digest"] = Sha256Hex(tokenOut);
+    recordOut["updated_at"]     = GetCurrentTimestamp();
     return std::nullopt;
 }
 
@@ -480,42 +965,13 @@ static std::optional<std::string> IssueRefreshToken(const std::string& userId,
 // Auth Handlers
 // ============================================================================
 
-/**
- * @brief      Flatten a user's role permissions per ACL-CONTRACT-01
- *
- * Walks user["roles"] (array of Role objects) and collects every string from
- * each role's permissions array in first-seen order, skipping duplicates so
- * overlapping roles contribute one entry. Users without a roles array yield
- * an empty list.
- *
- * @param      user   Stored user document
- *
- * @return     Flattened {domain}:{action} permission strings
- */
-static std::vector<std::string> FlattenRolePermissions(const json& user)
-{
-    std::vector<std::string> permissions;
-    if (!user.contains("roles") || !user.at("roles").is_array())
-    {
-        return permissions;
-    }
-    for (const auto& role : user.at("roles"))
-    {
-        if (!role.is_object() || !role.contains("permissions") || !role.at("permissions").is_array())
-        {
-            continue;
-        }
-        for (const auto& permission : role.at("permissions"))
-        {
-            if (permission.is_string() &&
-                std::find(permissions.begin(), permissions.end(), permission.get<std::string>()) == permissions.end())
-            {
-                permissions.push_back(permission.get<std::string>());
-            }
-        }
-    }
-    return permissions;
-}
+// 23.2-04 (A-05): the stale-embed flatten (FlattenRolePermissions) is
+// RETIRED from authorization use. The mint paths resolve permissions through
+// the ONE live-resolution owner in auth_utils (ResolveLivePermissions),
+// which reads the LIVE identity/roles records — the user-doc embeds are
+// display data only. Coverage intent is preserved: first-seen deduplicated
+// merging of role permissions now lives in LivePermissionsFromRoleIds
+// (auth_utils.cpp).
 
 // ============================================================================
 // Seeded-account roles
@@ -560,29 +1016,88 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         std::string pass  = req["password"].get<std::string>();
 
         std::string userId;
-        if (!s_storage->Get("identity/users_by_email/"+email, userId))
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
-
-        auto ukr = KeyBuilder::Build("identity", "users", userId);
-        if (!ukr.has_value()) return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+        // A-20: login resolves through the SAME normalized identity the
+        // index writes use — EmailIndexKey (one home for the rule). The
+        // verbatim concatenation missed the hyphen-stripped index row for
+        // any email containing a hyphen.
+        auto loginEmailKey = EmailIndexKey(email);
         std::string userStr;
-        if (!s_storage->Get(ukr.value(), userStr))
+        bool accountFound = false;
+        // P-03 (G1-02): a read failure is never absence — TryGet separates a
+        // storage fault from a missing account, exactly like the refresh
+        // path. Only NotFound falls through to the equal-work dummy branch;
+        // an Error answers STORAGE_ERROR instead of masquerading as bad
+        // credentials (and skipping the KDF work).
+        if (loginEmailKey.has_value()) {
+            const ReadResult indexProbe = s_storage->TryGet(loginEmailKey.value(), userId);
+            if (indexProbe == ReadResult::Error) {
+                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            }
+            if (indexProbe == ReadResult::Found) {
+                auto ukr = KeyBuilder::Build("identity", "users", userId);
+                if (ukr.has_value()) {
+                    const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
+                    if (userProbe == ReadResult::Error) {
+                        return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                    }
+                    accountFound = (userProbe == ReadResult::Found);
+                }
+            }
+        }
+
+        // A-19/WR-11/IN-05 (equal-work discipline): BOTH branches flow
+        // through ONE PBKDF2 path. A missing account verifies against the
+        // fixed dummy hash — a non-credential literal that exists so the
+        // KDF work matches the wrong-password branch — and the dummy
+        // result is discarded (the work is the point, never the outcome).
+        // The byte-identical INVALID_CREDENTIALS envelope answers both, so
+        // neither the response body nor the work performed reveals whether
+        // the account exists.
+        json u = accountFound ? json::parse(userStr) : json::object();
+        const bool passwordOk = VerifyPassword(
+            pass, accountFound ? BuildStoredHash(u) : kDummyVerificationHash);
+        if (!accountFound || !passwordOk)
             return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
 
-        json u = json::parse(userStr);
-        if (!VerifyPassword(pass, BuildStoredHash(u)))
+        // A-04 (disabled half): only an active account may sign in. The gate
+        // sits AFTER the PBKDF2 work and answers with the byte-identical
+        // INVALID_CREDENTIALS envelope — no account-status oracle in the
+        // body and no timing split (the equal-work discipline). The same
+        // precondition is revalidated inside the serialized commit (P-11).
+        if (u.value("status", std::string()) != kUserStatusActive)
             return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
 
-        std::vector<std::string> permissions = FlattenRolePermissions(u);
-        std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions);
+        const std::string sessionId = GenerateSessionId();
+        if (sessionId.empty())
+            return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
+
+        // A-05: resolve the minted token's permissions from the LIVE role
+        // records through the ONE live-resolution owner — never the user
+        // doc's embedded snapshots (display data only).
+        std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
+        std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions, sessionId);
         if (tok.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
-        // D-04: login issues the access + rotating refresh pair; the mint
-        // overwrites the latest-wins record, invalidating any previous login's
-        // refresh credential.
+        // D-04/D-15: login issues the access + rotating refresh pair; the
+        // record write goes through the ONE serialized mechanism (D-02) —
+        // latest-login-wins, invalidating any previous login's session.
         std::string refreshTok;
-        if (auto err = IssueRefreshToken(userId, u.value("tenant_id",""), u.value("organization_id",""), refreshTok))
+        json sessionRecord;
+        if (auto err = IssueRefreshToken(userId, u.value("tenant_id",""), u.value("organization_id",""), sessionId, refreshTok, sessionRecord))
             return *err;
+
+        const SessionMutationResult committed = s_sessionStore->ReplaceSession(userId, sessionRecord);
+        if (committed == SessionMutationResult::NoMatch)
+        {
+            // The account was deleted or disabled between the credential
+            // check and the serialized commit (P-11) — same denial envelope,
+            // nothing written.
+            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+        }
+        if (committed == SessionMutationResult::StorageError)
+        {
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
@@ -592,8 +1107,36 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
       catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
 }
 
-static std::string auth_logout(const RequestContext&, const std::string&, const std::string&, const std::string&)
-{ return R"({"success":true})"; }
+/**
+ * @brief      Revoke the caller's session (CR-01/D-15): logout deletes the session record
+ *
+ * The session dies when the record dies: the stored digest is gone, so the
+ * refresh credential is dead, and the sid no longer matches any record. The
+ * revoke is conditional on the sid under the mutex (D-02): a superseded
+ * session can never delete or restore its successor — a NoMatch logout
+ * answers the SAME success envelope with NO storage mutation, revealing
+ * nothing. A genuinely absent record is idempotent success; a failed read or
+ * Delete is a STORAGE_ERROR, never success.
+ */
+static std::string auth_logout(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
+{
+    if (ctx.userId.empty())
+        return R"({"error":{"code":"UNAUTHORIZED","message":"No authenticated user"}})";
+
+    switch (s_sessionStore->RevokeIfSessionMatches(ctx.userId, ctx.sessionId))
+    {
+        case SessionMutationResult::Success:
+            // Idempotent: covers the genuinely-absent record too.
+            return R"({"success":true})";
+        case SessionMutationResult::NoMatch:
+            // Superseded (or sid-less pre-upgrade token): reveal nothing,
+            // touch nothing — the successor's session survives.
+            return R"({"success":true})";
+        case SessionMutationResult::StorageError:
+        default:
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+    }
+}
 
 static std::string auth_getCurrentUser(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
 {
@@ -602,11 +1145,29 @@ static std::string auth_getCurrentUser(const RequestContext& ctx, const std::str
     if (!ukr.has_value()) return R"({"error":{"code":"NOT_FOUND","message":"Invalid user ID"}})";
     std::string userStr;
     if (!s_storage->Get(ukr.value(), userStr)) return R"({"error":{"code":"NOT_FOUND","message":"User not found"}})";
-    json u = json::parse(userStr); StripPasswordFields(u); NormalizeEmbeddedRoles(u); return u.dump();
+    // A-17 (handler half): a corrupt stored record answers the existing
+    // error envelope — the parse is contained here, and the dispatch
+    // boundary is the belt.
+    json u;
+    try
+    {
+        u = json::parse(userStr);
+    }
+    catch (const json::exception&)
+    {
+        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+    }
+    StripPasswordFields(u); NormalizeEmbeddedRoles(u); return u.dump();
 }
 
 static std::string auth_refreshToken(const RequestContext&, const std::string&, const std::string&, const std::string& body)
 {
+    // All post-validation denials share ONE envelope — absent, superseded,
+    // legacy-record and disabled-account refreshes are indistinguishable (no
+    // state oracle).
+    static constexpr const char* kInvalidRefresh =
+        R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
+
     try {
         json req = json::parse(body);
         // D-03: the wire field is refresh_token; the legacy token field no
@@ -616,48 +1177,89 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         std::string presented = req["refresh_token"].get<std::string>();
 
         // D-04: STRICT validation — zero leeway; the stored latest-wins record
-        // is the single validity notion. Then re-resolve the user's CURRENT
-        // roles from storage — never carry the old credential's perms claim,
-        // so a revoked role dies at the next refresh.
+        // is the single validity notion.
         RequestContext ctx;
         if (!ValidateJwtToken(presented, s_jwtSecret, ctx, 0))
             return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
 
-        auto rrKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
-        if (!rrKey.has_value())
-            return R"({"error":{"code":"INVALID_TOKEN","message":"No active session — sign in again"}})";
-        std::string recordStr;
-        if (!s_storage->Get(rrKey.value(), recordStr))
-            return R"({"error":{"code":"INVALID_TOKEN","message":"No active session — sign in again"}})";
-        json record = json::parse(recordStr);
-        std::string stored = record.value("token", std::string());
-        // Constant-time compare: equal sizes first, then CRYPTO_memcmp. A
-        // mismatch means the presented credential was superseded (rotated or
-        // a newer login) — there is no window where both are valid.
-        if (stored.size() != presented.size() ||
-            CRYPTO_memcmp(stored.data(), presented.data(), presented.size()) != 0)
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
+        // A-07/IN-06: only a refresh-typed credential may rotate — an access
+        // token is a capability for API calls, never a refresh credential.
+        if (ctx.tokenType != kTokenTypeRefresh)
+            return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
 
+        // A-04 (disabled half): the account must be active BEFORE any
+        // mutation — a denied refresh consumes nothing. An unreadable user
+        // row is a STORAGE_ERROR (a read failure is never absence, P-03); a
+        // missing, corrupt or non-active account is the shared denial
+        // envelope above.
         auto ukr = KeyBuilder::Build("identity", "users", ctx.userId);
-        if (!ukr.has_value()) return R"({"error":{"code":"INVALID_TOKEN","message":"Account no longer exists"}})";
+        if (!ukr.has_value()) return kInvalidRefresh;
         std::string userStr;
-        if (!s_storage->Get(ukr.value(), userStr))
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Account no longer exists"}})";
+        const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
+        if (userProbe == ReadResult::Error)
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        if (userProbe == ReadResult::NotFound) return kInvalidRefresh;
+        json u;
+        try { u = json::parse(userStr); }
+        catch (const json::exception&) { return kInvalidRefresh; }
+        if (u.value("status", std::string()) != kUserStatusActive) return kInvalidRefresh;
 
-        json u = json::parse(userStr);
-        std::vector<std::string> permissions = FlattenRolePermissions(u);
-        std::string nw = CreateJwtToken(s_jwtSecret, ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), kTokenExpirySeconds, permissions);
+        // The stored record's session_id — rotation PRESERVES the session (a
+        // device refreshing must not evict itself, D-15). A record without a
+        // session_id (pre-upgrade plaintext shape) is rejected on read: the
+        // credential is revoked and the client must re-login once (A-08/A-15).
+        auto rrKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
+        if (!rrKey.has_value()) return kInvalidRefresh;
+        std::string recordStr;
+        const ReadResult recordProbe = s_storage->TryGet(rrKey.value(), recordStr);
+        if (recordProbe == ReadResult::Error)
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        if (recordProbe == ReadResult::NotFound) return kInvalidRefresh;
+        json record;
+        try { record = json::parse(recordStr); }
+        catch (const json::exception&) { return kInvalidRefresh; }
+        const std::string sessionId = record.value("session_id", std::string());
+        if (sessionId.empty()) return kInvalidRefresh;
+
+        // A-05: re-resolve the user's CURRENT roles from the LIVE role
+        // records through the ONE live-resolution owner — never carry the
+        // old credential's perms claim and never the user doc's embedded
+        // snapshots, so a revoked role dies at the next refresh (and, with
+        // the middleware's per-request re-resolution, at the next
+        // authenticated request).
+        std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
+
+        // P-04 mint-before-commit: ONE complete candidate pair (preserved sid,
+        // fresh jti) is minted BEFORE the serialized mutation, and only
+        // RotateIfDigestMatches can install the candidate's digest — so the
+        // persisted digest always matches the credential this response
+        // returns, and every failure leaves the previous digest intact.
+        std::string nw = CreateJwtToken(s_jwtSecret, ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), kTokenExpirySeconds, permissions, sessionId);
         if (nw.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
 
-        // Rotation: mint the NEW refresh credential and overwrite the record —
-        // the previous credential dies with the same Put.
-        std::string newRefresh;
-        if (auto err = IssueRefreshToken(ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), newRefresh))
+        std::string candidateRefresh;
+        json candidateRecord;
+        if (auto err = IssueRefreshToken(ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), sessionId, candidateRefresh, candidateRecord))
             return *err;
+
+        const SessionMutationResult rotation =
+            s_sessionStore->RotateIfDigestMatches(ctx.userId, Sha256Hex(presented), candidateRecord);
+        if (rotation == SessionMutationResult::NoMatch)
+        {
+            // Absent, superseded, legacy or mismatched — one envelope; the
+            // candidate is discarded and the previous digest untouched.
+            return kInvalidRefresh;
+        }
+        if (rotation == SessionMutationResult::StorageError)
+        {
+            // The previous digest is intact — the client can retry with the
+            // same refresh credential (the P-04 no-strand contract).
+            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+        }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
-        json r; r["access_token"]=nw; r["refresh_token"]=newRefresh; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
+        json r; r["access_token"]=nw; r["refresh_token"]=candidateRefresh; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
         return r.dump();
     } catch (const json::parse_error&) { return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})"; }
       catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
@@ -684,7 +1286,8 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
 static constexpr unsigned int kUuidHexLength    = 32;
 static constexpr uint8_t      kHexDigitMax      = 15;
 static constexpr const char*  kHexChars         = "0123456789abcdef";
-static constexpr const char*  kUserStatusActive = "active";
+// kUserStatusActive lives in identity/SessionStore.hpp — one home shared
+// with the session-commit precondition (P-11).
 
 /// Generate a random UUID (32 hex characters, no hyphens)
 static std::string GenerateUserUuid() noexcept
@@ -767,6 +1370,18 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
             if (!ResolveRoleIds(allowed.at("role_ids"), roles, validationError))
             {
                 return InvalidRequestError(validationError);
+            }
+            // 23.2-05: role assignment is privilege delegation — the ONE
+            // assignment gate (target scope, role ownership, scope
+            // establishment, ceiling, caller provenance) runs before any
+            // write, so a denial leaves nothing behind. The create path
+            // stamps the target tenant from the caller's context.
+            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+                ctx, ctx.tenantId, ToStringVector(allowed.at("role_ids")),
+                UnionRolePermissions(roles), std::string(), std::string());
+            if (!assignmentDenial.empty())
+            {
+                return assignmentDenial;
             }
         }
 
@@ -906,22 +1521,26 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
         try
         {
             item = json::parse(v);
+            // Backfill multi-tenant fields for records created before tenant
+            // stamping was added to create handlers (same as the generated stub).
+            if (!item.contains("tenant_id"))       { item["tenant_id"] = "default"; }
+            if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
+            // Tenant isolation (WR-03, un-deferred for the identity routes per
+            // review): the list serves ONLY the caller's tenant — the same
+            // missing-tenant-counts-as-default rule as the parent-domain list
+            // handlers (restaurant_pos_handlers.cpp precedent). The
+            // RowTenantId read stays INSIDE this per-record try (G1-05): it
+            // throws on a type-violating tenant_id, and one bad row is
+            // skipped per the documented contract instead of aborting the
+            // whole list.
+            if (RowTenantId(item) != ctx.tenantId)
+            {
+                continue;
+            }
         }
         catch (const json::exception&)
         {
             continue; // skip malformed records rather than fail the whole list
-        }
-        // Backfill multi-tenant fields for records created before tenant
-        // stamping was added to create handlers (same as the generated stub).
-        if (!item.contains("tenant_id"))       { item["tenant_id"] = "default"; }
-        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        // Tenant isolation (WR-03, un-deferred for the identity routes per
-        // review): the list serves ONLY the caller's tenant — the same
-        // missing-tenant-counts-as-default rule as the parent-domain list
-        // handlers (restaurant_pos_handlers.cpp precedent).
-        if (RowTenantId(item) != ctx.tenantId)
-        {
-            continue;
         }
         // Cursor pagination (scan order is key order = id order, so the
         // lexicographic comparison chains pages without gaps or repeats).
@@ -1085,6 +1704,18 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
             {
                 return InvalidRequestError(validationError);
             }
+            // 23.2-05: the ONE assignment gate before any mutation — a
+            // denial leaves the user record and the email index
+            // byte-identical. A cross-tenant target keeps the NOT_FOUND
+            // envelope the path already answers (checked above; the gate
+            // enforces the same rule uniformly).
+            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+                ctx, RowTenantId(updated), ToStringVector(allowed.at("role_ids")),
+                UnionRolePermissions(roles), std::string(), std::string());
+            if (!assignmentDenial.empty())
+            {
+                return assignmentDenial;
+            }
             updated["roles"] = roles;
             allowed.erase("role_ids");
         }
@@ -1200,7 +1831,10 @@ static std::string users_delete(const RequestContext& ctx, const std::string& /*
                 deletes.push_back(emailKey.value());
             }
         }
-        if (!s_storage->WriteBatch({}, deletes))
+        // D-15c: the session record dies in the SAME batch as the user row
+        // and the login index — administrative revocation is atomic with the
+        // account removal, through the ONE session-mutation mechanism.
+        if (s_sessionStore->RevokeWithUser(id, {}, deletes) != SessionMutationResult::Success)
         {
             return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
         }
@@ -1345,6 +1979,20 @@ static std::string roles_create(const RequestContext& ctx, const std::string& /*
         role["created_at"] = GetCurrentTimestamp();
         role["updated_at"] = role["created_at"];
 
+        // 23.2-05: the ONE assignment gate on the record being minted —
+        // the new role IS the POST-PATCH effective role (A-03: the
+        // ceiling over its full permission set, the scope/organization
+        // rules over its own fields). Runs before the row is written.
+        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+            ctx, ctx.tenantId, std::vector<std::string>(),
+            ToStringVector(role.value("permissions", json::array())),
+            role.value("scope", std::string()),
+            role.value("organization_id", std::string()));
+        if (!assignmentDenial.empty())
+        {
+            return assignmentDenial;
+        }
+
         auto keyResult = KeyBuilder::Build("identity", "roles", id);
         if (!keyResult.has_value())
         {
@@ -1373,6 +2021,13 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
+    // A-03: the canonical admin role is infrastructural — modifiable by no
+    // caller, and the identity compare happens AFTER normalization so a
+    // hyphenated spelling of the canonical id cannot reach the same row.
+    if (IsCanonicalAdminRoleId(id))
+    {
+        return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be modified"}})";
+    }
     auto keyResult = KeyBuilder::Build("identity", "roles", id);
     if (!keyResult.has_value())
     {
@@ -1399,6 +2054,19 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
         }
         updated.update(allowed);
         updated["updated_at"] = GetCurrentTimestamp();
+        // 23.2-05: the ONE assignment gate on the POST-PATCH effective
+        // role (merged stored + patch) — a scope-only change with no
+        // permission delta is still an expansion and is evaluated. Runs
+        // before the row is written, so a denial leaves it byte-identical.
+        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
+            ctx, RowTenantId(updated), std::vector<std::string>(),
+            ToStringVector(updated.value("permissions", json::array())),
+            updated.value("scope", std::string()),
+            updated.value("organization_id", std::string()));
+        if (!assignmentDenial.empty())
+        {
+            return assignmentDenial;
+        }
         if (!s_storage->Put(keyResult.value(), updated.dump()))
         {
             return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
@@ -1424,8 +2092,11 @@ static std::string roles_delete(const RequestContext& ctx, const std::string& /*
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // The canonical admin role is infrastructural — the seeded admin
     // user embeds it and the seed re-creates it on restart, so deleting
-    // it only breaks the running instance's Role screens.
-    if (id == kAdminRoleId)
+    // it only breaks the running instance's Role screens. A-03: the
+    // compare is the NORMALIZED identity (a hyphenated spelling of the
+    // canonical id reaches the same storage key and must trip the same
+    // protection).
+    if (IsCanonicalAdminRoleId(id))
     {
         return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be deleted"}})";
     }
@@ -1459,16 +2130,247 @@ static std::string roles_delete(const RequestContext& ctx, const std::string& /*
 }
 
 // ============================================================================
-// init_identity_overrides — called from generated Initialize()
+// Deployment-mode-gated seeds + secure production bootstrap (D-03)
 // ============================================================================
 
-void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
-{
-    s_storage = locator.GetService<IStorageEngine>(Fnv1a("StorageEngine"));
-    auto* s = locator.GetService<std::string>(Fnv1a("JwtSecret"));
-    if (s) s_jwtSecret = *s;
-    if (!s_storage) return;
+/// Bootstrap completion marker key segments (P-05): the marker at
+/// identity/bootstrap/completed is written IN THE SAME WriteBatch as the
+/// administrator account, so deleting or renaming the admin and restarting
+/// with the bootstrap credentials still supplied can never recreate it. The
+/// marker — not email absence — is the completion gate.
+static constexpr const char* kBootstrapMarkerEntity = "bootstrap";
+static constexpr const char* kBootstrapMarkerId     = "completed";
 
+/**
+ * @brief      Build the authoritative canonical admin role row (P-02)
+ *
+ * The one identity/roles record shape every writer uses: the dev/test seed
+ * and the production bootstrap write the same row when absent, so a freshly
+ * bootstrapped administrator resolves live permissions exactly like a
+ * seeded one.
+ *
+ * @return     The canonical admin role document
+ */
+static json CanonicalAdminRoleRow()
+{
+    json r;
+    r["id"]              = kAdminRoleId;
+    r["name"]            = kAdminRoleName;
+    r["permissions"]     = json::array({kAdminWildcardPermission});
+    r["tenant_id"]       = kRoleDefaultTenantId;
+    r["organization_id"] = kRoleDefaultOrganizationId;
+    r["created_at"]      = kRoleDefaultTimestamp;
+    r["updated_at"]      = kRoleDefaultTimestamp;
+    r["scope"]           = kRoleDefaultScope;
+    return r;
+}
+
+/**
+ * @brief      Validate a stored canonical admin role row before relying on it
+ *
+ * A row that does not parse, or that is missing any field the live
+ * consumers (roles list, assignment resolution, permission flattening) and
+ * the generated Dart client require, is corrupt: the caller fails the
+ * bootstrap loudly rather than overwriting an existing role (P-02).
+ *
+ * @param      stored  Raw stored role document
+ * @return     true when the row parses with every required field present
+ */
+static bool CanonicalRoleRowIsValid(const std::string& stored)
+{
+    try
+    {
+        json r = json::parse(stored);
+        return r.is_object() && r.contains("id") && r.contains("name") &&
+               r.contains("permissions") && r.at("permissions").is_array() &&
+               r.contains("tenant_id") && r.contains("organization_id") &&
+               r.contains("created_at") && r.contains("updated_at") &&
+               r.contains("scope");
+    }
+    catch (const json::exception&)
+    {
+        return false;
+    }
+}
+
+/**
+ * @brief      Stamp the shared administrator credential/authorization fields
+ *
+ * One home for the record shape every password-capable writer in this file
+ * produces: password material from a server-side hash, the wildcard admin
+ * role assignment, active status, default tenancy. Neither the hash value
+ * nor anything derived from it is ever logged.
+ *
+ * @param      u     User document to stamp (id/email/display_name already set)
+ * @param      hash  Server-side password hash for the account
+ */
+static void StampAdminCredential(json& u, const PasswordHash& hash)
+{
+    u["role"]                = "admin";
+    u["roles"]                = DefaultAdminRoles();
+    u["status"]              = kUserStatusActive;
+    u["tenant_id"]           = kRoleDefaultTenantId;
+    u["organization_id"]      = kRoleDefaultOrganizationId;
+    u["password_hash"]       = HexEncode(std::string(hash.hash.begin(), hash.hash.end()));
+    u["password_salt"]        = HexEncode(std::string(hash.salt.begin(), hash.salt.end()));
+    u["password_iterations"] = hash.iterations;
+}
+
+/**
+ * @brief      One-time secure production administrator bootstrap (D-03/P-02/P-05)
+ *
+ * Runs ONLY in production mode; no fixture credentials are ever created
+ * there. The administrator comes exclusively from the bootstrap credentials
+ * the server entry point consumed from the environment and registered in
+ * the locator — this path never reads the environment itself (B-C i).
+ * Completion is gated by a marker key written atomically WITH the account,
+ * so a restart after deletion cannot recreate a removed administrator, and
+ * the canonical admin role row is written in the same transaction when
+ * absent (production skips the dev/test seed, so without it the fresh admin
+ * could never resolve live permissions).
+ *
+ * @param      locator  Service locator carrying the bootstrap credentials
+ */
+static void BootstrapProductionAdministrator(IServiceLocator& locator)
+{
+    // P-05 completion gate: the marker (not email absence) decides. Fail
+    // closed on an unreadable state — no partial writes.
+    auto markerKey = KeyBuilder::Build("identity", kBootstrapMarkerEntity, kBootstrapMarkerId);
+    if (!markerKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap completion marker key");
+        return;
+    }
+    std::string markerValue;
+    const ReadResult markerProbe = s_storage->TryGet(markerKey.value(), markerValue);
+    if (markerProbe == ReadResult::Found)
+    {
+        return;
+    }
+    if (markerProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Bootstrap completion marker unreadable — skipping administrator bootstrap");
+        return;
+    }
+
+    // Credentials come from the locator only (B-C i): the server entry
+    // point consumed the environment and cleared it before plugin init. The
+    // entry point already logged the one informational line when they are
+    // absent, so the no-credentials case stays silent here.
+    auto* bootstrapEmail    = locator.GetService<std::string>(Fnv1a("AdminBootstrapEmail"));
+    auto* bootstrapPassword = locator.GetService<std::string>(Fnv1a("AdminBootstrapPassword"));
+    if (bootstrapEmail == nullptr || bootstrapPassword == nullptr ||
+        bootstrapEmail->empty() || bootstrapPassword->empty())
+    {
+        return;
+    }
+
+    // A user already at the bootstrap email without the marker (the
+    // marker-lost case): name the conflict and skip — never overwrite.
+    auto emailKey = EmailIndexKey(*bootstrapEmail);
+    if (!emailKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap email index key");
+        return;
+    }
+    std::string existingId;
+    const ReadResult emailProbe = s_storage->TryGet(emailKey.value(), existingId);
+    if (emailProbe == ReadResult::Found)
+    {
+        SPDLOG_ERROR("Bootstrap skipped: a user already exists at the bootstrap email");
+        return;
+    }
+    if (emailProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Bootstrap email index unreadable — skipping administrator bootstrap");
+        return;
+    }
+
+    // P-02: the authoritative canonical admin role row must exist for the
+    // fresh administrator to resolve live permissions. Validate an existing
+    // row before relying on it; never overwrite one.
+    auto roleKey = KeyBuilder::Build("identity", "roles", kAdminRoleId);
+    if (!roleKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the canonical admin role key");
+        return;
+    }
+    bool writeRoleRow = false;
+    std::string storedRole;
+    const ReadResult roleProbe = s_storage->TryGet(roleKey.value(), storedRole);
+    if (roleProbe == ReadResult::Error)
+    {
+        SPDLOG_ERROR("Canonical admin role row unreadable — skipping administrator bootstrap");
+        return;
+    }
+    if (roleProbe == ReadResult::Found)
+    {
+        if (!CanonicalRoleRowIsValid(storedRole))
+        {
+            SPDLOG_ERROR("Canonical admin role row is corrupt — skipping administrator bootstrap");
+            return;
+        }
+    }
+    else
+    {
+        writeRoleRow = true;
+    }
+
+    // Server-side hash — this seed path is the only password-capable writer.
+    const PasswordHash hash = HashPassword(*bootstrapPassword);
+    if (hash.salt.empty())
+    {
+        SPDLOG_ERROR("Failed to hash the bootstrap password — skipping administrator bootstrap");
+        return;
+    }
+    json u;
+    u["id"]           = GenerateUserUuid();
+    u["email"]        = *bootstrapEmail;
+    u["display_name"] = *bootstrapEmail;
+    StampAdminCredential(u, hash);
+    u["created_at"] = GetCurrentTimestamp();
+    u["updated_at"] = GetCurrentTimestamp();
+    auto userKey = KeyBuilder::Build("identity", "users", u["id"].get<std::string>());
+    if (!userKey.has_value())
+    {
+        SPDLOG_ERROR("Failed to build the bootstrap user key");
+        return;
+    }
+
+    // ONE atomic transaction (P-02 + P-05): account + email index + (role
+    // row when absent) + completion marker succeed or fail together. A
+    // false batch result leaves all of them absent.
+    std::vector<std::pair<std::string, std::string>> puts{
+        {userKey.value(), u.dump()},
+        {emailKey.value(), u["id"].get<std::string>()},
+        {markerKey.value(), GetCurrentTimestamp()}};
+    if (writeRoleRow)
+    {
+        puts.emplace_back(roleKey.value(), CanonicalAdminRoleRow().dump());
+    }
+    if (!s_storage->WriteBatch(puts, {}))
+    {
+        SPDLOG_ERROR("Failed to bootstrap administrator account");
+        return;
+    }
+    SPDLOG_INFO("Bootstrapped administrator account");
+    if (writeRoleRow)
+    {
+        SPDLOG_INFO("Bootstrapped canonical admin role");
+    }
+}
+
+/**
+ * @brief      Seed the dev/test identity fixtures (D-03)
+ *
+ * Runs ONLY in Development/Test mode — the explicit authorization for
+ * fixture credentials. Production never calls this: it creates no known
+ * credentials (the administrator comes exclusively from the secure
+ * bootstrap). Every write's result is checked and no log line carries a
+ * credential value or a credential-bearing identifier.
+ */
+static void SeedDevelopmentFixtures()
+{
     // Seed admin if DB empty
     if (s_storage->Scan(KeyBuilder::MakePrefix("identity", "users")).empty())
     {
@@ -1476,23 +2378,33 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         if (!hr.salt.empty())
         {
             json u; u["id"]="admin-00000000000000000000000000000001"; u["email"]="admin";
-            u["display_name"]="Admin"; u["tenant_id"]="default"; u["organization_id"]="default";
-            u["role"]="admin"; u["roles"]=DefaultAdminRoles(); u["status"]="active"; u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
-            u["password_hash"]=HexEncode(std::string(hr.hash.begin(),hr.hash.end()));
-            u["password_salt"]=HexEncode(std::string(hr.salt.begin(),hr.salt.end()));
-            u["password_iterations"]=hr.iterations;
+            u["display_name"]="Admin";
+            StampAdminCredential(u, hr);
+            u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
             auto uk = KeyBuilder::Build("identity","users",u["id"].get<std::string>());
             auto ek = KeyBuilder::Build("identity","users_by_email","admin");
             if (uk.has_value() && ek.has_value())
             {
-                s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{});
-                SPDLOG_INFO("Seeded admin user (email: admin, password: admin)");
+                if (s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{}))
+                {
+                    SPDLOG_INFO("Seeded admin user (email: {})", u["email"].get<std::string>());
+                }
+                else
+                {
+                    SPDLOG_ERROR("Failed to seed the admin user fixture");
+                }
             }
         }
     }
 
-    // Seed touch-pos PIN quick-login user if absent (dev PIN 0000). Seeded
-    // independently of the empty-DB check so existing dev databases get it too.
+    // Seed touch-pos PIN quick-login user if absent. Seeded independently of
+    // the empty-DB check so existing dev databases get it too.
+    //
+    // Phase 25 SCAF-01 handoff (owner directive): this fixture's PHYSICAL
+    // RELOCATION to its owning product module is Phase 25's scoped work —
+    // do not front-run it here. This phase's deliverable is the mode gate
+    // (dev/test only) and the never-log rule; the fixture stays in the
+    // scaffold until the touch-pos setup applier receives it.
     {
         std::string existingPinUser;
         auto pk = KeyBuilder::Build("identity", "users_by_email", "pin_user_0000@touchpos.local");
@@ -1502,17 +2414,24 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
             if (!hr.salt.empty())
             {
                 json u; u["id"]=GenerateUserUuid(); u["email"]="pin_user_0000@touchpos.local";
-                u["display_name"]="Pin User"; u["tenant_id"]="default"; u["organization_id"]="default";
-                u["role"]="admin"; u["roles"]=DefaultAdminRoles(); u["status"]="active"; u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
-                u["password_hash"]=HexEncode(std::string(hr.hash.begin(),hr.hash.end()));
-                u["password_salt"]=HexEncode(std::string(hr.salt.begin(),hr.salt.end()));
-                u["password_iterations"]=hr.iterations;
+                u["display_name"]="Pin User";
+                StampAdminCredential(u, hr);
+                u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
                 auto uk = KeyBuilder::Build("identity","users",u["id"].get<std::string>());
                 auto ek = KeyBuilder::Build("identity","users_by_email","pin_user_0000@touchpos.local");
                 if (uk.has_value() && ek.has_value())
                 {
-                    s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{});
-                    SPDLOG_INFO("Seeded touch-pos PIN user (email: pin_user_0000@touchpos.local, PIN: 0000)");
+                    if (s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{}))
+                    {
+                        // The fixture's EMAIL CONTAINS the PIN value, so
+                        // logging it would leak the credential (P-05) —
+                        // identifiers only, never the email or the PIN.
+                        SPDLOG_INFO("Seeded touch-pos PIN user (dev/test fixture)");
+                    }
+                    else
+                    {
+                        SPDLOG_ERROR("Failed to seed the touch-pos PIN user fixture");
+                    }
                 }
             }
         }
@@ -1531,16 +2450,50 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         if (rk.has_value() && !s_storage->Get(rk.value(), existingRole) &&
             s_storage->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty())
         {
-            json r; r["id"]=kAdminRoleId; r["name"]=kAdminRoleName;
-            r["permissions"]=json::array({kAdminWildcardPermission});
-            r["tenant_id"]="default"; r["organization_id"]="default";
-            r["created_at"]="2026-01-01T00:00:00Z"; r["updated_at"]="2026-01-01T00:00:00Z";
-            r["scope"]="tenant";
-            if (s_storage->Put(rk.value(), r.dump()))
+            if (s_storage->Put(rk.value(), CanonicalAdminRoleRow().dump()))
             {
                 SPDLOG_INFO("Seeded admin role (id: {}, scope: tenant, permission: *:*)", kAdminRoleId);
             }
+            else
+            {
+                SPDLOG_ERROR("Failed to seed the canonical admin role");
+            }
         }
+    }
+}
+
+// ============================================================================
+// init_identity_overrides — called from generated Initialize()
+// ============================================================================
+
+void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
+{
+    s_storage = locator.GetService<IStorageEngine>(Fnv1a("StorageEngine"));
+    auto* s = locator.GetService<std::string>(Fnv1a("JwtSecret"));
+    if (s) s_jwtSecret = *s;
+    if (!s_storage) return;
+
+    // P-04 store lifetime: rebind the session-mutation mechanism to the
+    // registered engine — ONE instance, shared by every session mutation;
+    // test fixtures re-init it the same way on every init call.
+    s_sessionStore.emplace(*s_storage);
+
+    // D-03: deployment mode is resolved from the locator exactly like the
+    // JWT secret — never from the environment here. An absent service means
+    // Production (fail-safe: the seed path never authorizes itself).
+    DeploymentMode mode = DeploymentMode::Production;
+    if (auto* registeredMode = locator.GetService<DeploymentMode>(Fnv1a("DeploymentMode")))
+    {
+        mode = *registeredMode;
+    }
+
+    if (mode == DeploymentMode::Production)
+    {
+        BootstrapProductionAdministrator(locator);
+    }
+    else
+    {
+        SeedDevelopmentFixtures();
     }
 
     pm->RegisterHandler("POST", "/api/v1/auth/login",    "auth_login",         auth_login,         "Identity", kOverrideHandlerPriority);

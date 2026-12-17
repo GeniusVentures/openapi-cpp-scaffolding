@@ -10,13 +10,14 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
+
+#include <openssl/rand.h>
 
 #include "Platform.hpp"
 #include "singleton/PluginManager.hpp"
@@ -25,6 +26,7 @@
 #include "storage/RocksDBEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "base/http_error_status.hpp"
+#include "base/DeploymentMode.hpp"
 #include "nlohmann/json.hpp"
 #include "identity/auth_utils.hpp"
 #include "logging.hpp"
@@ -45,6 +47,67 @@ std::string g_exeDir;
 
 /// JWT signing secret — loaded from environment or config file.
 std::string g_jwtSecret;
+
+/// Storage engine — registered in the service locator at startup and held
+/// here for the per-request session/permission check (the JwtSecret global
+/// pattern: the request path resolves services through file-scope globals
+/// rather than threading state through HttpSession). Null at request time
+/// fails closed (D-05 item 4).
+IStorageEngine* g_storageEngine = nullptr;
+
+/// Deployment mode (D-03) — loaded from GENIUS_DEPLOYMENT_MODE; Production is
+/// the fail-safe default. Registered in the service locator so plugins
+/// (identity seed gating) consume it exactly like JwtSecret.
+DeploymentMode g_deploymentMode = DeploymentMode::Production;
+
+/// Production administrator bootstrap email (P-05) — consumed from
+/// GENIUS_ADMIN_EMAIL once at startup, delivered to the identity plugin
+/// through the locator, then cleared from the environment. Empty when the
+/// variable was not set.
+std::string g_adminBootstrapEmail;
+
+/// Production administrator bootstrap password (P-05) — consumed from
+/// GENIUS_ADMIN_PASSWORD once at startup, delivered to the identity plugin
+/// through the locator, then cleared from the environment. Never logged.
+std::string g_adminBootstrapPassword;
+
+// ============================================================================
+// JWT secret constants (A-10/WR-12, P-08/B-H)
+// ============================================================================
+
+/// Minimum JWT signing-secret length in characters — 256 bits of material.
+/// Pre-existing configured keys of at least this length are accepted as-is
+/// (B-H: the 64-hex shape is the generator's own format, never a demand on
+/// operator configuration).
+constexpr size_t kJwtSecretMinChars = 32;
+
+/// CSPRNG material length for the generated fallback secret (RAND_bytes).
+constexpr size_t kJwtSecretByteLength = 32;
+
+/// Hex rendering of kJwtSecretByteLength bytes — the generated secret's shape.
+constexpr size_t kJwtSecretHexChars = 64;
+
+///
+/// Verify the JWT secret file is USER-ONLY (P-08/B-H post-publication
+/// verification): a signing secret readable by any other local account can
+/// mint tokens for every tenant, so a violation fails closed — the server
+/// never runs with it. The check delegates to the platform abstraction
+/// (os/GENIUS_PLATFORM/Platform.hpp IsFileUserOnly): POSIX reads the real
+/// mode bits; Windows reads the file's DACL (the CRT's stat() synthesizes
+/// 0666 for every writable file, so mode bits there prove nothing).
+///
+void VerifyJwtSecretFileIsUserOnly(const std::string& secretPath)
+{
+    if (!genius::os::IsFileUserOnly(secretPath))
+    {
+        SPDLOG_ERROR("JWT secret file {} is accessible to non-owner accounts "
+                     "— restrict it to user-only (POSIX: chmod 600; Windows: a "
+                     "DACL granting only the service account), or deliver the "
+                     "configured secret through GENIUS_JWT_SECRET.",
+                     secretPath);
+        std::exit(1);
+    }
+}
 
 ///
 /// Get the directory containing the executable.
@@ -71,9 +134,20 @@ std::string ReadFile(const std::string& path);
 
 ///
 /// Load the JWT signing secret from environment variable or config file.
-/// Priority: GENIUS_JWT_SECRET env var > ./data/jwt_secret file > generate and persist.
-/// Validates that the secret is at least 32 characters (256 bits).
-/// A newly generated secret file is restricted to owner read/write (0600).
+/// Priority: GENIUS_JWT_SECRET env var > ./data/jwt_secret file > generate
+/// and persist. An existing configured key of at least 32 characters is
+/// accepted as-is (B-H compatibility — the 64-hex shape is the generator's
+/// own format, never a demand on pre-existing configuration); an existing
+/// EMPTY or too-short file is an unsafe/incomplete object and fails closed.
+/// The generated secret is 32 RAND_bytes rendered as 64 hex (A-10/WR-12:
+/// the old fallback seeded the Mersenne Twister from a single 32-bit
+/// random_device value — a 32-bit key space — and wrote the file
+/// world-readable first, chmod'ing only after close). Generation or persistence failure exits in
+/// EVERY mode: a server that cannot persist its signing key would silently
+/// rotate it every restart, which is a configuration error, not a runtime
+/// condition. Publication is private-at-create and publish-if-absent via
+/// os::WritePrivateFile, and the resulting file's mode is verified
+/// explicitly before the server runs.
 ///
 void LoadJwtSecret()
 {
@@ -82,76 +156,193 @@ void LoadJwtSecret()
     if (envSecret != nullptr && envSecret[0] != '\0')
     {
         g_jwtSecret = envSecret;
-        if (g_jwtSecret.size() >= 32)
+        if (g_jwtSecret.size() >= kJwtSecretMinChars)
         {
             SPDLOG_INFO("JWT secret loaded from environment.");
             return;
         }
-        SPDLOG_ERROR("GENIUS_JWT_SECRET is too short (minimum 32 characters).");
+        SPDLOG_ERROR("GENIUS_JWT_SECRET is too short (minimum {} characters).",
+                     kJwtSecretMinChars);
         std::exit(1);
     }
 
-    // Priority 2: Config file
-    std::string secretPath = g_exeDir + "/data/jwt_secret";
-    std::string fileContent = ReadFile(secretPath);
-    if (!fileContent.empty())
+    // Priority 2: Config file — read FIRST (P-08/B-H): an existing file is
+    // NEVER truncated or rewritten by the generation path. Absence is what
+    // triggers generation; an existing object that is empty, too short, or
+    // permissive fails closed instead.
+    const std::string secretPath = g_exeDir + "/data/jwt_secret";
+    std::string fileContent;
+    if (PathExists(secretPath))
     {
-        // Strip trailing whitespace/newline
+        fileContent = ReadFile(secretPath);
         auto end = fileContent.find_last_not_of(" \t\r\n");
         if (end != std::string::npos)
         {
             fileContent.erase(end + 1);
         }
-        g_jwtSecret = fileContent;
-        if (g_jwtSecret.size() >= 32)
+        else
         {
-            SPDLOG_INFO("JWT secret loaded from config file.");
-            return;
+            fileContent.clear();
         }
-        SPDLOG_ERROR("JWT secret file is too short (minimum 32 characters).");
+        if (fileContent.empty())
+        {
+            SPDLOG_ERROR("JWT secret file {} exists but is empty or unreadable — "
+                         "remove it to regenerate, or write a secret of at least "
+                         "{} characters into it.",
+                         secretPath, kJwtSecretMinChars);
+            std::exit(1);
+        }
+        if (fileContent.size() < kJwtSecretMinChars)
+        {
+            SPDLOG_ERROR("JWT secret file {} is too short (minimum {} characters).",
+                         secretPath, kJwtSecretMinChars);
+            std::exit(1);
+        }
+        // B-H: the configured key's CONTENT is accepted as-is. The MODE is
+        // verified separately — accepting the content never blesses an
+        // unsafe mode.
+        g_jwtSecret = fileContent;
+        VerifyJwtSecretFileIsUserOnly(secretPath);
+        SPDLOG_INFO("JWT secret loaded from config file.");
+        return;
+    }
+
+    // Priority 3: generate a CSPRNG secret and publish it IF-ABSENT.
+    unsigned char secretBytes[kJwtSecretByteLength] = {};
+    if (RAND_bytes(secretBytes, static_cast<int>(sizeof(secretBytes))) != 1)
+    {
+        SPDLOG_ERROR("CSPRNG failure while generating the JWT signing secret — "
+                     "refusing to run.");
         std::exit(1);
     }
-
-    // Priority 3: Generate random secret and persist to file
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(0, 15);
-    static constexpr const char* hexChars = "0123456789abcdef";
-
-    g_jwtSecret.reserve(64);
-    for (int i = 0; i < 64; ++i)
+    static constexpr char kHexChars[] = "0123456789abcdef";
+    g_jwtSecret.clear();
+    g_jwtSecret.reserve(kJwtSecretHexChars);
+    for (unsigned char b : secretBytes)
     {
-        g_jwtSecret += hexChars[dist(gen)];
+        g_jwtSecret += kHexChars[(b >> 4) & 0xF];
+        g_jwtSecret += kHexChars[b & 0xF];
     }
 
-    // Create parent directories and write secret to file
     std::filesystem::path secretDir = std::filesystem::path(secretPath).parent_path();
     std::filesystem::create_directories(secretDir);
 
-    std::ofstream out(secretPath, std::ios::binary);
-    if (out.is_open())
+    switch (genius::os::WritePrivateFile(secretPath, g_jwtSecret))
     {
-        out << g_jwtSecret;
-        out.close();
-        // IN-04: restrict to owner read/write — umask-default perms
-        // (typically 0644) leave the token-signing secret readable by other
-        // local users, and anyone who reads it can mint tokens for any
-        // tenant/user
-        std::error_code permsError;
-        std::filesystem::permissions(secretPath,
-            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-            std::filesystem::perm_options::replace,
-            permsError);
-        if (permsError)
+        case genius::os::PrivateFileResult::Created:
         {
-            SPDLOG_WARN("Could not restrict permissions on {}: {}",
-                        secretPath, permsError.message());
+            // Own-format completeness check — ONLY on the file this
+            // generator just wrote: the published file must read back as
+            // exactly the 64-hex secret just generated.
+            if (ReadFile(secretPath) != g_jwtSecret)
+            {
+                SPDLOG_ERROR("JWT secret file {} did not read back as the "
+                             "generated key — refusing to run.",
+                             secretPath);
+                std::exit(1);
+            }
+            break;
         }
-        SPDLOG_INFO("JWT secret generated and saved to {}", secretPath);
+        case genius::os::PrivateFileResult::Exists:
+        {
+            // Lost the race to a concurrent writer: the publish-if-absent
+            // semantics guarantee the final pathname only ever appears
+            // with COMPLETE contents, so the winner's key is re-read and
+            // adopted — never this process's own candidate.
+            fileContent = ReadFile(secretPath);
+            auto end = fileContent.find_last_not_of(" \t\r\n");
+            if (end != std::string::npos)
+            {
+                fileContent.erase(end + 1);
+            }
+            else
+            {
+                fileContent.clear();
+            }
+            if (fileContent.size() < kJwtSecretMinChars)
+            {
+                SPDLOG_ERROR("JWT secret file {} was published concurrently but "
+                             "does not hold a usable secret — refusing to run.",
+                             secretPath);
+                std::exit(1);
+            }
+            g_jwtSecret = fileContent;
+            break;
+        }
+        case genius::os::PrivateFileResult::Failed:
+        default:
+        {
+            SPDLOG_ERROR("Failed to persist the generated JWT secret to {} — "
+                         "refusing to run.",
+                         secretPath);
+            std::exit(1);
+        }
     }
-    else
+
+    // P-08/B-H: the mode verification covers every adopted key file —
+    // freshly published or won from a concurrent writer.
+    VerifyJwtSecretFileIsUserOnly(secretPath);
+    SPDLOG_INFO("JWT secret generated and saved to {}", secretPath);
+}
+
+///
+/// Load the deployment mode (D-03) from the GENIUS_DEPLOYMENT_MODE
+/// environment variable. The mode is EXPLICIT server-side runtime
+/// configuration — never inferred from build type, hostname, network address
+/// or platform. Missing configuration defaults to Production (fail-safe:
+/// fixture seeds never authorize themselves); an invalid configuration
+/// rejects startup rather than booting silently as a weaker mode.
+///
+void LoadDeploymentMode()
+{
+    auto parsed = ParseDeploymentMode(std::getenv("GENIUS_DEPLOYMENT_MODE"));
+    if (!parsed.has_value())
     {
-        SPDLOG_WARN("Could not persist JWT secret to {}. Using in-memory secret.", secretPath);
+        SPDLOG_ERROR("GENIUS_DEPLOYMENT_MODE must be one of: production, development, test");
+        std::exit(1);
+    }
+    g_deploymentMode = parsed.value();
+    SPDLOG_INFO("Deployment mode: {}", parsed.value() == DeploymentMode::Production
+        ? "production" : (parsed.value() == DeploymentMode::Development ? "development" : "test"));
+}
+
+///
+/// Consume the production administrator bootstrap credentials (P-05, B-C i).
+/// main() — NOT the identity handler — reads GENIUS_ADMIN_EMAIL and
+/// GENIUS_ADMIN_PASSWORD, registers both values in the service locator under
+/// typed names, then clears them from the process environment via the os/
+/// seam. The identity plugin resolves the credentials from the locator only;
+/// children spawned later (the tunnel SubprocessManager worker) never
+/// inherit the values.
+///
+void ConsumeAdminBootstrapSecrets(CServiceLocator& locator)
+{
+    const char* email = std::getenv("GENIUS_ADMIN_EMAIL");
+    const char* password = std::getenv("GENIUS_ADMIN_PASSWORD");
+    if (email != nullptr && email[0] != '\0')
+    {
+        g_adminBootstrapEmail = email;
+    }
+    if (password != nullptr && password[0] != '\0')
+    {
+        g_adminBootstrapPassword = password;
+    }
+    locator.RegisterService(
+        gnus::hash::Fnv1a("AdminBootstrapEmail"), &g_adminBootstrapEmail);
+    locator.RegisterService(
+        gnus::hash::Fnv1a("AdminBootstrapPassword"), &g_adminBootstrapPassword);
+
+    // P-05: consumed — clear both from the environment before any plugin
+    // initialization or child-process spawn can inherit them.
+    genius::os::ClearEnvVar("GENIUS_ADMIN_EMAIL");
+    genius::os::ClearEnvVar("GENIUS_ADMIN_PASSWORD");
+
+    if (g_deploymentMode == DeploymentMode::Production &&
+        (g_adminBootstrapEmail.empty() || g_adminBootstrapPassword.empty()))
+    {
+        SPDLOG_INFO("Production bootstrap requires GENIUS_ADMIN_EMAIL and "
+                     "GENIUS_ADMIN_PASSWORD to create the initial administrator — "
+                     "no administrator will be created this boot.");
     }
 }
 
@@ -229,7 +420,16 @@ private:
 
     void SetCorsHeaders()
     {
-        m_response.set(http::field::access_control_allow_origin, "*");
+        // A-22/IN-02: Production never emits an origin grant — the origin
+        // is fronted by the CF Access gate and serves same-origin clients,
+        // so a wildcard Access-Control-Allow-Origin would let any origin
+        // read authenticated responses. Development/Test keep the
+        // permissive posture for the local Flutter run. No new env var:
+        // the deployment mode (D-03) already carries the distinction.
+        if (g_deploymentMode != DeploymentMode::Production)
+        {
+            m_response.set(http::field::access_control_allow_origin, "*");
+        }
         m_response.set(http::field::access_control_allow_methods,
                        "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         m_response.set(http::field::access_control_allow_headers,
@@ -367,9 +567,50 @@ private:
                     WriteResponse();
                     return;
                 }
+
+                // Per-request enforcement (D-05 items 4/10): a signature-valid
+                // token is necessary but not sufficient — the credential
+                // must be access-TYPED (a refresh credential is never an
+                // API capability, A-07/IN-06) and the session record must
+                // be live with the token's sid, the account active, and the
+                // permissions re-resolved from the LIVE role records (A-05:
+                // revocation bites on the NEXT authenticated request). The
+                // deny reuses the byte-identical INVALID_TOKEN envelope —
+                // no session-state oracle. This gate covers every
+                // authenticated path INCLUDING logout (the carve-out list
+                // above admits only login and refresh): a superseded token
+                // 401s before auth_logout runs, so a stale device can never
+                // revoke its successor's session. identity owns the rule
+                // (the helper), base only enforces it (SEC-06).
+                if (g_storageEngine == nullptr ||
+                    ctx.tokenType != kTokenTypeAccess ||
+                    !ValidateSessionAndResolvePermissions(ctx, *g_storageEngine, ctx.permissions))
+                {
+                    m_response.result(http::status::unauthorized);
+                    m_response.body() =
+                        R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
+                    m_response.prepare_payload();
+                    WriteResponse();
+                    return;
+                }
             }
 
-            std::string result = g_pluginManager->Route(ctx, method, target, body);
+            // Dispatch containment (A-17/WR-13): a handler throw must not
+            // terminate the single-threaded server. The contained result
+            // reuses the existing STORAGE_ERROR envelope (mapped by
+            // HttpStatusForBody); no new error code, no oracle.
+            std::string result;
+            try
+            {
+                result = g_pluginManager->Route(ctx, method, target, body);
+            }
+            catch (...)
+            {
+                SPDLOG_ERROR("Unhandled exception in handler dispatch ({} {})",
+                             method, target);
+                result =
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            }
 
             if (result.empty())
             {
@@ -569,12 +810,22 @@ int main(int argc, char* argv[])
     // Load JWT signing secret (from env var, config file, or generate)
     LoadJwtSecret();
 
+    // Load the explicit deployment mode (D-03: missing -> Production,
+    // invalid -> exit; never inferred from build/host/platform)
+    LoadDeploymentMode();
+
     // Create service locator and register PluginManager
     CServiceLocator serviceLocator;
     PluginManager pluginManager;
     g_pluginManager = &pluginManager;
     serviceLocator.RegisterService(gnus::hash::Fnv1a("PluginManager"), &pluginManager);
     serviceLocator.RegisterService(gnus::hash::Fnv1a("JwtSecret"), &g_jwtSecret);
+    serviceLocator.RegisterService(gnus::hash::Fnv1a("DeploymentMode"), &g_deploymentMode);
+
+    // P-05: consume the production bootstrap credentials from the
+    // environment and clear them BEFORE any plugin initialization or
+    // child-process spawn — the identity plugin reads them from the locator.
+    ConsumeAdminBootstrapSecrets(serviceLocator);
 
     // Create and register the RocksDB storage engine (owned here, self-contained
     // in the scaffold). Registered under Fnv1a("StorageEngine") for domain plugins
@@ -591,6 +842,9 @@ int main(int argc, char* argv[])
     auto storageEngine = std::move(storageResult.value());
     serviceLocator.RegisterService(
         gnus::hash::Fnv1a("StorageEngine"), storageEngine.get());
+    // The middleware's per-request session/permission reads resolve through
+    // the SAME registered engine instance the plugins use.
+    g_storageEngine = storageEngine.get();
     SPDLOG_INFO("Storage engine initialized at {}", dbPath);
 
     SPDLOG_INFO("Loading plugins from {}...", pluginDir);

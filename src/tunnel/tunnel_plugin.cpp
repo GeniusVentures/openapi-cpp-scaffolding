@@ -6,6 +6,7 @@
  */
 
 #include "singleton/IPlugin.hpp"
+#include "identity/auth_utils.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/IServiceLocator.hpp"
@@ -30,12 +31,36 @@ using namespace gnus::hash;
 
 /// Constants
 inline constexpr unsigned int kTunnelPluginPriority = 120;  ///< Loads after archive (110)
+// Admin-route permissions (23.2-05 A-06): the {domain}:{action}
+// convention of the flattened perms claim, read/write split per the
+// route set — read = GET status/logs; write = every mutating route
+// (configure/start/stop/restart/setup).
+inline constexpr const char* kTunnelReadPermission  = "infrastructure:tunnel:read";
+inline constexpr const char* kTunnelWritePermission = "infrastructure:tunnel:write";
 inline constexpr size_t kMaxLogLines = 200;                 ///< Ring buffer size for log lines
 inline constexpr unsigned int kDefaultStatusLogLines = 10;  ///< Default log lines in status response
 inline constexpr unsigned int kSetupConnectMaxRetries = 10; ///< Max connection verification retries
 inline constexpr unsigned int kSetupConnectRetryMs = 1000;  ///< Delay between connection retries (ms)
 inline constexpr char kDefaultTunnelName[] = "genius-server"; ///< Default tunnel name
 inline constexpr char kDefaultServiceUrl[] = "http://localhost:3000"; ///< Default service URL
+
+///
+/// Error envelope for tunnel handler failures (G2-WR-02). Built through
+/// nlohmann — the identity handlers' IN-02 pattern — so a quote, backslash
+/// or newline inside an upstream Cloudflare diagnostic can never produce
+/// invalid JSON. Never concatenate upstream text into a raw JSON string.
+///
+/// @param code     Machine-readable error code
+/// @param message  Human-readable message (may embed upstream diagnostics)
+/// @return Serialized {"error":{"code":...,"message":...}} envelope
+///
+static std::string TunnelError(const char* code, const std::string& message)
+{
+    return json{{"error",
+                 {{"code", code},
+                  {"message", message}}}}
+        .dump();
+}
 
 // ============================================================================
 // Tunnel configuration structure
@@ -176,11 +201,18 @@ static bool LoadConfig(IStorageEngine* storage, TunnelPluginConfig& config_out) 
  * @return JSON success or error response
  */
 static std::string configureTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): infrastructure control plane — deny by default. A
+    // caller without the tunnel write grant never reaches the credential
+    // write or the cloudflared lifecycle.
+    if (!HasPermission(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     try
     {
         json requestData = json::parse(body);
@@ -271,11 +303,17 @@ static std::string configureTunnel(
  * @return JSON object with tunnel status fields (threat T-15-05: no token exposure)
  */
 static std::string tunnelStatus(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): status carries process and remote-connection
+    // detail — read-gated.
+    if (!HasPermission(ctx, kTunnelReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
+    }
     json response;
     response["configured"] = g_config.IsValid();
 
@@ -351,11 +389,10 @@ static std::string tunnelStatus(
  * @param  body     Empty
  * @return JSON success or error response
  */
-static std::string startTunnel(
-    const RequestContext& /*ctx*/,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& /*body*/)
+/// The start implementation shared by the start and restart routes —
+/// each route runs its own HasPermission gate first (23.2-05 A-06); the impl
+/// is never called with an ungated context.
+static std::string startTunnelImpl()
 {
     if (!g_config.IsValid())
     {
@@ -393,6 +430,20 @@ static std::string startTunnel(
     return R"({"error":{"code":"SPAWN_FAILED","message":"Failed to start cloudflared"}})";
 }
 
+static std::string startTunnel(
+    const RequestContext& ctx,
+    const std::string& /*method*/,
+    const std::string& /*urlPath*/,
+    const std::string& /*body*/)
+{
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!HasPermission(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
+    return startTunnelImpl();
+}
+
 /**
  * @brief  Stop the cloudflared subprocess.
  * @param  ctx      Request context (authenticated)
@@ -402,11 +453,16 @@ static std::string startTunnel(
  * @return JSON success or error response
  */
 static std::string stopTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!HasPermission(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     if (!g_subprocess || !g_subprocess->GetStatus().running)
     {
         return R"({"error":{"code":"NOT_RUNNING","message":"cloudflared is not running"}})";
@@ -426,11 +482,18 @@ static std::string stopTunnel(
  * @return JSON success or error response
  */
 static std::string restartTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated. The not-running
+    // branch delegates to startTunnelImpl (this route's own gate already
+    // ran — the impl is never reached ungated).
+    if (!HasPermission(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     if (!g_config.IsValid())
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Tunnel not configured"}})";
@@ -444,7 +507,7 @@ static std::string restartTunnel(
     if (!g_subprocess->GetStatus().running)
     {
         // Not running — just start
-        return startTunnel({}, "", "", "");
+        return startTunnelImpl();
     }
 
     g_subprocess->Restart();
@@ -461,11 +524,16 @@ static std::string restartTunnel(
  * @return JSON object with log lines array
  */
 static std::string tunnelLogs(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& urlPath,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): cloudflared log lines — read-gated.
+    if (!HasPermission(ctx, kTunnelReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:read permission"}})";
+    }
     // Parse optional ?limit=N query parameter
     unsigned int limit = kDefaultStatusLogLines;
     auto queryPos = urlPath.find("?limit=");
@@ -537,11 +605,17 @@ static std::string StripScheme(const std::string& url) noexcept
  * @return JSON success or error response with step-specific error code
  */
 static std::string setupTunnel(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): the setup wizard provisions tunnel, DNS and the
+    // subprocess end to end — write-gated like every mutating route.
+    if (!HasPermission(ctx, kTunnelWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:tunnel:write permission"}})";
+    }
     try
     {
         // =====================================================================
@@ -623,8 +697,8 @@ static std::string setupTunnel(
         if (!tempClient.CreateTunnel(accountId, tunnelName, tunnelInfo))
         {
             SPDLOG_ERROR("setupTunnel — CreateTunnel failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"TUNNEL_CREATE_FAILED","message":"Failed to create tunnel: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("TUNNEL_CREATE_FAILED",
+                               "Failed to create tunnel: " + tempClient.GetLastError());
         }
 
         SPDLOG_INFO("setupTunnel — tunnel created: {} ({})", tunnelInfo.tunnel_name,
@@ -647,8 +721,8 @@ static std::string setupTunnel(
         if (!tempClient.SetTunnelConfig(accountId, tunnelInfo.tunnel_id, config))
         {
             SPDLOG_ERROR("setupTunnel — SetTunnelConfig failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"INGRESS_CONFIG_FAILED","message":"Failed to configure tunnel ingress: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("INGRESS_CONFIG_FAILED",
+                               "Failed to configure tunnel ingress: " + tempClient.GetLastError());
         }
 
         SPDLOG_DEBUG("setupTunnel — ingress configured: {} -> {}", hostname, mainRule.service);
@@ -681,8 +755,8 @@ static std::string setupTunnel(
         if (!tempClient.GetTunnelToken(accountId, tunnelInfo.tunnel_id, tunnelToken))
         {
             SPDLOG_ERROR("setupTunnel — GetTunnelToken failed: {}", tempClient.GetLastError());
-            return R"({"error":{"code":"TOKEN_FETCH_FAILED","message":"Failed to retrieve tunnel token: )"
-                   + tempClient.GetLastError() + R"("}})";
+            return TunnelError("TOKEN_FETCH_FAILED",
+                               "Failed to retrieve tunnel token: " + tempClient.GetLastError());
         }
 
         SPDLOG_DEBUG("setupTunnel — tunnel token retrieved");
@@ -786,8 +860,7 @@ static std::string setupTunnel(
     catch (const std::exception& e)
     {
         SPDLOG_ERROR("setupTunnel — unexpected error: {}", e.what());
-        return R"({"error":{"code":"INTERNAL_ERROR","message":"Unexpected error: )"
-               + std::string(e.what()) + R"("}})";
+        return TunnelError("INTERNAL_ERROR", std::string("Unexpected error: ") + e.what());
     }
 }
 

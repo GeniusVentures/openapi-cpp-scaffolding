@@ -6,11 +6,13 @@
  */
 
 #include "singleton/IPlugin.hpp"
+#include "identity/auth_utils.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
 #include "storage/IStorageEngine.hpp"
+#include "archive/ArchivePolicy.hpp"
 #include "archive/S3Client.hpp"
 #include "archive/StreamingWorker.hpp"
 
@@ -27,6 +29,13 @@ using namespace gnus::hash;
 /// Constants
 inline constexpr unsigned int kArchivePluginPriority = 110;  ///< Loads after identity (100)
 
+// Admin-route permissions (23.2-05 A-06): the {domain}:{action}
+// convention of the flattened perms claim, read/write split per the
+// route set — read = GET status; write = every mutating route
+// (configure/pause/resume/test).
+inline constexpr const char* kArchiveReadPermission  = "infrastructure:archive:read";
+inline constexpr const char* kArchiveWritePermission = "infrastructure:archive:write";
+
 // ============================================================================
 // File-scope globals (set during Initialize, used by handlers)
 // ============================================================================
@@ -35,6 +44,35 @@ static IStorageEngine* g_storage = nullptr;             ///< Storage engine (not
 static StreamingWorker* g_worker = nullptr;              ///< Current worker (owned via g_workerOwner)
 static std::unique_ptr<StreamingWorker> g_workerOwner;   ///< Owner of the worker
 static ArchiveConfig g_config;                           ///< Current archive configuration
+
+/**
+ * @brief  Thin adapter: the StreamingWorker IS the production enqueue sink.
+ *
+ * Its Enqueue(key, value, isDelete) matches the ArchiveEnqueueSink shape,
+ * so the change-callback wiring routes through the EnqueueArchiveEvent
+ * seam (which applies the A-08 exclusion policy) without the worker class
+ * inheriting the interface. Constructed per callback — it holds one
+ * non-owning reference, and the worker it points at changes across
+ * plugin lifecycles.
+ */
+class WorkerEnqueueSink final : public ArchiveEnqueueSink
+{
+public:
+    explicit WorkerEnqueueSink(StreamingWorker& worker) noexcept
+        : m_worker(worker)
+    {
+    }
+
+    void Enqueue(const std::string& key,
+                 const std::string& value,
+                 bool isDelete) override
+    {
+        m_worker.Enqueue(key, value, isDelete);
+    }
+
+private:
+    StreamingWorker& m_worker;  ///< not owned — g_workerOwner owns it
+};
 
 // ============================================================================
 // Config Persistence Helpers
@@ -121,11 +159,18 @@ static bool LoadConfig(IStorageEngine* storage, ArchiveConfig& config_out) noexc
  * @return JSON success or error response
  */
 static std::string configureArchive(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): infrastructure control plane — deny by default. A
+    // caller without the archive write grant never reaches the config
+    // write or the worker lifecycle.
+    if (!HasPermission(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     try
     {
         json requestData = json::parse(body);
@@ -189,11 +234,16 @@ static std::string configureArchive(
  * @return JSON object with worker status fields
  */
 static std::string archiveStatus(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): status carries operational detail — read-gated.
+    if (!HasPermission(ctx, kArchiveReadPermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:read permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"configured":false,"streaming":false})";
@@ -223,11 +273,16 @@ static std::string archiveStatus(
  * @return JSON success or error response
  */
 static std::string archivePause(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!HasPermission(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
@@ -247,11 +302,16 @@ static std::string archivePause(
  * @return JSON success or error response
  */
 static std::string archiveResume(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& /*body*/)
 {
+    // 23.2-05 (A-06): a lifecycle mutation — write-gated.
+    if (!HasPermission(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     if (g_worker == nullptr)
     {
         return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
@@ -276,11 +336,17 @@ static std::string archiveResume(
  * @return JSON success or CONNECTION_FAILED error
  */
 static std::string archiveTestConnection(
-    const RequestContext& /*ctx*/,
+    const RequestContext& ctx,
     const std::string& /*method*/,
     const std::string& /*urlPath*/,
     const std::string& body)
 {
+    // 23.2-05 (A-06): the test route dials the configured S3 endpoint —
+    // write-gated like every mutating route.
+    if (!HasPermission(ctx, kArchiveWritePermission))
+    {
+        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+    }
     ArchiveConfig testConfig;
 
     // If body has fields, use them; otherwise fall back to saved config
@@ -391,13 +457,20 @@ public:
 
         SPDLOG_DEBUG("Archive plugin services loaded");
 
-        // Register change callback on storage engine
+        // Register change callback on storage engine. A-08 (archive half):
+        // the enqueue seam applies the one exclusion policy (ArchivePolicy)
+        // BEFORE the worker — credential-bearing session records
+        // (identity/refresh_tokens/*) never reach the upload queue, belt
+        // under 23.2-03's digest-only storage. The engine-level callback
+        // stays untouched (D-15 requirement 6: the change callback is the
+        // revocation-event channel — no engine-side filtering).
         g_storage->RegisterChangeCallback(
             [](const std::string& key, const std::string& value, bool isDelete)
             {
                 if (g_worker != nullptr)
                 {
-                    g_worker->Enqueue(key, value, isDelete);
+                    WorkerEnqueueSink sink(*g_worker);
+                    EnqueueArchiveEvent(sink, key, value, isDelete);
                 }
             });
 

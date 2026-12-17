@@ -355,40 +355,12 @@ TEST(AuthJwtTest, ValidateJwtToken_EmptyPermsClaim_LeavesPermissionsEmpty)
 }
 
 // ============================================================================
-// Refresh semantics (PR #4 round-3 P1): the replacement token carries the
-// caller-SUPPLIED permissions — never the old token's perms claim — so a
-// caller that re-resolves roles from storage cannot resurrect revoked ones.
+// Refresh semantics: retired with the fallow leeway helper RefreshJwtToken
+// (23.2-03, WR-09) — the refresh path validates STRICTLY (zero leeway) and
+// re-resolves roles through the live handler, pinned by the
+// RealHandler_Refresh_* group in test_auth_login.cpp. The retirement mapping
+// is recorded in backend/tests/required_tests.txt.
 // ============================================================================
-
-TEST(AuthJwtTest, RefreshJwtToken_MintsSuppliedPermissions)
-{
-    const std::vector<std::string> kStalePerms   = {"pos:operate", "inventory:read"};
-    const std::vector<std::string> kCurrentPerms = {"pos:operate"};
-    const auto token = CreateJwtToken(kTestSecret, kTestUserId, kTestTenant, kTestOrg, 3600, kStalePerms);
-
-    std::string refreshed;
-    ASSERT_TRUE(RefreshJwtToken(token, kTestSecret, 86400, refreshed, 3600, kCurrentPerms))
-        << "refresh must accept the token it just created";
-
-    RequestContext ctx;
-    ASSERT_TRUE(ValidateJwtToken(refreshed, kTestSecret, ctx));
-    EXPECT_EQ(kCurrentPerms, ctx.permissions) << "refresh must mint the supplied perms, not the old claim";
-}
-
-TEST(AuthJwtTest, RefreshJwtToken_DefaultPermissions_MintEmptyPerms)
-{
-    // A caller that resolves no roles (fully revoked user) gets an empty
-    // perms claim even though the old token carried privileges.
-    const std::vector<std::string> kStalePerms = {"pos:operate"};
-    const auto token = CreateJwtToken(kTestSecret, kTestUserId, kTestTenant, kTestOrg, 3600, kStalePerms);
-
-    std::string refreshed;
-    ASSERT_TRUE(RefreshJwtToken(token, kTestSecret, 86400, refreshed));
-
-    RequestContext ctx;
-    ASSERT_TRUE(ValidateJwtToken(refreshed, kTestSecret, ctx));
-    EXPECT_TRUE(ctx.permissions.empty());
-}
 
 // ============================================================================
 // Refresh leeway: refresh accepts recently-expired tokens within its window
