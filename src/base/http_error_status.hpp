@@ -24,14 +24,17 @@ namespace genius::os
 /// A body that parses as an object carrying {"error": {"code": ...}}
 /// whose code is an auth failure (INVALID_CREDENTIALS, INVALID_TOKEN,
 /// UNAUTHORIZED, TOKEN_ERROR) maps to 401 unauthorized; FORBIDDEN maps to
-/// 403. A body whose first non-whitespace byte is not '{' can never carry
-/// such an envelope and skips parsing entirely. Everything else — success
-/// payloads, other error codes, non-JSON bodies — maps to 200 ok: only
-/// the auth-failure and permission-denied channels are re-statused, so no
-/// handler success shape changes. Codes on these channels mean something
-/// about the CALLER's session or standing; handlers reporting a failure
-/// of some OTHER credential (e.g. the Cloudflare API token) use codes
-/// outside the lists so they never trigger a client token refresh.
+/// 403; IDEMPOTENCY_KEY_REUSED maps to 409 conflict. A body whose first
+/// non-whitespace byte is not '{' can never carry such an envelope and
+/// skips parsing entirely. Everything else — success payloads, other error
+/// codes, non-JSON bodies — maps to 200 ok: only the auth-failure,
+/// permission-denied and idempotency-conflict channels are re-statused, so
+/// no handler success shape changes. Codes on the auth and permission
+/// channels mean something about the CALLER's session or standing; the 409
+/// code means the caller reused a key with a different payload, never a
+/// session problem. Handlers reporting a failure of some OTHER credential
+/// (e.g. the Cloudflare API token) use codes outside the lists so they
+/// never trigger a client token refresh.
 ///
 /// \param body  Handler-returned JSON (or any) string
 /// \return      The HTTP status the response pipeline should send

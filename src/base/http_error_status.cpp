@@ -34,6 +34,15 @@ bool IsPermissionDeniedCode(const std::string& code)
     return code == "FORBIDDEN";
 }
 
+/// Idempotency conflict code that must reach the client as HTTP 409 — the
+/// caller reused an Idempotency-Key with a different payload (D-02). A
+/// conflict about the request, not the caller's session, so it must not
+/// ride the 401 channel (a refresh cannot cure it).
+bool IsConflictCode(const std::string& code)
+{
+    return code == "IDEMPOTENCY_KEY_REUSED";
+}
+
 } // namespace
 
 boost::beast::http::status HttpStatusForBody(const std::string& body)
@@ -67,6 +76,10 @@ boost::beast::http::status HttpStatusForBody(const std::string& body)
         if (IsPermissionDeniedCode(code))
         {
             return boost::beast::http::status::forbidden;
+        }
+        if (IsConflictCode(code))
+        {
+            return boost::beast::http::status::conflict;
         }
     }
     catch (const nlohmann::json::exception&)

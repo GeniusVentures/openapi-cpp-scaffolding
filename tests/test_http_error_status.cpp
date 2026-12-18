@@ -56,8 +56,25 @@ TEST(HttpStatusForBody, OtherErrorChannelsStayOk)
     EXPECT_EQ(HttpStatusForBody(
                   R"({"error":{"code":"INVALID_REQUEST","message":"Email is required"}})"),
               boost::beast::http::status::ok);
+    EXPECT_EQ(
+        HttpStatusForBody(
+            R"({"error":{"code":"RESERVATION_CONFLICT","message":"Cannot accept the payment while a tender attempt holds an outstanding reservation"}})"),
+        boost::beast::http::status::ok);
+    EXPECT_EQ(
+        HttpStatusForBody(R"({"error":{"code":"PAYMENT_OUTCOME_UNKNOWN","message":"Processor outcome unknown"}})"),
+        boost::beast::http::status::ok);
+    EXPECT_EQ(HttpStatusForBody(R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})"),
+              boost::beast::http::status::ok);
     EXPECT_EQ(HttpStatusForBody("not json at all"),
               boost::beast::http::status::ok);
+}
+
+TEST(HttpStatusForBody, ConflictEnvelopesMapToConflict)
+{
+    EXPECT_EQ(
+        HttpStatusForBody(
+            R"({"error":{"code":"IDEMPOTENCY_KEY_REUSED","message":"Idempotency-Key reused with a different payload"}})"),
+        boost::beast::http::status::conflict);
 }
 
 TEST(HttpStatusForBody, PermissionDeniedMapsToForbidden)
