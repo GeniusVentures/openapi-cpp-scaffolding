@@ -289,10 +289,11 @@ target_include_directories(test_generated_models PRIVATE
 )
 target_link_libraries(test_generated_models PRIVATE nlohmann_json::nlohmann_json)
 # Belt-and-braces race guard: the standalone build-tree identity models are
-# also rewritten by the build-time identity_api_ep steps (configure-time
-# pre-generation already satisfies them by stamp, so the EP is a no-op on a
-# fresh tree). Ordering the EP before this target's compilation prevents a
-# parallel `all` build from racing the model glob's source files.
+# also rewritten by the build-time identity_api_ep steps. Configure-time
+# pre-generation and the ExternalProject keep independent stamps, so the
+# first build may still run the EP generation steps; ordering the EP before
+# this target's compilation prevents a parallel `all` build from racing the
+# model glob's source files.
 if(TARGET identity_api_ep)
     add_dependencies(test_generated_models identity_api_ep)
 endif()

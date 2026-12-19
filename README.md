@@ -15,8 +15,10 @@ C++ backend scaffold for GeniusNetwork projects. Provides a plugin framework, st
 - **Parent-integrated** (`add_subdirectory(backend/scaffold scaffold)`): the
   scaffold does not run standalone setup. The parent keeps control of
   dependencies, compiler settings and tests, restores its policy baseline
-  (`CMAKE_MINIMUM_REQUIRED_VERSION` plus `CMP0167 OLD`), and supplies the
-  `api-specs/` domain specs. Target definitions are shared between both modes.
+  (the `cmake_policy(PUSH/POP)` snapshot taken before the scaffold's
+  `cmake_minimum_required(VERSION 3.24)`, plus `CMP0167 OLD`), and supplies
+  the `api-specs/` domain specs. Target definitions are shared between both
+  modes.
 
 ## Standalone build
 

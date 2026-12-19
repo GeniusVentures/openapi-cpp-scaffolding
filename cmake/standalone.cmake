@@ -9,8 +9,17 @@
 # CTest defines BUILD_TESTING before the root gate and honors -DBUILD_TESTING=OFF.
 include(CTest)
 
-# The thirdparty build directory embeds the build type in its path.
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+# The thirdparty build directory embeds the build type in its path. For
+# multi-config generators CMAKE_BUILD_TYPE is normally empty; default it to
+# Debug for dependency-directory derivation only (the generator still selects
+# the per-config build variant; single-config semantics are not forced
+# elsewhere).
+if(NOT CMAKE_BUILD_TYPE)
+    if(CMAKE_CONFIGURATION_TYPES)
+        message(STATUS
+            "CMAKE_BUILD_TYPE is unset for a multi-config generator; using Debug "
+            "for the thirdparty dependency directory")
+    endif()
     set(CMAKE_BUILD_TYPE Debug)
 endif()
 
@@ -57,6 +66,14 @@ if(UNIX AND NOT APPLE)
     link_libraries(${CMAKE_DL_LIBS})
 endif()
 if(MSVC)
+    # Match the parent's static MSVC runtime selection
+    # (build/Windows/CMakeLists.txt): MultiThreadedDebug for Debug,
+    # MultiThreaded otherwise, so scaffold targets link the /MT-built
+    # thirdparty libraries.
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING
+            "MSVC runtime library selection (static, matching the parent build)")
+    endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /FI${CMAKE_CURRENT_LIST_DIR}/msvc_gcc_compat.h")
     set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON CACHE BOOL
         "Export all symbols from shared libraries (plugin CreatePlugin entry points)" FORCE)
@@ -168,11 +185,26 @@ endif()
 
 # --- find_package set (mirrors cmake/CommonBuildParameters.cmake hints) -------
 
-# GTest
-set(GTest_DIR "${_THIRDPARTY_BUILD_DIR}/GTest/lib/cmake/GTest")
-set(GTest_INCLUDE_DIR "${_THIRDPARTY_BUILD_DIR}/GTest/include")
-find_package(GTest CONFIG REQUIRED)
-include_directories(${GTest_INCLUDE_DIR})
+# Fail fast when a hinted package directory is absent: a missing *_DIR hint
+# would otherwise let find_package CONFIG fall back to system prefixes.
+function(_scaffold_require_hint_dir package hint_path)
+    if(NOT EXISTS "${hint_path}" OR NOT IS_DIRECTORY "${hint_path}")
+        message(FATAL_ERROR
+            "Standalone ${package} hint directory '${hint_path}' does not exist. "
+            "Supply the prebuilt GeniusVentures/thirdparty tree with -DTHIRDPARTY_DIR=<path> "
+            "(and -DTHIRDPARTY_BUILD_DIR=<path> if the build layout is non-standard).")
+    endif()
+endfunction()
+
+# GTest (only when tests are enabled; production-only thirdparty trees may omit it)
+if(BUILD_TESTING)
+    set(GTest_DIR "${_THIRDPARTY_BUILD_DIR}/GTest/lib/cmake/GTest")
+    set(GTest_INCLUDE_DIR "${_THIRDPARTY_BUILD_DIR}/GTest/include")
+    _scaffold_require_hint_dir(GTest "${GTest_DIR}")
+    _scaffold_require_hint_dir(GTest "${GTest_INCLUDE_DIR}")
+    find_package(GTest CONFIG REQUIRED)
+    include_directories(${GTest_INCLUDE_DIR})
+endif()
 
 # OpenSSL (CONFIG resolves via mixed-case OpenSSL_DIR / OPENSSL_ROOT_DIR;
 # uppercase-only hints silently fall back to system OpenSSL).
@@ -181,6 +213,9 @@ set(OPENSSL_ROOT_DIR "${_THIRDPARTY_BUILD_DIR}/openssl/build" CACHE PATH "Path t
 set(OPENSSL_USE_STATIC_LIBS ON CACHE BOOL "OpenSSL use static libs")
 set(OPENSSL_MSVC_STATIC_RT ON CACHE BOOL "OpenSSL use static RT")
 set(OPENSSL_INCLUDE_DIR "${_THIRDPARTY_BUILD_DIR}/openssl/build/include" CACHE PATH "Path to OpenSSL include folder")
+_scaffold_require_hint_dir(OpenSSL "${OpenSSL_DIR}")
+_scaffold_require_hint_dir(OpenSSL "${OPENSSL_ROOT_DIR}")
+_scaffold_require_hint_dir(OpenSSL "${OPENSSL_INCLUDE_DIR}")
 find_package(OpenSSL REQUIRED CONFIG)
 
 # Boost 1.85
@@ -220,6 +255,12 @@ if(POLICY CMP0167)
     cmake_policy(SET CMP0167 OLD)
 endif()
 
+_scaffold_require_hint_dir(Boost "${Boost_DIR}")
+foreach(_boost_hint
+    atomic chrono container date_time filesystem headers json log log_setup
+    program_options random regex system thread context coroutine unit_test_framework)
+    _scaffold_require_hint_dir("Boost.${_boost_hint}" "${boost_${_boost_hint}_DIR}")
+endforeach()
 find_package(Boost REQUIRED COMPONENTS
     date_time filesystem random regex system thread log log_setup
     program_options json context coroutine)
@@ -228,24 +269,31 @@ include_directories(${Boost_INCLUDE_DIRS})
 # zlib
 set(ZLIB_ROOT "${_THIRDPARTY_BUILD_DIR}/zlib")
 set(ZLIB_DIR "${_THIRDPARTY_BUILD_DIR}/zlib/lib/cmake/zlib")
+_scaffold_require_hint_dir(ZLIB "${ZLIB_DIR}")
+_scaffold_require_hint_dir(ZLIB "${ZLIB_ROOT}")
 find_package(ZLIB CONFIG REQUIRED)
 
 # fmt, then spdlog (spdlog's find_dependency(fmt) resolves the located target)
 set(fmt_DIR "${_THIRDPARTY_BUILD_DIR}/fmt/lib/cmake/fmt")
+_scaffold_require_hint_dir(fmt "${fmt_DIR}")
 find_package(fmt CONFIG REQUIRED)
 set(spdlog_DIR "${_THIRDPARTY_BUILD_DIR}/spdlog/lib/cmake/spdlog")
+_scaffold_require_hint_dir(spdlog "${spdlog_DIR}")
 find_package(spdlog CONFIG REQUIRED)
 
 # snappy
 set(Snappy_DIR "${_THIRDPARTY_BUILD_DIR}/snappy/lib/cmake/Snappy")
+_scaffold_require_hint_dir(Snappy "${Snappy_DIR}")
 find_package(Snappy CONFIG REQUIRED)
 
 # rocksdb
 set(RocksDB_DIR "${_THIRDPARTY_BUILD_DIR}/rocksdb/lib/cmake/rocksdb")
+_scaffold_require_hint_dir(RocksDB "${RocksDB_DIR}")
 find_package(RocksDB CONFIG REQUIRED)
 
 # nlohmann_json
 set(nlohmann_json_DIR "${_THIRDPARTY_BUILD_DIR}/json/share/cmake/nlohmann_json")
+_scaffold_require_hint_dir(nlohmann_json "${nlohmann_json_DIR}")
 find_package(nlohmann_json CONFIG REQUIRED)
 
 # Pre-seed OPENAPI_GENERATOR_CLI before src/CMakeLists.txt runs its own
@@ -265,3 +313,26 @@ endif()
 # Standalone codegen output root (build tree, never the tracked source tree).
 set(BACKEND_GENERATED_ROOT "${CMAKE_BINARY_DIR}/generated" CACHE PATH
     "Standalone build-tree root for generated domain code")
+
+# Standalone code generation must never write into tracked sources: reject
+# any resolved BACKEND_GENERATED_ROOT inside the scaffold source tree.
+# Resolved real paths handle symlinked/relative lexical forms.
+if(POLICY CMP0152)
+    cmake_policy(SET CMP0152 NEW)
+endif()
+file(REAL_PATH "${BACKEND_GENERATED_ROOT}" _SCAFFOLD_GENERATED_ROOT_REAL
+     BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+foreach(_scaffold_source_root IN ITEMS "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+    file(REAL_PATH "${_scaffold_source_root}" _scaffold_source_root_real)
+    set(_scaffold_source_prefix "${_scaffold_source_root_real}/")
+    string(FIND "${_SCAFFOLD_GENERATED_ROOT_REAL}" "${_scaffold_source_prefix}" _scaffold_inside_index)
+    if("${_SCAFFOLD_GENERATED_ROOT_REAL}" STREQUAL "${_scaffold_source_root_real}"
+       OR _scaffold_inside_index EQUAL 0)
+        message(FATAL_ERROR
+            "BACKEND_GENERATED_ROOT '${BACKEND_GENERATED_ROOT}' resolves to "
+            "'${_SCAFFOLD_GENERATED_ROOT_REAL}', inside the scaffold source tree "
+            "'${_scaffold_source_root}'. Standalone builds never generate into tracked "
+            "sources; use a path outside the source tree or leave the default "
+            "('${CMAKE_BINARY_DIR}/generated').")
+    endif()
+endforeach()
