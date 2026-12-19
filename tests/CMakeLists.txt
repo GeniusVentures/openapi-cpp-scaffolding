@@ -44,6 +44,23 @@ target_include_directories(test_http_error_status PRIVATE
 )
 add_test(NAME test_http_error_status COMMAND test_http_error_status)
 
+# Typed handler result contract (categories, success variants, legacy channel)
+add_executable(test_handler_result
+    test_handler_result.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_handler_result PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_handler_result PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_handler_result COMMAND test_handler_result)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp

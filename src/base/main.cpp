@@ -25,7 +25,7 @@
 #include "singleton/fnv1a.hpp"
 #include "storage/RocksDBEngine.hpp"
 #include "storage/KeyBuilder.hpp"
-#include "base/http_error_status.hpp"
+#include "base/http_status_for_result.hpp"
 #include "base/DeploymentMode.hpp"
 #include "nlohmann/json.hpp"
 #include "identity/auth_utils.hpp"
@@ -596,23 +596,28 @@ private:
             }
 
             // Dispatch containment (A-17/WR-13): a handler throw must not
-            // terminate the single-threaded server. The contained result
-            // reuses the existing STORAGE_ERROR envelope (mapped by
-            // HttpStatusForBody); no new error code, no oracle.
-            std::string result;
-            try
+            // terminate the single-threaded server. The typed fallback reuses
+            // the existing STORAGE_ERROR envelope paired with an explicit
+            // InternalError category (D-06); no new error code, no oracle.
+            auto dispatch = [&]() -> HandlerResult
             {
-                result = g_pluginManager->Route(ctx, method, target, body);
-            }
-            catch (...)
-            {
-                SPDLOG_ERROR("Unhandled exception in handler dispatch ({} {})",
-                             method, target);
-                result =
-                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
-            }
+                try
+                {
+                    return g_pluginManager->RouteTyped(ctx, method, target, body);
+                }
+                catch (...)
+                {
+                    SPDLOG_ERROR("Unhandled exception in handler dispatch ({} {})", method, target);
+                    return HandlerResult::Failure(
+                        ResultCategory::InternalError,
+                        R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+                }
+            };
+            const HandlerResult result = dispatch();
 
-            if (result.empty())
+            const bool noHandler =
+                result.GetBody().empty() && (result.IsLegacy() || result.GetCategory() == ResultCategory::NotFound);
+            if (noHandler)
             {
                 m_response.result(http::status::not_found);
                 // IN-02: build the body through nlohmann so the request
@@ -624,12 +629,12 @@ private:
             }
             else
             {
-                // Handlers return only a body — an error envelope is their
-                // only failure channel. Auth failures went out as 200 and
-                // the admin login rendered nothing; the mapping
-                // re-statuses that channel.
-                m_response.result(genius::os::HttpStatusForBody(result));
-                m_response.body() = result;
+                // Typed results carry their semantic category and success
+                // variant; the transport adapter is the single place that
+                // translates them to an HTTP status (legacy handlers go
+                // through the deprecated body-based mapping there).
+                m_response.result(genius::os::HttpStatusForResult(result));
+                m_response.body() = result.GetBody();
             }
         }
 

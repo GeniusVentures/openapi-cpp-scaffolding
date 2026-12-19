@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "singleton/HandlerResult.hpp"
 #include "singleton/IPlugin.hpp"
 
 /// Handler priority constants. Higher wins in Route() dispatch.
@@ -42,11 +43,13 @@ private:
 
     struct HandlerEntry
     {
-        HandlerFn   fn;
+        TypedHandlerFn typedFn;
+        HandlerFn legacyFn;
+        bool isTyped = false;
         std::string method;
         std::string ownerPluginName;
         std::string functionName;
-        uint64_t    hash;
+        uint64_t hash = 0;
     };
 
     struct PatternEntry
@@ -73,6 +76,27 @@ private:
     static bool MatchesPattern(const std::string& pattern,
                                const std::string& requestPath);
 
+    ///
+    /// Stores one handler entry, preserving null rejection, the FNV-1a
+    /// function-name hash, exact-map replacement at the same priority, and
+    /// pattern-list replacement at the same method+pattern+priority.
+    /// Shared by RegisterHandler and RegisterTypedHandler so both paths dedupe
+    /// identically.
+    ///
+    void StoreHandler(const std::string& method,
+                      const std::string& urlPath,
+                      const std::string& functionName,
+                      HandlerEntry entry,
+                      const std::string& ownerPluginName,
+                      unsigned int priority);
+
+    ///
+    /// Looks up the handler for method + urlPath: exact match first (highest
+    /// priority wins), then the first highest-priority matching pattern.
+    /// Returns nullptr when no handler matches.
+    ///
+    const HandlerEntry* FindHandler(const std::string& method, const std::string& urlPath) const;
+
 public:
     ///
     /// Called from __attribute__((constructor)) in each plugin .dylib.
@@ -93,6 +117,18 @@ public:
                          const HandlerFn&   fn,
                          const std::string& ownerPluginName,
                          unsigned int       priority);
+
+    ///
+    /// Registers a typed handler function for an HTTP method and URL path.
+    /// Same priority, override, and pattern-deduplication semantics as
+    /// RegisterHandler; the handler's HandlerResult carries its semantic
+    /// category and success variant to the transport adapter.
+    void RegisterTypedHandler(const std::string& method,
+                              const std::string& urlPath,
+                              const std::string& functionName,
+                              const TypedHandlerFn& fn,
+                              const std::string& ownerPluginName,
+                              unsigned int priority);
 
     ///
     /// Scans pluginDir for shared libraries (*.so / *.dylib / *.dll) and
@@ -116,9 +152,30 @@ public:
 
     ///
     /// Looks up the handler for the given HTTP method and URL path and dispatches
-    /// with the request context and JSON body. First tries an exact match on
-    /// "METHOD /path", then falls back to segment-by-segment pattern matching
-    /// where {param} segments match any non-empty path segment.
+    /// with the request context and JSON body, returning the typed result.
+    /// First tries an exact match on "METHOD /path", then falls back to
+    /// segment-by-segment pattern matching where {param} segments match any
+    /// non-empty path segment. Legacy handlers wrap their string body in
+    /// HandlerResult::LegacyBody(); no match returns a NotFound failure with an
+    /// empty body; handler exceptions propagate to the caller.
+    ///
+    /// @param  ctx         Request context carrying identity and tenant info
+    /// @param  method      HTTP method (e.g. "GET", "POST")
+    /// @param  urlPath     Full URL path (e.g. "/api/hrm/employees")
+    /// @param  jsonBody    Raw JSON body passed to the handler
+    /// @return             Typed handler result
+    ///
+    HandlerResult RouteTyped(const RequestContext& ctx,
+                             const std::string& method,
+                             const std::string& urlPath,
+                             const std::string& jsonBody);
+
+    ///
+    /// Looks up the handler for the given HTTP method and URL path and dispatches
+    /// with the request context and JSON body. Compatibility wrapper around
+    /// RouteTyped() returning only the response body string. First tries an
+    /// exact match on "METHOD /path", then falls back to segment-by-segment
+    /// pattern matching where {param} segments match any non-empty path segment.
     ///
     /// @param  ctx         Request context carrying identity and tenant info
     /// @param  method      HTTP method (e.g. "GET", "POST")

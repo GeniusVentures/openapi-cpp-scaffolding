@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "singleton/IComponent.hpp"
+#include "singleton/HandlerResult.hpp"
 
 class IServiceLocator;
 
@@ -42,6 +43,15 @@ using HandlerFn = std::function<std::string(const RequestContext& ctx,
                                             const std::string& method,
                                             const std::string& urlPath,
                                             const std::string& body)>;
+
+///
+/// Function signature for typed plugin request handlers.
+/// Accepts the request context, HTTP method, URL path, and raw JSON body
+/// string. Returns a transport-independent HandlerResult carrying the result
+/// category, success variant, and response body.
+///
+using TypedHandlerFn = std::function<HandlerResult(
+    const RequestContext& ctx, const std::string& method, const std::string& urlPath, const std::string& body)>;
 
 ///
 /// Interface for loadable plugins.

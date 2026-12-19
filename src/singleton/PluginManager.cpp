@@ -54,22 +54,22 @@ void PluginManager::RegisterPlugin(std::shared_ptr<IPlugin>       plugin,
                  pluginName, urlPaths.size(), priority);
 }
 
-void PluginManager::RegisterHandler(const std::string& method,
-                                     const std::string& urlPath,
-                                     const std::string& functionName,
-                                     const HandlerFn&   fn,
-                                     const std::string& ownerPluginName,
-                                     unsigned int       priority)
+void PluginManager::StoreHandler(const std::string& method,
+                                 const std::string& urlPath,
+                                 const std::string& functionName,
+                                 HandlerEntry entry,
+                                 const std::string& ownerPluginName,
+                                 unsigned int priority)
 {
-    if (!fn)
+    const bool hasHandler = entry.isTyped ? static_cast<bool>(entry.typedFn) : static_cast<bool>(entry.legacyFn);
+    if (!hasHandler)
     {
-        SPDLOG_ERROR("PluginManager::RegisterHandler — null handler rejected ({})",
+        SPDLOG_ERROR("PluginManager::{} — null handler rejected ({})",
+                     entry.isTyped ? "RegisterTypedHandler" : "RegisterHandler",
                      functionName);
         return;
     }
 
-    HandlerEntry entry;
-    entry.fn              = fn;
     entry.method          = method;
     entry.ownerPluginName = ownerPluginName;
     entry.functionName    = functionName;
@@ -92,15 +92,41 @@ void PluginManager::RegisterHandler(const std::string& method,
                                   });
     if (patternIt != m_patternHandlers.end())
     {
-        patternIt->handler = entry;
+        patternIt->handler = std::move(entry);
     }
     else
     {
-        m_patternHandlers.push_back({method, urlPath, priority, entry});
+        m_patternHandlers.push_back({method, urlPath, priority, std::move(entry)});
     }
 
     SPDLOG_DEBUG("Registered handler {} {} -> {} (priority {}, owner: {})",
                  method, urlPath, functionName, priority, ownerPluginName);
+}
+
+void PluginManager::RegisterHandler(const std::string& method,
+                                    const std::string& urlPath,
+                                    const std::string& functionName,
+                                    const HandlerFn& fn,
+                                    const std::string& ownerPluginName,
+                                    unsigned int priority)
+{
+    HandlerEntry entry;
+    entry.legacyFn = fn;
+    entry.isTyped = false;
+    StoreHandler(method, urlPath, functionName, std::move(entry), ownerPluginName, priority);
+}
+
+void PluginManager::RegisterTypedHandler(const std::string& method,
+                                         const std::string& urlPath,
+                                         const std::string& functionName,
+                                         const TypedHandlerFn& fn,
+                                         const std::string& ownerPluginName,
+                                         unsigned int priority)
+{
+    HandlerEntry entry;
+    entry.typedFn = fn;
+    entry.isTyped = true;
+    StoreHandler(method, urlPath, functionName, std::move(entry), ownerPluginName, priority);
 }
 
 void PluginManager::LoadAllPlugins(const std::string& pluginDir)
@@ -280,18 +306,15 @@ bool PluginManager::MatchesPattern(const std::string& pattern,
     return pi >= pattern.size() && ri >= requestPath.size();
 }
 
-std::string PluginManager::Route(const RequestContext& ctx,
-                                  const std::string& method,
-                                  const std::string& urlPath,
-                                  const std::string& jsonBody)
+const PluginManager::HandlerEntry* PluginManager::FindHandler(const std::string& method,
+                                                              const std::string& urlPath) const
 {
     // Try exact match first: "METHOD /path"
     std::string key = method + " " + urlPath;
     auto handlerIt = m_handlers.find(key);
     if (handlerIt != m_handlers.end() && !handlerIt->second.empty())
     {
-        const auto& topHandler = handlerIt->second.rbegin()->second;
-        return topHandler.fn(ctx, method, urlPath, jsonBody);
+        return &handlerIt->second.rbegin()->second;
     }
 
     // Fallback: pattern matching
@@ -319,12 +342,32 @@ std::string PluginManager::Route(const RequestContext& ctx,
         }
     }
 
-    if (bestMatch != nullptr)
-    {
-        return bestMatch->fn(ctx, method, urlPath, jsonBody);
-    }
+    return bestMatch;
+}
 
-    return std::string();
+HandlerResult PluginManager::RouteTyped(const RequestContext& ctx,
+                                        const std::string& method,
+                                        const std::string& urlPath,
+                                        const std::string& jsonBody)
+{
+    const HandlerEntry* handler = FindHandler(method, urlPath);
+    if (handler == nullptr)
+    {
+        return HandlerResult::Failure(ResultCategory::NotFound, "");
+    }
+    if (handler->isTyped)
+    {
+        return handler->typedFn(ctx, method, urlPath, jsonBody);
+    }
+    return HandlerResult::LegacyBody(handler->legacyFn(ctx, method, urlPath, jsonBody));
+}
+
+std::string PluginManager::Route(const RequestContext& ctx,
+                                 const std::string& method,
+                                 const std::string& urlPath,
+                                 const std::string& jsonBody)
+{
+    return RouteTyped(ctx, method, urlPath, jsonBody).GetBody();
 }
 
 size_t PluginManager::GetPluginCount() const noexcept
