@@ -26,12 +26,10 @@ namespace genius::os
 /// Typed results switch on the category/variant enumerators only; an unknown
 /// category or variant fails closed to 500 internal_server_error.
 ///
-/// STAGED TABLE (S-A/S-B, behavior-preserving): only Unauthenticated (401)
-/// and PermissionDenied (403) refine the legacy 200 default; every other
-/// failure category and every success variant maps to 200. Conflict -> 200 is
-/// behavior-preserving for the scaffold because no scaffold handler emits
-/// IDEMPOTENCY_KEY_REUSED (legacy handlers keep their 409 mapping through
-/// HttpStatusForBody). The final contract table lands in S-C.
+/// Final contract table: Success Ok 200, Created 201, Accepted 202,
+/// NoContent 204; InvalidArgument 400, Unauthenticated 401, PermissionDenied
+/// 403, NotFound 404, Conflict 409, Unprocessable 422, ResourceExhausted 429,
+/// InternalError 500, Unavailable 503.
 ///
 /// \param result  Handler result produced by PluginManager::RouteTyped
 /// \return        The HTTP status the response pipeline should send
@@ -48,10 +46,13 @@ inline boost::beast::http::status HttpStatusForResult(const HandlerResult& resul
         switch (result.GetSuccessVariant())
         {
         case SuccessVariant::Ok:
-        case SuccessVariant::Created:
-        case SuccessVariant::Accepted:
-        case SuccessVariant::NoContent:
             return boost::beast::http::status::ok;
+        case SuccessVariant::Created:
+            return boost::beast::http::status::created;
+        case SuccessVariant::Accepted:
+            return boost::beast::http::status::accepted;
+        case SuccessVariant::NoContent:
+            return boost::beast::http::status::no_content;
         default:
             return boost::beast::http::status::internal_server_error;
         }
@@ -59,18 +60,24 @@ inline boost::beast::http::status HttpStatusForResult(const HandlerResult& resul
 
     switch (result.GetCategory())
     {
+    case ResultCategory::InvalidArgument:
+        return boost::beast::http::status::bad_request;
     case ResultCategory::Unauthenticated:
         return boost::beast::http::status::unauthorized;
     case ResultCategory::PermissionDenied:
         return boost::beast::http::status::forbidden;
-    case ResultCategory::InvalidArgument:
     case ResultCategory::NotFound:
+        return boost::beast::http::status::not_found;
     case ResultCategory::Conflict:
+        return boost::beast::http::status::conflict;
     case ResultCategory::Unprocessable:
+        return boost::beast::http::status::unprocessable_entity;
     case ResultCategory::ResourceExhausted:
+        return boost::beast::http::status::too_many_requests;
     case ResultCategory::InternalError:
+        return boost::beast::http::status::internal_server_error;
     case ResultCategory::Unavailable:
-        return boost::beast::http::status::ok;
+        return boost::beast::http::status::service_unavailable;
     case ResultCategory::Success:
     default:
         return boost::beast::http::status::internal_server_error;

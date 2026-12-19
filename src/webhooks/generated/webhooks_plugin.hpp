@@ -106,7 +106,7 @@ protected:
                 return HandlerResult::Failure(ResultCategory::InternalError,
                     R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return HandlerResult::Ok(requestData.dump());
+            return HandlerResult::Accepted(requestData.dump());
         }
         catch (const json::parse_error&)
         {

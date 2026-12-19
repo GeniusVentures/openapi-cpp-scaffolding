@@ -63,32 +63,58 @@ TEST(HandlerResultStatus, NonJsonAndEmptySuccessBodiesStayOk)
     EXPECT_EQ(HttpStatusForResult(HandlerResult::Ok("")), Status::ok);
 }
 
-TEST(HandlerResultStatus, SuccessVariantsMapToStagedOk)
+TEST(HandlerResultStatus, SuccessVariantsMapToDeclaredStatuses)
 {
-    // S-A staged table: every success variant rides the legacy 200 channel.
     EXPECT_EQ(HttpStatusForResult(HandlerResult::Ok("{}")), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Created("{}")), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Accepted("{}")), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::NoContent()), Status::ok);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Created("{}")), Status::created);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Accepted("{}")), Status::accepted);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::NoContent()), Status::no_content);
     EXPECT_TRUE(HandlerResult::NoContent().GetBody().empty());
 }
 
-TEST(HandlerResultStatus, FailureCategoriesMapToStagedStatuses)
+TEST(HandlerResultStatus, FailureCategoriesMapToContractStatuses)
 {
-    // S-A staged table: only the auth and permission channels refine 200;
-    // every other failure category maps to 200 until the S-C correction.
     const std::string envelope = R"({"error":{"code":"X","message":"y"}})";
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::InvalidArgument, envelope)),
+              Status::bad_request);
     EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Unauthenticated, envelope)),
               Status::unauthorized);
     EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::PermissionDenied, envelope)),
               Status::forbidden);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::InvalidArgument, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::NotFound, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Conflict, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Unprocessable, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::ResourceExhausted, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::InternalError, envelope)), Status::ok);
-    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Unavailable, envelope)), Status::ok);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::NotFound, envelope)), Status::not_found);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Conflict, envelope)), Status::conflict);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Unprocessable, envelope)),
+              Status::unprocessable_entity);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::ResourceExhausted, envelope)),
+              Status::too_many_requests);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::InternalError, envelope)),
+              Status::internal_server_error);
+    EXPECT_EQ(HttpStatusForResult(HandlerResult::Failure(ResultCategory::Unavailable, envelope)),
+              Status::service_unavailable);
+}
+
+TEST(HandlerResultStatus, MultipleBusinessCodesShareOneCategory)
+{
+    const HandlerResult invalidRequest = HandlerResult::Failure(
+        ResultCategory::InvalidArgument, R"({"error":{"code":"INVALID_REQUEST","message":"Email is required"}})");
+    const HandlerResult parseError = HandlerResult::Failure(
+        ResultCategory::InvalidArgument, R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+    EXPECT_EQ(HttpStatusForResult(invalidRequest), Status::bad_request);
+    EXPECT_EQ(HttpStatusForResult(parseError), Status::bad_request);
+
+    const HandlerResult notFound = HandlerResult::Failure(
+        ResultCategory::NotFound, R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+    const HandlerResult invalidKey = HandlerResult::Failure(
+        ResultCategory::NotFound, R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+    EXPECT_EQ(HttpStatusForResult(notFound), Status::not_found);
+    EXPECT_EQ(HttpStatusForResult(invalidKey), Status::not_found);
+
+    const HandlerResult storageError = HandlerResult::Failure(
+        ResultCategory::InternalError, R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+    const HandlerResult tokenMintFailed = HandlerResult::Failure(
+        ResultCategory::InternalError, R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})");
+    EXPECT_EQ(HttpStatusForResult(storageError), Status::internal_server_error);
+    EXPECT_EQ(HttpStatusForResult(tokenMintFailed), Status::internal_server_error);
 }
 
 TEST(HandlerResultStatus, UnknownCategoryAndVariantFailClosed)
@@ -391,6 +417,7 @@ TEST(HandlerResultRouting, NoMatchReturnsNotFoundWithEmptyBody)
     EXPECT_FALSE(result.IsLegacy());
     EXPECT_EQ(result.GetCategory(), ResultCategory::NotFound);
     EXPECT_TRUE(result.GetBody().empty());
+    EXPECT_EQ(HttpStatusForResult(result), Status::not_found);
     EXPECT_TRUE(pm.Route(RequestContext{}, "GET", "/api/typed/missing", "{}").empty());
 }
 

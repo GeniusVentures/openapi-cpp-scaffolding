@@ -1211,11 +1211,11 @@ static HandlerResult auth_logout(const RequestContext& ctx, const std::string&, 
     {
         case SessionMutationResult::Success:
             // Idempotent: covers the genuinely-absent record too.
-            return HandlerResult::Ok(R"({"success":true})");
+            return HandlerResult::NoContent();
         case SessionMutationResult::NoMatch:
             // Superseded (or sid-less pre-upgrade token): reveal nothing,
             // touch nothing — the successor's session survives.
-            return HandlerResult::Ok(R"({"success":true})");
+            return HandlerResult::NoContent();
         case SessionMutationResult::StorageError:
         default:
             return StorageErrorResult("Failed to delete entity");
@@ -1537,7 +1537,7 @@ static HandlerResult users_create(const RequestContext& ctx,
         json wire = user;
         StripPasswordFields(wire);
         NormalizeEmbeddedRoles(wire);
-        return HandlerResult::Ok(wire.dump());
+        return HandlerResult::Created(wire.dump());
     }
     catch (const json::parse_error&)
     {
@@ -1965,7 +1965,7 @@ static HandlerResult users_delete(const RequestContext& ctx,
         {
             return StorageErrorResult("Failed to delete entity");
         }
-        return HandlerResult::Ok(R"({"status":true})");
+        return HandlerResult::NoContent();
     }
     catch (const json::exception&)
     {
@@ -2137,7 +2137,7 @@ static HandlerResult roles_create(const RequestContext& ctx,
         {
             return StorageErrorResult("Failed to store entity");
         }
-        return HandlerResult::Ok(role.dump());
+        return HandlerResult::Created(role.dump());
     }
     catch (const json::parse_error&)
     {
@@ -2268,7 +2268,7 @@ static HandlerResult roles_delete(const RequestContext& ctx,
     {
         return StorageErrorResult("Failed to delete entity");
     }
-    return HandlerResult::Ok(R"({"status":true})");
+    return HandlerResult::NoContent();
 }
 
 // ============================================================================

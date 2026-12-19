@@ -147,7 +147,7 @@ protected:
                 return HandlerResult::Failure(ResultCategory::InternalError,
                     R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return HandlerResult::Ok(requestData.dump());
+            return HandlerResult::NoContent();
         }
         catch (const json::parse_error&)
         {
@@ -303,7 +303,7 @@ protected:
                 return HandlerResult::Failure(ResultCategory::InternalError,
                     R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return HandlerResult::Ok(requestData.dump());
+            return HandlerResult::Created(requestData.dump());
         }
         catch (const json::parse_error&)
         {
@@ -413,7 +413,7 @@ protected:
             return HandlerResult::Failure(ResultCategory::InternalError,
                 R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return HandlerResult::Ok(R"({"deleted":true})");
+        return HandlerResult::NoContent();
     }
 
 ///
@@ -485,7 +485,7 @@ protected:
                 return HandlerResult::Failure(ResultCategory::InternalError,
                     R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return HandlerResult::Ok(requestData.dump());
+            return HandlerResult::Created(requestData.dump());
         }
         catch (const json::parse_error&)
         {
@@ -595,7 +595,7 @@ protected:
             return HandlerResult::Failure(ResultCategory::InternalError,
                 R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return HandlerResult::Ok(R"({"deleted":true})");
+        return HandlerResult::NoContent();
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)

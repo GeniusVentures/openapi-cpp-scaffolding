@@ -2038,9 +2038,9 @@ TEST_F(AuthLoginTest, UsersDelete_ItemRoute_RemovesUserAndEmailIndex)
     init_identity_overrides(&m_pm, m_locator);
     SeedUser("delete-me@test.com", kTestPassword, "user-del-001");
 
-    auto resp = json::parse(
-        m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-del-001", ""));
-    ASSERT_FALSE(resp.contains("error")) << resp.dump();
+    // Spec declares 204 only: the success response carries an empty body.
+    const std::string response = m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-del-001", "");
+    EXPECT_TRUE(response.empty()) << response;
 
     auto userKey = KeyBuilder::Build("identity", "users", "user-del-001");
     auto emailKey = KeyBuilder::Build("identity", "users_by_email", "delete-me@test.com");
@@ -2905,8 +2905,9 @@ TEST_F(AuthLoginTest, RealHandler_SessionRevocation_LogoutDeletesRecord)
     RequestContext logoutCtx;
     ASSERT_TRUE(ValidateJwtToken(login.at("access_token").get<std::string>(), kTestSecret, logoutCtx));
 
-    auto resp = json::parse(m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", ""));
-    ASSERT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+    // Spec declares 204 only: logout succeeds with an empty body.
+    const std::string response = m_pm.Route(logoutCtx, "POST", "/api/v1/auth/logout", "");
+    EXPECT_TRUE(response.empty()) << response;
 
     // CR-01: the record is GONE.
     std::string leftover;
@@ -3019,9 +3020,8 @@ TEST_F(AuthLoginTest, RealHandler_SessionRevocation_UserDeleteRevokesSession)
         << "precondition: the target holds a live session record";
 
     // Admin caller (the fixture default carries identity:users:write via *:*).
-    auto resp = json::parse(
-        m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-victim-session-001", ""));
-    ASSERT_FALSE(resp.contains("error")) << resp.dump();
+    const std::string response = m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-victim-session-001", "");
+    EXPECT_TRUE(response.empty()) << response;
 
     std::string leftover;
     EXPECT_FALSE(m_engine->Get(SessionRecordKeyFor("user-victim-session-001"), leftover))
@@ -3067,8 +3067,8 @@ TEST_F(AuthLoginTest, RealHandler_SessionRevocation_D02_SupersededLogoutCannotDe
 
     // A superseded logout answers success — but reveals nothing and TOUCHES
     // nothing: the successor's record survives (the D-02 headline case).
-    auto resp = json::parse(m_pm.Route(staleCtx, "POST", "/api/v1/auth/logout", ""));
-    EXPECT_TRUE(resp.at("success").get<bool>()) << resp.dump();
+    const std::string response = m_pm.Route(staleCtx, "POST", "/api/v1/auth/logout", "");
+    EXPECT_TRUE(response.empty()) << response;
 
     std::string recordStr;
     ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
