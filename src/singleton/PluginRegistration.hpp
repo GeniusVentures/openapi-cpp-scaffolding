@@ -54,6 +54,22 @@ private:
     pm->RegisterHandler(method, urlPath, #fn, fn, GetName(), priority);
 
 ///
+/// Registers a typed handler with the PluginManager retrieved from the service
+/// locator. Use inside Initialize(IServiceLocator& manager); the handler
+/// returns a HandlerResult carrying its semantic category and success variant.
+///
+/// Usage:
+///     bool Initialize(IServiceLocator& manager) noexcept override
+///     {
+///         auto* pm = manager.GetService<PluginManager>(Fnv1a("PluginManager"));
+///         REGISTER_TYPED_HANDLER(pm, "GET", "/api/v1/employees", listEmployees, kOverrideHandlerPriority)
+///         return true;
+///     }
+///
+#define REGISTER_TYPED_HANDLER(pm, method, urlPath, fn, priority)                                                      \
+    pm->RegisterTypedHandler(method, urlPath, #fn, fn, GetName(), priority);
+
+///
 /// Exports a C function that creates a plugin instance.
 /// Place at file scope in the plugin .cpp, after the class definition.
 ///

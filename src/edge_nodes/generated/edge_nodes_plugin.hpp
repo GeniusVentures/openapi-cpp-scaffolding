@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for listLocalNodes — list local-nodes entities
 ///
-    virtual std::string listLocalNodes(
+    virtual HandlerResult listLocalNodes(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createLocalNode — create a new local-nodes entity
 ///
-    virtual std::string createLocalNode(
+    virtual HandlerResult createLocalNode(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,26 +133,29 @@ protected:
             auto keyResult = KeyBuilder::Build("edge_nodes", "local-nodes", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getLocalNode — get a single local-nodes entity
 ///
-    virtual std::string getLocalNode(
+    virtual HandlerResult getLocalNode(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -163,25 +166,27 @@ protected:
         auto keyResult = KeyBuilder::Build("edge_nodes", "local-nodes", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateLocalNode — update an existing local-nodes entity
 ///
-    virtual std::string updateLocalNode(
+    virtual HandlerResult updateLocalNode(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,14 +197,16 @@ protected:
         auto keyResult = KeyBuilder::Build("edge_nodes", "local-nodes", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
 
         try
@@ -210,20 +217,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteLocalNode — delete a local-nodes entity
 ///
-    virtual std::string deleteLocalNode(
+    virtual HandlerResult deleteLocalNode(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -234,52 +243,55 @@ protected:
         auto keyResult = KeyBuilder::Build("edge_nodes", "local-nodes", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
 ///
 /// Fallback handler for localNodeHeartbeat — operation type not recognized
 ///
-    virtual std::string localNodeHeartbeat(
+    virtual HandlerResult localNodeHeartbeat(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
-        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})");
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/local-nodes", "listLocalNodes",
+        pm->RegisterTypedHandler("GET", "/api/v1/local-nodes", "listLocalNodes",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listLocalNodes(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/local-nodes", "createLocalNode",
+        pm->RegisterTypedHandler("POST", "/api/v1/local-nodes", "createLocalNode",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createLocalNode(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/local-nodes/{localNodeId}", "getLocalNode",
+        pm->RegisterTypedHandler("GET", "/api/v1/local-nodes/{localNodeId}", "getLocalNode",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getLocalNode(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/local-nodes/{localNodeId}", "updateLocalNode",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/local-nodes/{localNodeId}", "updateLocalNode",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateLocalNode(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/local-nodes/{localNodeId}", "deleteLocalNode",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/local-nodes/{localNodeId}", "deleteLocalNode",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteLocalNode(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/local-nodes/{localNodeId}/heartbeat", "localNodeHeartbeat",
+        pm->RegisterTypedHandler("POST", "/api/v1/local-nodes/{localNodeId}/heartbeat", "localNodeHeartbeat",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return localNodeHeartbeat(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

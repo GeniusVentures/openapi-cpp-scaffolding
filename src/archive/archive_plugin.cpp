@@ -150,6 +150,18 @@ static bool LoadConfig(IStorageEngine* storage, ArchiveConfig& config_out) noexc
 // Admin API Handler Functions
 // ============================================================================
 
+///
+/// D-06: /api/v1/admin/* routes have no declaring OpenAPI spec, so archive
+/// admin statuses are behavior-preserving: only FORBIDDEN maps to
+/// PermissionDenied (403); every other envelope rides the success channel
+/// HandlerResult::Ok (HTTP 200).
+///
+static HandlerResult ArchiveForbidden(const char* message)
+{
+    return HandlerResult::Failure(ResultCategory::PermissionDenied,
+                                  json{{"error", {{"code", "FORBIDDEN"}, {"message", message}}}}.dump());
+}
+
 /**
  * @brief  Configure archive target — validate config, persist to RocksDB, start worker.
  * @param  ctx      Request context (authenticated)
@@ -158,18 +170,17 @@ static bool LoadConfig(IStorageEngine* storage, ArchiveConfig& config_out) noexc
  * @param  body     JSON body with endpoint, bucket, access_key, secret_key, region, prefix
  * @return JSON success or error response
  */
-static std::string configureArchive(
-    const RequestContext& ctx,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& body)
+static HandlerResult configureArchive(const RequestContext& ctx,
+                                      const std::string& /*method*/,
+                                      const std::string& /*urlPath*/,
+                                      const std::string& body)
 {
     // 23.2-05 (A-06): infrastructure control plane — deny by default. A
     // caller without the archive write grant never reaches the config
     // write or the worker lifecycle.
     if (!HasPermission(ctx, kArchiveWritePermission))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+        return ArchiveForbidden("Missing infrastructure:archive:write permission");
     }
     try
     {
@@ -179,7 +190,8 @@ static std::string configureArchive(
         if (!requestData.contains("endpoint") || !requestData.contains("bucket") ||
             !requestData.contains("access_key") || !requestData.contains("secret_key"))
         {
-            return R"({"error":{"code":"INVALID_REQUEST","message":"endpoint, bucket, access_key, and secret_key are required"}})";
+            return HandlerResult::Ok(
+                R"({"error":{"code":"INVALID_REQUEST","message":"endpoint, bucket, access_key, and secret_key are required"}})");
         }
 
         // Build config from JSON
@@ -194,14 +206,16 @@ static std::string configureArchive(
         // Validate config
         if (!config.IsValid())
         {
-            return R"({"error":{"code":"INVALID_CONFIG","message":"Configuration validation failed — endpoint, bucket, access_key, and secret_key must be non-empty"}})";
+            return HandlerResult::Ok(
+                R"({"error":{"code":"INVALID_CONFIG","message":"Configuration validation failed — endpoint, bucket, access_key, and secret_key must be non-empty"}})");
         }
 
         // Persist config to RocksDB
         if (!SaveConfig(g_storage, config))
         {
             SPDLOG_ERROR("configureArchive — failed to persist config to RocksDB");
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to persist configuration"}})";
+            return HandlerResult::Ok(
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to persist configuration"}})");
         }
 
         // Stop existing worker if running
@@ -217,11 +231,11 @@ static std::string configureArchive(
         g_worker->Start();
 
         SPDLOG_INFO("Archive configured and streaming started (bucket: {})", g_config.bucket);
-        return R"({"success":true,"message":"Archive configured and streaming started"})";
+        return HandlerResult::Ok(R"({"success":true,"message":"Archive configured and streaming started"})");
     }
     catch (const json::parse_error&)
     {
-        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+        return HandlerResult::Ok(R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
     }
 }
 
@@ -233,20 +247,19 @@ static std::string configureArchive(
  * @param  body     Empty
  * @return JSON object with worker status fields
  */
-static std::string archiveStatus(
-    const RequestContext& ctx,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& /*body*/)
+static HandlerResult archiveStatus(const RequestContext& ctx,
+                                   const std::string& /*method*/,
+                                   const std::string& /*urlPath*/,
+                                   const std::string& /*body*/)
 {
     // 23.2-05 (A-06): status carries operational detail — read-gated.
     if (!HasPermission(ctx, kArchiveReadPermission))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:read permission"}})";
+        return ArchiveForbidden("Missing infrastructure:archive:read permission");
     }
     if (g_worker == nullptr)
     {
-        return R"({"configured":false,"streaming":false})";
+        return HandlerResult::Ok(R"({"configured":false,"streaming":false})");
     }
 
     WorkerStatus status = g_worker->GetStatus();
@@ -261,7 +274,7 @@ static std::string archiveStatus(
     response["total_errors"] = status.total_errors;
     response["last_error"] = status.last_error;
 
-    return response.dump();
+    return HandlerResult::Ok(response.dump());
 }
 
 /**
@@ -272,25 +285,24 @@ static std::string archiveStatus(
  * @param  body     Empty
  * @return JSON success or error response
  */
-static std::string archivePause(
-    const RequestContext& ctx,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& /*body*/)
+static HandlerResult archivePause(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& /*urlPath*/,
+                                  const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
     if (!HasPermission(ctx, kArchiveWritePermission))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+        return ArchiveForbidden("Missing infrastructure:archive:write permission");
     }
     if (g_worker == nullptr)
     {
-        return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
+        return HandlerResult::Ok(R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})");
     }
 
     g_worker->Pause();
     SPDLOG_INFO("Archive streaming paused");
-    return R"({"success":true,"message":"Archive streaming paused"})";
+    return HandlerResult::Ok(R"({"success":true,"message":"Archive streaming paused"})");
 }
 
 /**
@@ -301,25 +313,24 @@ static std::string archivePause(
  * @param  body     Empty
  * @return JSON success or error response
  */
-static std::string archiveResume(
-    const RequestContext& ctx,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& /*body*/)
+static HandlerResult archiveResume(const RequestContext& ctx,
+                                   const std::string& /*method*/,
+                                   const std::string& /*urlPath*/,
+                                   const std::string& /*body*/)
 {
     // 23.2-05 (A-06): a lifecycle mutation — write-gated.
     if (!HasPermission(ctx, kArchiveWritePermission))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+        return ArchiveForbidden("Missing infrastructure:archive:write permission");
     }
     if (g_worker == nullptr)
     {
-        return R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})";
+        return HandlerResult::Ok(R"({"error":{"code":"NOT_CONFIGURED","message":"Archive not configured"}})");
     }
 
     g_worker->Resume();
     SPDLOG_INFO("Archive streaming resumed");
-    return R"({"success":true,"message":"Archive streaming resumed"})";
+    return HandlerResult::Ok(R"({"success":true,"message":"Archive streaming resumed"})");
 }
 
 /**
@@ -335,17 +346,16 @@ static std::string archiveResume(
  * @param  body     JSON body with endpoint, bucket, access_key, secret_key (or empty to use saved config)
  * @return JSON success or CONNECTION_FAILED error
  */
-static std::string archiveTestConnection(
-    const RequestContext& ctx,
-    const std::string& /*method*/,
-    const std::string& /*urlPath*/,
-    const std::string& body)
+static HandlerResult archiveTestConnection(const RequestContext& ctx,
+                                           const std::string& /*method*/,
+                                           const std::string& /*urlPath*/,
+                                           const std::string& body)
 {
     // 23.2-05 (A-06): the test route dials the configured S3 endpoint —
     // write-gated like every mutating route.
     if (!HasPermission(ctx, kArchiveWritePermission))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing infrastructure:archive:write permission"}})";
+        return ArchiveForbidden("Missing infrastructure:archive:write permission");
     }
     ArchiveConfig testConfig;
 
@@ -365,7 +375,7 @@ static std::string archiveTestConnection(
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Ok(R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
     else if (g_config.IsValid())
@@ -374,12 +384,14 @@ static std::string archiveTestConnection(
     }
     else
     {
-        return R"({"error":{"code":"NOT_CONFIGURED","message":"No configuration provided and no saved config available"}})";
+        return HandlerResult::Ok(
+            R"({"error":{"code":"NOT_CONFIGURED","message":"No configuration provided and no saved config available"}})");
     }
 
     if (!testConfig.IsValid())
     {
-        return R"({"error":{"code":"INVALID_CONFIG","message":"Configuration validation failed — endpoint, bucket, access_key, and secret_key must be non-empty"}})";
+        return HandlerResult::Ok(
+            R"({"error":{"code":"INVALID_CONFIG","message":"Configuration validation failed — endpoint, bucket, access_key, and secret_key must be non-empty"}})");
     }
 
     // Create temporary client and test connection
@@ -394,14 +406,14 @@ static std::string archiveTestConnection(
         response["message"] = "Connection to S3 endpoint successful";
         response["endpoint"] = testConfig.endpoint;
         response["bucket"] = testConfig.bucket;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
     json errorResponse;
     errorResponse["error"]["code"] = "CONNECTION_FAILED";
     errorResponse["error"]["message"] = "Failed to connect to S3 endpoint";
     errorResponse["error"]["endpoint"] = testConfig.endpoint;
-    return errorResponse.dump();
+    return HandlerResult::Ok(errorResponse.dump());
 }
 
 // ============================================================================
@@ -475,11 +487,13 @@ public:
             });
 
         // Register admin API handlers
-        REGISTER_HANDLER(pm, "POST", "/api/v1/admin/archive/configure", configureArchive, kOverrideHandlerPriority)
-        REGISTER_HANDLER(pm, "GET", "/api/v1/admin/archive/status", archiveStatus, kOverrideHandlerPriority)
-        REGISTER_HANDLER(pm, "POST", "/api/v1/admin/archive/pause", archivePause, kOverrideHandlerPriority)
-        REGISTER_HANDLER(pm, "POST", "/api/v1/admin/archive/resume", archiveResume, kOverrideHandlerPriority)
-        REGISTER_HANDLER(pm, "POST", "/api/v1/admin/archive/test", archiveTestConnection, kOverrideHandlerPriority)
+        REGISTER_TYPED_HANDLER(
+            pm, "POST", "/api/v1/admin/archive/configure", configureArchive, kOverrideHandlerPriority)
+        REGISTER_TYPED_HANDLER(pm, "GET", "/api/v1/admin/archive/status", archiveStatus, kOverrideHandlerPriority)
+        REGISTER_TYPED_HANDLER(pm, "POST", "/api/v1/admin/archive/pause", archivePause, kOverrideHandlerPriority)
+        REGISTER_TYPED_HANDLER(pm, "POST", "/api/v1/admin/archive/resume", archiveResume, kOverrideHandlerPriority)
+        REGISTER_TYPED_HANDLER(
+            pm, "POST", "/api/v1/admin/archive/test", archiveTestConnection, kOverrideHandlerPriority)
 
         // Auto-start worker if saved config exists
         ArchiveConfig savedConfig;

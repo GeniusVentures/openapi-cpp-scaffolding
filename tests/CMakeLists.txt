@@ -165,6 +165,7 @@ add_test(NAME test_streaming_worker COMMAND test_streaming_worker)
 # Archive admin API handler integration tests
 add_executable(test_archive_handlers
     test_archive_handlers.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/S3Client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/StreamingWorker.cpp"
 )
@@ -194,6 +195,7 @@ add_test(NAME test_archive_handlers COMMAND test_archive_handlers)
 # Tunnel setup wizard handler integration tests
 add_executable(test_tunnel_setup
     test_tunnel_setup.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/SubprocessManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/BinaryDiscovery.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/CloudflareClient.cpp"

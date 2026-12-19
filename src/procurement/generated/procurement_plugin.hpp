@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for listPurchaseOrders — list purchase-orders entities
 ///
-    virtual std::string listPurchaseOrders(
+    virtual HandlerResult listPurchaseOrders(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createPurchaseOrder — create a new purchase-orders entity
 ///
-    virtual std::string createPurchaseOrder(
+    virtual HandlerResult createPurchaseOrder(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,26 +133,29 @@ protected:
             auto keyResult = KeyBuilder::Build("procurement", "purchase-orders", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getPurchaseOrder — get a single purchase-orders entity
 ///
-    virtual std::string getPurchaseOrder(
+    virtual HandlerResult getPurchaseOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -163,25 +166,27 @@ protected:
         auto keyResult = KeyBuilder::Build("procurement", "purchase-orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updatePurchaseOrder — update an existing purchase-orders entity
 ///
-    virtual std::string updatePurchaseOrder(
+    virtual HandlerResult updatePurchaseOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,14 +197,16 @@ protected:
         auto keyResult = KeyBuilder::Build("procurement", "purchase-orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
 
         try
@@ -210,20 +217,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deletePurchaseOrder — delete a purchase-orders entity
 ///
-    virtual std::string deletePurchaseOrder(
+    virtual HandlerResult deletePurchaseOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -234,36 +243,38 @@ protected:
         auto keyResult = KeyBuilder::Build("procurement", "purchase-orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/purchase-orders", "listPurchaseOrders",
+        pm->RegisterTypedHandler("GET", "/api/v1/purchase-orders", "listPurchaseOrders",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listPurchaseOrders(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/purchase-orders", "createPurchaseOrder",
+        pm->RegisterTypedHandler("POST", "/api/v1/purchase-orders", "createPurchaseOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createPurchaseOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/purchase-orders/{purchaseOrderId}", "getPurchaseOrder",
+        pm->RegisterTypedHandler("GET", "/api/v1/purchase-orders/{purchaseOrderId}", "getPurchaseOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getPurchaseOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/purchase-orders/{purchaseOrderId}", "updatePurchaseOrder",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/purchase-orders/{purchaseOrderId}", "updatePurchaseOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updatePurchaseOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/purchase-orders/{purchaseOrderId}", "deletePurchaseOrder",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/purchase-orders/{purchaseOrderId}", "deletePurchaseOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deletePurchaseOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

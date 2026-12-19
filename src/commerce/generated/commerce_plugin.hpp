@@ -46,7 +46,7 @@ protected:
 
     IStorageEngine* m_storage = nullptr;
 
-    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/invoices", "/api/v1/invoices/{invoiceId}", "/api/v1/orders", "/api/v1/orders/{orderId}", "/api/v1/orders/{orderId}/status", "/api/v1/payments", "/api/v1/payments/intents", "/api/v1/payments/{paymentId}"}))
+    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/invoices", "/api/v1/invoices/{invoiceId}", "/api/v1/orders", "/api/v1/orders/{orderId}", "/api/v1/orders/{orderId}/lines", "/api/v1/orders/{orderId}/lines/{lineId}", "/api/v1/payments", "/api/v1/payments/attempts/{attemptId}", "/api/v1/payments/intents", "/api/v1/payments/tender-preview", "/api/v1/payments/unresolved", "/api/v1/payments/webhooks", "/api/v1/payments/{paymentId}"}))
 
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for listInvoices — list invoices entities
 ///
-    virtual std::string listInvoices(
+    virtual HandlerResult listInvoices(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createInvoice — create a new invoices entity
 ///
-    virtual std::string createInvoice(
+    virtual HandlerResult createInvoice(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,26 +133,29 @@ protected:
             auto keyResult = KeyBuilder::Build("commerce", "invoices", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getInvoice — get a single invoices entity
 ///
-    virtual std::string getInvoice(
+    virtual HandlerResult getInvoice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -163,25 +166,27 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "invoices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateInvoice — update an existing invoices entity
 ///
-    virtual std::string updateInvoice(
+    virtual HandlerResult updateInvoice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,14 +197,16 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "invoices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
 
         try
@@ -210,20 +217,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteInvoice — delete a invoices entity
 ///
-    virtual std::string deleteInvoice(
+    virtual HandlerResult deleteInvoice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -234,21 +243,23 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "invoices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
 ///
 /// CRUD handler for listOrders — list orders entities
 ///
-    virtual std::string listOrders(
+    virtual HandlerResult listOrders(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -279,13 +290,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createOrder — create a new orders entity
 ///
-    virtual std::string createOrder(
+    virtual HandlerResult createOrder(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -304,26 +315,29 @@ protected:
             auto keyResult = KeyBuilder::Build("commerce", "orders", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getOrder — get a single orders entity
 ///
-    virtual std::string getOrder(
+    virtual HandlerResult getOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -334,25 +348,27 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateOrder — update an existing orders entity
 ///
-    virtual std::string updateOrder(
+    virtual HandlerResult updateOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -363,14 +379,16 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
 
         try
@@ -381,20 +399,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteOrder — delete a orders entity
 ///
-    virtual std::string deleteOrder(
+    virtual HandlerResult deleteOrder(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -405,33 +425,109 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "orders", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
 ///
-/// Fallback handler for updateOrderStatus — operation type not recognized
+/// Fallback handler for addOrderLine — operation type not recognized
 ///
-    virtual std::string updateOrderStatus(
+    virtual HandlerResult addOrderLine(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
-        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})");
+    }
+
+///
+/// CRUD handler for updateOrderLine — update an existing lines entity
+///
+    virtual HandlerResult updateOrderLine(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
+
+        auto keyResult = KeyBuilder::Build("commerce", "lines", id);
+        if (!keyResult.has_value())
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+        }
+        std::string key = keyResult.value();
+
+        std::string existing;
+        if (!m_storage->Get(key, existing))
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        }
+
+        try
+        {
+            json updated = json::parse(existing);
+            updated.update(json::parse(body));
+            updated["updated_at"] = GetCurrentTimestamp();
+
+            if (!m_storage->Put(key, updated.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
+            }
+            return HandlerResult::Ok(updated.dump());
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
+///
+/// CRUD handler for removeOrderLine — delete a lines entity
+///
+    virtual HandlerResult removeOrderLine(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
+
+        auto keyResult = KeyBuilder::Build("commerce", "lines", id);
+        if (!keyResult.has_value())
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+        }
+        std::string key = keyResult.value();
+
+        if (!m_storage->Delete(key))
+        {
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
+        }
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
 ///
 /// CRUD handler for listPayments — list payments entities
 ///
-    virtual std::string listPayments(
+    virtual HandlerResult listPayments(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -462,13 +558,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createPayment — create a new payments entity
 ///
-    virtual std::string createPayment(
+    virtual HandlerResult createPayment(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -487,26 +583,60 @@ protected:
             auto keyResult = KeyBuilder::Build("commerce", "payments", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
-/// CRUD handler for createPaymentIntent — create a new intents entity
+/// CRUD handler for getPaymentAttempt — get a single attempts entity
 ///
-    virtual std::string createPaymentIntent(
+    virtual HandlerResult getPaymentAttempt(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
+
+        auto keyResult = KeyBuilder::Build("commerce", "attempts", id);
+        if (!keyResult.has_value())
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+        }
+        std::string key = keyResult.value();
+
+        std::string value;
+        if (!m_storage->Get(key, value))
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        }
+        json item = json::parse(value);
+        if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
+        if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
+        return HandlerResult::Ok(item.dump());
+    }
+
+///
+/// CRUD handler for commitTender — create a new intents entity
+///
+    virtual HandlerResult commitTender(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -525,26 +655,148 @@ protected:
             auto keyResult = KeyBuilder::Build("commerce", "intents", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
+///
+/// CRUD handler for previewTender — create a new tender-preview entity
+///
+    virtual HandlerResult previewTender(
+        const RequestContext& ctx,
+        const std::string& /*method*/,
+        const std::string& /*urlPath*/,
+        const std::string& body)
+    {
+        try
+        {
+            json requestData = json::parse(body);
+            std::string id = GenerateUuid();
+            requestData["id"] = id;
+            requestData["tenant_id"] = ctx.tenantId;
+            requestData["organization_id"] = ctx.organizationId;
+            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["updated_at"] = requestData["created_at"];
+
+            auto keyResult = KeyBuilder::Build("commerce", "tender-preview", id);
+            if (!keyResult.has_value())
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
+            }
+            std::string key = keyResult.value();
+
+            if (!m_storage->Put(key, requestData.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+            }
+            return HandlerResult::Ok(requestData.dump());
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
+///
+/// CRUD handler for listUnresolvedPaymentAttempts — list unresolved entities
+///
+    virtual HandlerResult listUnresolvedPaymentAttempts(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string prefix = KeyBuilder::MakePrefix("commerce", "unresolved");
+        auto scanResult = m_storage->Scan(prefix);
+
+        json result = json::array();
+        for (const auto& [k, v] : scanResult)
+        {
+            json item = json::parse(v);
+            // Backfill multi-tenant fields for records created before
+            // tenant stamping was added to create handlers.
+            if (!item.contains("tenant_id"))
+            {
+                item["tenant_id"] = "default";
+            }
+            if (!item.contains("organization_id"))
+            {
+                item["organization_id"] = "default";
+            }
+            result.push_back(item);
+        }
+        json response;
+        response["data"] = result;
+        json pagination;
+        pagination["limit"] = kDefaultPaginationLimit;
+        pagination["has_more"] = false;
+        response["pagination"] = pagination;
+        return HandlerResult::Ok(response.dump());
+    }
+
+///
+/// CRUD handler for receivePaymentWebhook — create a new webhooks entity
+///
+    virtual HandlerResult receivePaymentWebhook(
+        const RequestContext& ctx,
+        const std::string& /*method*/,
+        const std::string& /*urlPath*/,
+        const std::string& body)
+    {
+        try
+        {
+            json requestData = json::parse(body);
+            std::string id = GenerateUuid();
+            requestData["id"] = id;
+            requestData["tenant_id"] = ctx.tenantId;
+            requestData["organization_id"] = ctx.organizationId;
+            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["updated_at"] = requestData["created_at"];
+
+            auto keyResult = KeyBuilder::Build("commerce", "webhooks", id);
+            if (!keyResult.has_value())
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
+            }
+            std::string key = keyResult.value();
+
+            if (!m_storage->Put(key, requestData.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+            }
+            return HandlerResult::Ok(requestData.dump());
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getPayment — get a single payments entity
 ///
-    virtual std::string getPayment(
+    virtual HandlerResult getPayment(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -555,25 +807,27 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "payments", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updatePayment — update an existing payments entity
 ///
-    virtual std::string updatePayment(
+    virtual HandlerResult updatePayment(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -584,14 +838,16 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "payments", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
         }
 
         try
@@ -602,20 +858,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deletePayment — delete a payments entity
 ///
-    virtual std::string deletePayment(
+    virtual HandlerResult deletePayment(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -626,84 +884,110 @@ protected:
         auto keyResult = KeyBuilder::Build("commerce", "payments", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::Ok(R"({"deleted":true})");
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/invoices", "listInvoices",
+        pm->RegisterTypedHandler("GET", "/api/v1/invoices", "listInvoices",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listInvoices(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/invoices", "createInvoice",
+        pm->RegisterTypedHandler("POST", "/api/v1/invoices", "createInvoice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createInvoice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/invoices/{invoiceId}", "getInvoice",
+        pm->RegisterTypedHandler("GET", "/api/v1/invoices/{invoiceId}", "getInvoice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getInvoice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/invoices/{invoiceId}", "updateInvoice",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/invoices/{invoiceId}", "updateInvoice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateInvoice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/invoices/{invoiceId}", "deleteInvoice",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/invoices/{invoiceId}", "deleteInvoice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteInvoice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/orders", "listOrders",
+        pm->RegisterTypedHandler("GET", "/api/v1/orders", "listOrders",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listOrders(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/orders", "createOrder",
+        pm->RegisterTypedHandler("POST", "/api/v1/orders", "createOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/orders/{orderId}", "getOrder",
+        pm->RegisterTypedHandler("GET", "/api/v1/orders/{orderId}", "getOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/orders/{orderId}", "updateOrder",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/orders/{orderId}", "updateOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/orders/{orderId}", "deleteOrder",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/orders/{orderId}", "deleteOrder",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteOrder(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/orders/{orderId}/status", "updateOrderStatus",
+        pm->RegisterTypedHandler("POST", "/api/v1/orders/{orderId}/lines", "addOrderLine",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
-                return updateOrderStatus(ctx, m, p, b);
+                return addOrderLine(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/payments", "listPayments",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/orders/{orderId}/lines/{lineId}", "updateOrderLine",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return updateOrderLine(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("DELETE", "/api/v1/orders/{orderId}/lines/{lineId}", "removeOrderLine",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return removeOrderLine(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("GET", "/api/v1/payments", "listPayments",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listPayments(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/payments", "createPayment",
+        pm->RegisterTypedHandler("POST", "/api/v1/payments", "createPayment",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createPayment(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/payments/intents", "createPaymentIntent",
+        pm->RegisterTypedHandler("GET", "/api/v1/payments/attempts/{attemptId}", "getPaymentAttempt",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
-                return createPaymentIntent(ctx, m, p, b);
+                return getPaymentAttempt(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/payments/{paymentId}", "getPayment",
+        pm->RegisterTypedHandler("POST", "/api/v1/payments/intents", "commitTender",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return commitTender(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("POST", "/api/v1/payments/tender-preview", "previewTender",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return previewTender(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("GET", "/api/v1/payments/unresolved", "listUnresolvedPaymentAttempts",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return listUnresolvedPaymentAttempts(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("POST", "/api/v1/payments/webhooks", "receivePaymentWebhook",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return receivePaymentWebhook(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("GET", "/api/v1/payments/{paymentId}", "getPayment",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getPayment(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/payments/{paymentId}", "updatePayment",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/payments/{paymentId}", "updatePayment",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updatePayment(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/payments/{paymentId}", "deletePayment",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/payments/{paymentId}", "deletePayment",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deletePayment(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

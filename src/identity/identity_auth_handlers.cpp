@@ -204,17 +204,94 @@ static auto EmailIndexKey(const std::string& email)
     return KeyBuilder::Build("identity", "users_by_email", email);
 }
 
+// ============================================================================
+// Typed handler result factories
+// ============================================================================
+//
+// Each business error code is paired with its ResultCategory here, at the
+// identity owner. The JSON envelope bytes are identical to the string-handler
+// contract this file returned before the typed migration.
+
 /// IN-02: error envelopes are built through nlohmann so a client-supplied
 /// string inside the message (an unknown role id, a rejected field) cannot
 /// inject a second code pair — a value crafted as x","code":"UNAUTHORIZED
 /// used to be concatenated raw and re-status the response 401 through the
 /// body mapper.
-static std::string InvalidRequestError(const std::string& message)
+static std::string ErrorEnvelope(const char* code, const std::string& message)
 {
-    return json{{"error",
-                 {{"code", "INVALID_REQUEST"},
-                  {"message", message}}}}
-        .dump();
+    return json{{"error", {{"code", code}, {"message", message}}}}.dump();
+}
+
+static HandlerResult InvalidRequestResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::InvalidArgument, ErrorEnvelope("INVALID_REQUEST", message));
+}
+
+static HandlerResult ParseErrorResult()
+{
+    return HandlerResult::Failure(ResultCategory::InvalidArgument, ErrorEnvelope("PARSE_ERROR", "Invalid JSON body"));
+}
+
+static HandlerResult UnauthorizedResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::Unauthenticated, ErrorEnvelope("UNAUTHORIZED", message));
+}
+
+static HandlerResult InvalidCredentialsResult()
+{
+    return HandlerResult::Failure(ResultCategory::Unauthenticated,
+                                  ErrorEnvelope("INVALID_CREDENTIALS", "Invalid email or password"));
+}
+
+static HandlerResult InvalidTokenResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::Unauthenticated, ErrorEnvelope("INVALID_TOKEN", message));
+}
+
+static HandlerResult TokenMintFailedResult()
+{
+    return HandlerResult::Failure(ResultCategory::InternalError,
+                                  ErrorEnvelope("TOKEN_MINT_FAILED", "Failed to create token"));
+}
+
+static HandlerResult ForbiddenResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::PermissionDenied, ErrorEnvelope("FORBIDDEN", message));
+}
+
+static HandlerResult NotFoundResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::NotFound, ErrorEnvelope("NOT_FOUND", message));
+}
+
+/// INVALID_KEY with the invalid-entity-ID meaning — a missing resource.
+static HandlerResult InvalidKeyEntityIdResult()
+{
+    return HandlerResult::Failure(ResultCategory::NotFound, ErrorEnvelope("INVALID_KEY", "Invalid entity ID"));
+}
+
+/// INVALID_KEY with the key-build-failure meaning — a server-side fault.
+static HandlerResult InvalidKeyBuildFailedResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::InternalError, ErrorEnvelope("INVALID_KEY", message));
+}
+
+static HandlerResult ConflictResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::Conflict, ErrorEnvelope("CONFLICT", message));
+}
+
+static HandlerResult StorageErrorResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::InternalError, ErrorEnvelope("STORAGE_ERROR", message));
+}
+
+/// Shared post-validation refresh denial envelope (no state oracle).
+static HandlerResult InvalidRefreshTokenResult()
+{
+    static constexpr const char* kInvalidRefreshEnvelope =
+        R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
+    return HandlerResult::Failure(ResultCategory::Unauthenticated, kInvalidRefreshEnvelope);
 }
 
 /**
@@ -348,10 +425,9 @@ static constexpr int kScopeRankLocation     = 0;
 static constexpr int kScopeRankOrganization = 1;
 static constexpr int kScopeRankTenant       = 2;
 
-/// The gate's single denial envelope. One generic message for every rule:
+/// The gate's single denial message. One generic message for every rule:
 /// the denial reason is not a caller oracle.
-static constexpr const char* kAssignmentDeniedEnvelope =
-    R"({"error":{"code":"FORBIDDEN","message":"Insufficient authority for this role assignment"}})";
+static constexpr const char* kAssignmentDeniedMessage = "Insufficient authority for this role assignment";
 
 /**
  * @brief      Rank a scope value by delegation coverage (tenant > organization
@@ -468,25 +544,24 @@ static bool IsCanonicalAdminRoleId(const std::string& requestedId) noexcept
  * @param      effectiveRoleScope              roles writers: the POST-PATCH effective role's scope; users writers: empty (per-role scopes come from the live records)
  * @param      effectiveRoleOrganizationId    roles writers: the POST-PATCH effective role's organization; users writers: empty
  *
- * @return     empty string when the delegation is allowed; otherwise the
- *             denial envelope to return verbatim (NOT_FOUND for a
- *             cross-tenant target — the established contract class; the
- *             generic FORBIDDEN envelope for every authority denial)
+ * @return     nullopt when the delegation is allowed; otherwise the denial
+ *             result to return verbatim (NOT_FOUND for a cross-tenant
+ *             target — the established contract class; the generic
+ *             FORBIDDEN envelope for every authority denial)
  */
-static std::string CheckRoleAssignmentAuthority(
-    const RequestContext&           ctx,
-    const std::string&              targetTenantId,
-    const std::vector<std::string>& roleIds,
-    const std::vector<std::string>& grantedPermissions,
-    const std::string&              effectiveRoleScope,
-    const std::string&              effectiveRoleOrganizationId)
+static std::optional<HandlerResult> CheckRoleAssignmentAuthority(const RequestContext& ctx,
+                                                                 const std::string& targetTenantId,
+                                                                 const std::vector<std::string>& roleIds,
+                                                                 const std::vector<std::string>& grantedPermissions,
+                                                                 const std::string& effectiveRoleScope,
+                                                                 const std::string& effectiveRoleOrganizationId)
 {
     // (1) Target scope: a cross-tenant target keeps the established
     // NOT_FOUND envelope — the contract every tenant-checked path already
     // answers (B-G: pick NOT_FOUND, never FORBIDDEN, never both).
     if (targetTenantId != ctx.tenantId)
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
 
     const bool wildcardCaller = HasPermission(ctx, kAdminWildcardPermission);
@@ -509,7 +584,7 @@ static std::string CheckRoleAssignmentAuthority(
             {
                 // An unresolvable role bind is denied (unknown ids are
                 // rejected upstream; this is the belt).
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
             json record;
             try
@@ -518,14 +593,14 @@ static std::string CheckRoleAssignmentAuthority(
             }
             catch (const json::exception&)
             {
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
             // Role ownership — tenant: a foreign-tenant role bind is denied
             // for every caller (the users_create stamp-without-compare
             // defect).
             if (record.value("tenant_id", std::string()) != ctx.tenantId)
             {
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
             // Role ownership — organization: a role of another organization
             // cannot be delegated unless the caller holds the exact
@@ -535,7 +610,7 @@ static std::string CheckRoleAssignmentAuthority(
             if (!wildcardCaller && !recordOrg.empty()
                 && recordOrg != ctx.organizationId)
             {
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
             grants.push_back(Grant{record.value("scope", std::string()),
                                    recordOrg,
@@ -549,7 +624,7 @@ static std::string CheckRoleAssignmentAuthority(
         if (!wildcardCaller && !effectiveRoleOrganizationId.empty()
             && effectiveRoleOrganizationId != ctx.organizationId)
         {
-            return kAssignmentDeniedEnvelope;
+            return ForbiddenResult(kAssignmentDeniedMessage);
         }
         grants.push_back(Grant{effectiveRoleScope, effectiveRoleOrganizationId,
                                grantedPermissions});
@@ -559,7 +634,7 @@ static std::string CheckRoleAssignmentAuthority(
     // everything — the caller-side rules below do not apply.
     if (wildcardCaller)
     {
-        return {};
+        return std::nullopt;
     }
 
     // (3) Scope establishment (B-G): the grant's scope must be one of the
@@ -572,11 +647,11 @@ static std::string CheckRoleAssignmentAuthority(
             && grant.scope != kRoleScopeOrganization
             && grant.scope != kRoleScopeLocation)
         {
-            return kAssignmentDeniedEnvelope;
+            return ForbiddenResult(kAssignmentDeniedMessage);
         }
         if (grant.scope == kRoleScopeOrganization && grant.organizationId.empty())
         {
-            return kAssignmentDeniedEnvelope;
+            return ForbiddenResult(kAssignmentDeniedMessage);
         }
     }
 
@@ -590,7 +665,7 @@ static std::string CheckRoleAssignmentAuthority(
         {
             if (!HasPermission(ctx, permission))
             {
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
         }
     }
@@ -603,7 +678,7 @@ static std::string CheckRoleAssignmentAuthority(
     if (ctx.userId.empty() || !callerKey.has_value()
         || !s_storage->Get(callerKey.value(), callerStored))
     {
-        return kAssignmentDeniedEnvelope;
+        return ForbiddenResult(kAssignmentDeniedMessage);
     }
     json callerUser;
     try
@@ -612,7 +687,7 @@ static std::string CheckRoleAssignmentAuthority(
     }
     catch (const json::exception&)
     {
-        return kAssignmentDeniedEnvelope;
+        return ForbiddenResult(kAssignmentDeniedMessage);
     }
     // Caller role ids: role_ids first, else the embedded roles' ids — the
     // same resolution order as the live-permission owner (auth_utils).
@@ -652,7 +727,7 @@ static std::string CheckRoleAssignmentAuthority(
         }
         catch (const json::exception&)
         {
-            return kAssignmentDeniedEnvelope;
+            return ForbiddenResult(kAssignmentDeniedMessage);
         }
         callerAuthority.emplace_back(
             ScopeRank(record.value("scope", std::string())),
@@ -677,11 +752,11 @@ static std::string CheckRoleAssignmentAuthority(
             }
             if (!established)
             {
-                return kAssignmentDeniedEnvelope;
+                return ForbiddenResult(kAssignmentDeniedMessage);
             }
         }
     }
-    return {};
+    return std::nullopt;
 }
 
 static std::string LegacyRoleId(const std::string& name); // defined below (Deterministic legacy role id)
@@ -940,19 +1015,19 @@ static std::string GetCurrentTimestamp() noexcept
  * @param      tokenOut  Output — the minted refresh credential (empty on failure)
  * @param      recordOut Output — the built session record (valid only on success)
  *
- * @return     nullopt on success; the error-envelope JSON string on failure
+ * @return     nullopt on success; the typed failure result on failure
  */
-static std::optional<std::string> IssueRefreshToken(const std::string& userId,
-                                                    const std::string& tenantId,
-                                                    const std::string& orgId,
-                                                    const std::string& sessionId,
-                                                    std::string&       tokenOut,
-                                                    json&              recordOut)
+static std::optional<HandlerResult> IssueRefreshToken(const std::string& userId,
+                                                      const std::string& tenantId,
+                                                      const std::string& orgId,
+                                                      const std::string& sessionId,
+                                                      std::string& tokenOut,
+                                                      json& recordOut)
 {
     tokenOut = CreateRefreshToken(s_jwtSecret, userId, tenantId, orgId, kRefreshTokenExpirySeconds, sessionId);
     if (tokenOut.empty())
     {
-        return std::optional<std::string>(R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})");
+        return TokenMintFailedResult();
     }
 
     recordOut["session_id"]     = sessionId;
@@ -1006,12 +1081,13 @@ static json DefaultAdminRoles()
                              {"scope",            kRoleDefaultScope}}});
 }
 
-static std::string auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
+static HandlerResult
+auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
 {
     try {
         json req = json::parse(body);
         if (!req.contains("email") || !req.contains("password"))
-            return R"({"error":{"code":"INVALID_REQUEST","message":"Email and password are required"}})";
+            return InvalidRequestResult("Email and password are required");
         std::string email = req["email"].get<std::string>();
         std::string pass  = req["password"].get<std::string>();
 
@@ -1031,14 +1107,14 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         if (loginEmailKey.has_value()) {
             const ReadResult indexProbe = s_storage->TryGet(loginEmailKey.value(), userId);
             if (indexProbe == ReadResult::Error) {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return StorageErrorResult("Failed to store entity");
             }
             if (indexProbe == ReadResult::Found) {
                 auto ukr = KeyBuilder::Build("identity", "users", userId);
                 if (ukr.has_value()) {
                     const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
                     if (userProbe == ReadResult::Error) {
-                        return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                        return StorageErrorResult("Failed to store entity");
                     }
                     accountFound = (userProbe == ReadResult::Found);
                 }
@@ -1057,7 +1133,7 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         const bool passwordOk = VerifyPassword(
             pass, accountFound ? BuildStoredHash(u) : kDummyVerificationHash);
         if (!accountFound || !passwordOk)
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+            return InvalidCredentialsResult();
 
         // A-04 (disabled half): only an active account may sign in. The gate
         // sits AFTER the PBKDF2 work and answers with the byte-identical
@@ -1065,18 +1141,19 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
         // body and no timing split (the equal-work discipline). The same
         // precondition is revalidated inside the serialized commit (P-11).
         if (u.value("status", std::string()) != kUserStatusActive)
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+            return InvalidCredentialsResult();
 
         const std::string sessionId = GenerateSessionId();
         if (sessionId.empty())
-            return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
+            return TokenMintFailedResult();
 
         // A-05: resolve the minted token's permissions from the LIVE role
         // records through the ONE live-resolution owner — never the user
         // doc's embedded snapshots (display data only).
         std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
         std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions, sessionId);
-        if (tok.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
+        if (tok.empty())
+            return TokenMintFailedResult();
 
         // D-04/D-15: login issues the access + rotating refresh pair; the
         // record write goes through the ONE serialized mechanism (D-02) —
@@ -1092,19 +1169,26 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
             // The account was deleted or disabled between the credential
             // check and the serialized commit (P-11) — same denial envelope,
             // nothing written.
-            return R"({"error":{"code":"INVALID_CREDENTIALS","message":"Invalid email or password"}})";
+            return InvalidCredentialsResult();
         }
         if (committed == SessionMutationResult::StorageError)
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            return StorageErrorResult("Failed to store entity");
         }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
         json r; r["access_token"]=tok; r["refresh_token"]=refreshTok; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
-        return r.dump();
-    } catch (const json::parse_error&) { return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})"; }
-      catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
+        return HandlerResult::Ok(r.dump());
+    }
+    catch (const json::parse_error&)
+    {
+        return ParseErrorResult();
+    }
+    catch (const json::exception&)
+    {
+        return InvalidRequestResult("Request body fields have invalid types");
+    }
 }
 
 /**
@@ -1118,33 +1202,37 @@ static std::string auth_login(const RequestContext& /*ctx*/, const std::string& 
  * nothing. A genuinely absent record is idempotent success; a failed read or
  * Delete is a STORAGE_ERROR, never success.
  */
-static std::string auth_logout(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
+static HandlerResult auth_logout(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
 {
     if (ctx.userId.empty())
-        return R"({"error":{"code":"UNAUTHORIZED","message":"No authenticated user"}})";
+        return UnauthorizedResult("No authenticated user");
 
     switch (s_sessionStore->RevokeIfSessionMatches(ctx.userId, ctx.sessionId))
     {
         case SessionMutationResult::Success:
             // Idempotent: covers the genuinely-absent record too.
-            return R"({"success":true})";
+            return HandlerResult::Ok(R"({"success":true})");
         case SessionMutationResult::NoMatch:
             // Superseded (or sid-less pre-upgrade token): reveal nothing,
             // touch nothing — the successor's session survives.
-            return R"({"success":true})";
+            return HandlerResult::Ok(R"({"success":true})");
         case SessionMutationResult::StorageError:
         default:
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return StorageErrorResult("Failed to delete entity");
     }
 }
 
-static std::string auth_getCurrentUser(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
+static HandlerResult
+auth_getCurrentUser(const RequestContext& ctx, const std::string&, const std::string&, const std::string&)
 {
-    if (ctx.userId.empty()) return R"({"error":{"code":"UNAUTHORIZED","message":"No authenticated user"}})";
+    if (ctx.userId.empty())
+        return UnauthorizedResult("No authenticated user");
     auto ukr = KeyBuilder::Build("identity", "users", ctx.userId);
-    if (!ukr.has_value()) return R"({"error":{"code":"NOT_FOUND","message":"Invalid user ID"}})";
+    if (!ukr.has_value())
+        return NotFoundResult("Invalid user ID");
     std::string userStr;
-    if (!s_storage->Get(ukr.value(), userStr)) return R"({"error":{"code":"NOT_FOUND","message":"User not found"}})";
+    if (!s_storage->Get(ukr.value(), userStr))
+        return NotFoundResult("User not found");
     // A-17 (handler half): a corrupt stored record answers the existing
     // error envelope — the parse is contained here, and the dispatch
     // boundary is the belt.
@@ -1155,37 +1243,37 @@ static std::string auth_getCurrentUser(const RequestContext& ctx, const std::str
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+        return InvalidRequestResult("Stored record is malformed");
     }
-    StripPasswordFields(u); NormalizeEmbeddedRoles(u); return u.dump();
+    StripPasswordFields(u);
+    NormalizeEmbeddedRoles(u);
+    return HandlerResult::Ok(u.dump());
 }
 
-static std::string auth_refreshToken(const RequestContext&, const std::string&, const std::string&, const std::string& body)
+static HandlerResult
+auth_refreshToken(const RequestContext&, const std::string&, const std::string&, const std::string& body)
 {
     // All post-validation denials share ONE envelope — absent, superseded,
     // legacy-record and disabled-account refreshes are indistinguishable (no
     // state oracle).
-    static constexpr const char* kInvalidRefresh =
-        R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
-
     try {
         json req = json::parse(body);
         // D-03: the wire field is refresh_token; the legacy token field no
         // longer exists on this handler.
         if (!req.contains("refresh_token") || !req["refresh_token"].is_string() || req["refresh_token"].get<std::string>().empty())
-            return R"({"error":{"code":"INVALID_REQUEST","message":"Refresh token is required"}})";
+            return InvalidRequestResult("Refresh token is required");
         std::string presented = req["refresh_token"].get<std::string>();
 
         // D-04: STRICT validation — zero leeway; the stored latest-wins record
         // is the single validity notion.
         RequestContext ctx;
         if (!ValidateJwtToken(presented, s_jwtSecret, ctx, 0))
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
+            return InvalidTokenResult("Token is invalid or expired");
 
         // A-07/IN-06: only a refresh-typed credential may rotate — an access
         // token is a capability for API calls, never a refresh credential.
         if (ctx.tokenType != kTokenTypeRefresh)
-            return R"({"error":{"code":"INVALID_TOKEN","message":"Token is invalid or expired"}})";
+            return InvalidTokenResult("Token is invalid or expired");
 
         // A-04 (disabled half): the account must be active BEFORE any
         // mutation — a denied refresh consumes nothing. An unreadable user
@@ -1193,33 +1281,45 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         // missing, corrupt or non-active account is the shared denial
         // envelope above.
         auto ukr = KeyBuilder::Build("identity", "users", ctx.userId);
-        if (!ukr.has_value()) return kInvalidRefresh;
+        if (!ukr.has_value())
+            return InvalidRefreshTokenResult();
         std::string userStr;
         const ReadResult userProbe = s_storage->TryGet(ukr.value(), userStr);
         if (userProbe == ReadResult::Error)
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
-        if (userProbe == ReadResult::NotFound) return kInvalidRefresh;
+            return StorageErrorResult("Failed to store entity");
+        if (userProbe == ReadResult::NotFound)
+            return InvalidRefreshTokenResult();
         json u;
         try { u = json::parse(userStr); }
-        catch (const json::exception&) { return kInvalidRefresh; }
-        if (u.value("status", std::string()) != kUserStatusActive) return kInvalidRefresh;
+        catch (const json::exception&)
+        {
+            return InvalidRefreshTokenResult();
+        }
+        if (u.value("status", std::string()) != kUserStatusActive)
+            return InvalidRefreshTokenResult();
 
         // The stored record's session_id — rotation PRESERVES the session (a
         // device refreshing must not evict itself, D-15). A record without a
         // session_id (pre-upgrade plaintext shape) is rejected on read: the
         // credential is revoked and the client must re-login once (A-08/A-15).
         auto rrKey = KeyBuilder::Build("identity", "refresh_tokens", ctx.userId);
-        if (!rrKey.has_value()) return kInvalidRefresh;
+        if (!rrKey.has_value())
+            return InvalidRefreshTokenResult();
         std::string recordStr;
         const ReadResult recordProbe = s_storage->TryGet(rrKey.value(), recordStr);
         if (recordProbe == ReadResult::Error)
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
-        if (recordProbe == ReadResult::NotFound) return kInvalidRefresh;
+            return StorageErrorResult("Failed to store entity");
+        if (recordProbe == ReadResult::NotFound)
+            return InvalidRefreshTokenResult();
         json record;
         try { record = json::parse(recordStr); }
-        catch (const json::exception&) { return kInvalidRefresh; }
+        catch (const json::exception&)
+        {
+            return InvalidRefreshTokenResult();
+        }
         const std::string sessionId = record.value("session_id", std::string());
-        if (sessionId.empty()) return kInvalidRefresh;
+        if (sessionId.empty())
+            return InvalidRefreshTokenResult();
 
         // A-05: re-resolve the user's CURRENT roles from the LIVE role
         // records through the ONE live-resolution owner — never carry the
@@ -1235,7 +1335,8 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         // persisted digest always matches the credential this response
         // returns, and every failure leaves the previous digest intact.
         std::string nw = CreateJwtToken(s_jwtSecret, ctx.userId, u.value("tenant_id", ctx.tenantId), u.value("organization_id", ctx.organizationId), kTokenExpirySeconds, permissions, sessionId);
-        if (nw.empty()) return R"({"error":{"code":"TOKEN_MINT_FAILED","message":"Failed to create token"}})";
+        if (nw.empty())
+            return TokenMintFailedResult();
 
         std::string candidateRefresh;
         json candidateRecord;
@@ -1248,21 +1349,28 @@ static std::string auth_refreshToken(const RequestContext&, const std::string&, 
         {
             // Absent, superseded, legacy or mismatched — one envelope; the
             // candidate is discarded and the previous digest untouched.
-            return kInvalidRefresh;
+            return InvalidRefreshTokenResult();
         }
         if (rotation == SessionMutationResult::StorageError)
         {
             // The previous digest is intact — the client can retry with the
             // same refresh credential (the P-04 no-strand contract).
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            return StorageErrorResult("Failed to store entity");
         }
 
         StripPasswordFields(u);
         NormalizeEmbeddedRoles(u);
         json r; r["access_token"]=nw; r["refresh_token"]=candidateRefresh; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
-        return r.dump();
-    } catch (const json::parse_error&) { return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})"; }
-      catch (const json::exception&)   { return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})"; }
+        return HandlerResult::Ok(r.dump());
+    }
+    catch (const json::parse_error&)
+    {
+        return ParseErrorResult();
+    }
+    catch (const json::exception&)
+    {
+        return InvalidRequestResult("Request body fields have invalid types");
+    }
 }
 
 // ============================================================================
@@ -1328,22 +1436,25 @@ static std::string GenerateUserUuid() noexcept
  *
  * @return     JSON user record (no password material), or error JSON
  */
-static std::string users_create(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& body)
+static HandlerResult users_create(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& /*urlPath*/,
+                                  const std::string& body)
 {
     if (!HasPermission(ctx, kPermUsersWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
+        return ForbiddenResult("Missing identity:users:write permission");
     }
     try
     {
         json requestData = json::parse(body);
         if (!requestData.is_object())
         {
-            return R"({"error":{"code":"INVALID_REQUEST","message":"Request body must be a JSON object"}})";
+            return InvalidRequestResult("Request body must be a JSON object");
         }
         if (!requestData.contains("email"))
         {
-            return R"({"error":{"code":"INVALID_REQUEST","message":"Email is required"}})";
+            return InvalidRequestResult("Email is required");
         }
         // Allowlist + type validation: exactly the UserCreate contract
         // (email, display_name, person_id, role_ids). Everything else —
@@ -1353,11 +1464,11 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
         std::string validationError;
         if (!ValidatedUserPatch(requestData, allowed, validationError))
         {
-            return InvalidRequestError(validationError);
+            return InvalidRequestResult(validationError);
         }
         if (!allowed.contains("email"))
         {
-            return R"({"error":{"code":"INVALID_REQUEST","message":"Email is required"}})";
+            return InvalidRequestResult("Email is required");
         }
         const std::string email = allowed.at("email").get<std::string>();
 
@@ -1369,19 +1480,21 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
         {
             if (!ResolveRoleIds(allowed.at("role_ids"), roles, validationError))
             {
-                return InvalidRequestError(validationError);
+                return InvalidRequestResult(validationError);
             }
             // 23.2-05: role assignment is privilege delegation — the ONE
             // assignment gate (target scope, role ownership, scope
             // establishment, ceiling, caller provenance) runs before any
             // write, so a denial leaves nothing behind. The create path
             // stamps the target tenant from the caller's context.
-            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
-                ctx, ctx.tenantId, ToStringVector(allowed.at("role_ids")),
-                UnionRolePermissions(roles), std::string(), std::string());
-            if (!assignmentDenial.empty())
+            if (auto assignmentDenial = CheckRoleAssignmentAuthority(ctx,
+                                                                     ctx.tenantId,
+                                                                     ToStringVector(allowed.at("role_ids")),
+                                                                     UnionRolePermissions(roles),
+                                                                     std::string(),
+                                                                     std::string()))
             {
-                return assignmentDenial;
+                return *assignmentDenial;
             }
         }
 
@@ -1401,38 +1514,38 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
         auto keyResult = KeyBuilder::Build("identity", "users", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+            return InvalidKeyBuildFailedResult("Failed to build storage key");
         }
         auto emailKey = EmailIndexKey(email);
         if (!emailKey.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Failed to build email index key"}})";
+            return InvalidKeyBuildFailedResult("Failed to build email index key");
         }
         // Uniqueness: the login index IS the email uniqueness constraint.
         std::string existingId;
         if (s_storage->Get(emailKey.value(), existingId))
         {
-            return R"({"error":{"code":"CONFLICT","message":"A user with this email already exists"}})";
+            return ConflictResult("A user with this email already exists");
         }
         if (!s_storage->WriteBatch(
                 {{keyResult.value(), user.dump()}, {emailKey.value(), id}}, {}))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            return StorageErrorResult("Failed to store entity");
         }
         // Uniform wire contract: no password material (none exists on a
         // created user — password-set is a separate flow), normalized roles.
         json wire = user;
         StripPasswordFields(wire);
         NormalizeEmbeddedRoles(wire);
-        return wire.dump();
+        return HandlerResult::Ok(wire.dump());
     }
     catch (const json::parse_error&)
     {
-        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+        return ParseErrorResult();
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})";
+        return InvalidRequestResult("Request body fields have invalid types");
     }
 }
 
@@ -1469,11 +1582,14 @@ static constexpr unsigned int kUsersListMaxLimit     = 100;
  *
  * @return     JSON list response
  */
-static std::string users_list(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& /*body*/)
+static HandlerResult users_list(const RequestContext& ctx,
+                                const std::string& /*method*/,
+                                const std::string& /*urlPath*/,
+                                const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermUsersRead))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:read permission"}})";
+        return ForbiddenResult("Missing identity:users:read permission");
     }
     unsigned int limit = kUsersListDefaultLimit;
     const size_t limitPos = ctx.queryString.find("limit=");
@@ -1590,7 +1706,7 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
         }
     }
     response["pagination"] = pagination;
-    return response.dump();
+    return HandlerResult::Ok(response.dump());
 }
 
 // ============================================================================
@@ -1612,23 +1728,26 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
 /// Path segment separator, matching the generated plugin's kPathSeparator.
 static constexpr char kUsersPathSeparator = '/';
 
-static std::string users_get(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
+static HandlerResult users_get(const RequestContext& ctx,
+                               const std::string& /*method*/,
+                               const std::string& urlPath,
+                               const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermUsersRead))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:read permission"}})";
+        return ForbiddenResult("Missing identity:users:read permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     std::string value;
     if (!s_storage->Get(keyResult.value(), value))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
     try
     {
@@ -1639,36 +1758,39 @@ static std::string users_get(const RequestContext& ctx, const std::string& /*met
         // missing one — no cross-tenant oracle.
         if (RowTenantId(item) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
         StripPasswordFields(item);
         NormalizeEmbeddedRoles(item);
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+        return InvalidRequestResult("Stored record is malformed");
     }
 }
 
-static std::string users_update(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& body)
+static HandlerResult users_update(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& urlPath,
+                                  const std::string& body)
 {
     if (!HasPermission(ctx, kPermUsersWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
+        return ForbiddenResult("Missing identity:users:write permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     const std::string key = keyResult.value();
     std::string existing;
     if (!s_storage->Get(key, existing))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
 
     try
@@ -1680,7 +1802,7 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
         // indistinguishable from missing ones.
         if (RowTenantId(updated) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
 
         // Allowlist + type validation: exactly the UserUpdate contract
@@ -1692,7 +1814,7 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
         std::string validationError;
         if (!ValidatedUserPatch(patch, allowed, validationError))
         {
-            return InvalidRequestError(validationError);
+            return InvalidRequestResult(validationError);
         }
 
         // role_ids resolve through the roles store; the stored contract
@@ -1702,19 +1824,21 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
             json roles;
             if (!ResolveRoleIds(allowed.at("role_ids"), roles, validationError))
             {
-                return InvalidRequestError(validationError);
+                return InvalidRequestResult(validationError);
             }
             // 23.2-05: the ONE assignment gate before any mutation — a
             // denial leaves the user record and the email index
             // byte-identical. A cross-tenant target keeps the NOT_FOUND
             // envelope the path already answers (checked above; the gate
             // enforces the same rule uniformly).
-            const std::string assignmentDenial = CheckRoleAssignmentAuthority(
-                ctx, RowTenantId(updated), ToStringVector(allowed.at("role_ids")),
-                UnionRolePermissions(roles), std::string(), std::string());
-            if (!assignmentDenial.empty())
+            if (auto assignmentDenial = CheckRoleAssignmentAuthority(ctx,
+                                                                     RowTenantId(updated),
+                                                                     ToStringVector(allowed.at("role_ids")),
+                                                                     UnionRolePermissions(roles),
+                                                                     std::string(),
+                                                                     std::string()))
             {
-                return assignmentDenial;
+                return *assignmentDenial;
             }
             updated["roles"] = roles;
             allowed.erase("role_ids");
@@ -1735,13 +1859,13 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
                 newIndexKey = EmailIndexKey(newEmail);
                 if (!newIndexKey.has_value())
                 {
-                    return R"({"error":{"code":"INVALID_KEY","message":"Failed to build email index key"}})";
+                    return InvalidKeyBuildFailedResult("Failed to build email index key");
                 }
                 emailMoves = true;
                 std::string owner;
                 if (s_storage->Get(newIndexKey.value(), owner) && owner != id)
                 {
-                    return R"({"error":{"code":"CONFLICT","message":"A user with this email already exists"}})";
+                    return ConflictResult("A user with this email already exists");
                 }
                 if (!oldEmail.empty())
                 {
@@ -1764,7 +1888,7 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
         }
         if (!s_storage->WriteBatch(batchPuts, indexDeletes))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+            return StorageErrorResult("Failed to update entity");
         }
 
         // Wire copy only — the stored record keeps its password material.
@@ -1773,15 +1897,15 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
         json wire = updated;
         StripPasswordFields(wire);
         NormalizeEmbeddedRoles(wire);
-        return wire.dump();
+        return HandlerResult::Ok(wire.dump());
     }
     catch (const json::parse_error&)
     {
-        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+        return ParseErrorResult();
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})";
+        return InvalidRequestResult("Request body fields have invalid types");
     }
 }
 
@@ -1796,30 +1920,33 @@ static std::string users_update(const RequestContext& ctx, const std::string& /*
 // record.
 // ============================================================================
 
-static std::string users_delete(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
+static HandlerResult users_delete(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& urlPath,
+                                  const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermUsersWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:write permission"}})";
+        return ForbiddenResult("Missing identity:users:write permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     std::string existing;
     if (!s_storage->Get(keyResult.value(), existing))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
     try
     {
         json stored = json::parse(existing);
         if (RowTenantId(stored) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
         std::vector<std::string> deletes{keyResult.value()};
         const std::string email = stored.value("email", std::string());
@@ -1836,13 +1963,13 @@ static std::string users_delete(const RequestContext& ctx, const std::string& /*
         // account removal, through the ONE session-mutation mechanism.
         if (s_sessionStore->RevokeWithUser(id, {}, deletes) != SessionMutationResult::Success)
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return StorageErrorResult("Failed to delete entity");
         }
-        return R"({"status":true})";
+        return HandlerResult::Ok(R"({"status":true})");
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+        return InvalidRequestResult("Stored record is malformed");
     }
 }
 
@@ -1855,11 +1982,14 @@ static std::string users_delete(const RequestContext& ctx, const std::string& /*
 // the user-form dropdown until restart.
 // ============================================================================
 
-static std::string roles_list(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& /*body*/)
+static HandlerResult roles_list(const RequestContext& ctx,
+                                const std::string& /*method*/,
+                                const std::string& /*urlPath*/,
+                                const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermRolesRead))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:read permission"}})";
+        return ForbiddenResult("Missing identity:roles:read permission");
     }
     auto scanResult = s_storage->Scan(KeyBuilder::MakePrefix("identity", "roles"));
     json result = json::array();
@@ -1881,38 +2011,41 @@ static std::string roles_list(const RequestContext& ctx, const std::string& /*me
     }
     json response;
     response["data"] = result;
-    return response.dump();
+    return HandlerResult::Ok(response.dump());
 }
 
-static std::string roles_get(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
+static HandlerResult roles_get(const RequestContext& ctx,
+                               const std::string& /*method*/,
+                               const std::string& urlPath,
+                               const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermRolesRead))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:read permission"}})";
+        return ForbiddenResult("Missing identity:roles:read permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     auto keyResult = KeyBuilder::Build("identity", "roles", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     std::string value;
     if (!s_storage->Get(keyResult.value(), value))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
     try
     {
         json item = json::parse(value);
         if (RowTenantId(item) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+        return InvalidRequestResult("Stored record is malformed");
     }
 }
 
@@ -1954,11 +2087,14 @@ static bool ValidatedRolePatch(const json& patch, json& allowed_out, std::string
     return true;
 }
 
-static std::string roles_create(const RequestContext& ctx, const std::string& /*method*/, const std::string& /*urlPath*/, const std::string& body)
+static HandlerResult roles_create(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& /*urlPath*/,
+                                  const std::string& body)
 {
     if (!HasPermission(ctx, kPermRolesWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
+        return ForbiddenResult("Missing identity:roles:write permission");
     }
     try
     {
@@ -1967,9 +2103,7 @@ static std::string roles_create(const RequestContext& ctx, const std::string& /*
         std::string validationError;
         if (!ValidatedRolePatch(patch, allowed, validationError) || !allowed.contains("name"))
         {
-            return std::string(R"({"error":{"code":"INVALID_REQUEST","message":")")
-                + (allowed.contains("name") ? validationError : "name is required")
-                + R"("}})";
+            return InvalidRequestResult(allowed.contains("name") ? validationError : "name is required");
         }
         const std::string id = GenerateUserUuid();
         json role = std::move(allowed);
@@ -1983,42 +2117,46 @@ static std::string roles_create(const RequestContext& ctx, const std::string& /*
         // the new role IS the POST-PATCH effective role (A-03: the
         // ceiling over its full permission set, the scope/organization
         // rules over its own fields). Runs before the row is written.
-        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
-            ctx, ctx.tenantId, std::vector<std::string>(),
-            ToStringVector(role.value("permissions", json::array())),
-            role.value("scope", std::string()),
-            role.value("organization_id", std::string()));
-        if (!assignmentDenial.empty())
+        if (auto assignmentDenial =
+                CheckRoleAssignmentAuthority(ctx,
+                                             ctx.tenantId,
+                                             std::vector<std::string>(),
+                                             ToStringVector(role.value("permissions", json::array())),
+                                             role.value("scope", std::string()),
+                                             role.value("organization_id", std::string())))
         {
-            return assignmentDenial;
+            return *assignmentDenial;
         }
 
         auto keyResult = KeyBuilder::Build("identity", "roles", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+            return InvalidKeyBuildFailedResult("Failed to build storage key");
         }
         if (!s_storage->Put(keyResult.value(), role.dump()))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+            return StorageErrorResult("Failed to store entity");
         }
-        return role.dump();
+        return HandlerResult::Ok(role.dump());
     }
     catch (const json::parse_error&)
     {
-        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+        return ParseErrorResult();
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})";
+        return InvalidRequestResult("Request body fields have invalid types");
     }
 }
 
-static std::string roles_update(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& body)
+static HandlerResult roles_update(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& urlPath,
+                                  const std::string& body)
 {
     if (!HasPermission(ctx, kPermRolesWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
+        return ForbiddenResult("Missing identity:roles:write permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // A-03: the canonical admin role is infrastructural — modifiable by no
@@ -2026,31 +2164,31 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
     // hyphenated spelling of the canonical id cannot reach the same row.
     if (IsCanonicalAdminRoleId(id))
     {
-        return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be modified"}})";
+        return ConflictResult("The canonical admin role cannot be modified");
     }
     auto keyResult = KeyBuilder::Build("identity", "roles", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     std::string existing;
     if (!s_storage->Get(keyResult.value(), existing))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
     try
     {
         json updated = json::parse(existing);
         if (RowTenantId(updated) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
         json patch = json::parse(body);
         json allowed;
         std::string validationError;
         if (!ValidatedRolePatch(patch, allowed, validationError))
         {
-            return InvalidRequestError(validationError);
+            return InvalidRequestResult(validationError);
         }
         updated.update(allowed);
         updated["updated_at"] = GetCurrentTimestamp();
@@ -2058,36 +2196,40 @@ static std::string roles_update(const RequestContext& ctx, const std::string& /*
         // role (merged stored + patch) — a scope-only change with no
         // permission delta is still an expansion and is evaluated. Runs
         // before the row is written, so a denial leaves it byte-identical.
-        const std::string assignmentDenial = CheckRoleAssignmentAuthority(
-            ctx, RowTenantId(updated), std::vector<std::string>(),
-            ToStringVector(updated.value("permissions", json::array())),
-            updated.value("scope", std::string()),
-            updated.value("organization_id", std::string()));
-        if (!assignmentDenial.empty())
+        if (auto assignmentDenial =
+                CheckRoleAssignmentAuthority(ctx,
+                                             RowTenantId(updated),
+                                             std::vector<std::string>(),
+                                             ToStringVector(updated.value("permissions", json::array())),
+                                             updated.value("scope", std::string()),
+                                             updated.value("organization_id", std::string())))
         {
-            return assignmentDenial;
+            return *assignmentDenial;
         }
         if (!s_storage->Put(keyResult.value(), updated.dump()))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+            return StorageErrorResult("Failed to update entity");
         }
-        return updated.dump();
+        return HandlerResult::Ok(updated.dump());
     }
     catch (const json::parse_error&)
     {
-        return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+        return ParseErrorResult();
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Request body fields have invalid types"}})";
+        return InvalidRequestResult("Request body fields have invalid types");
     }
 }
 
-static std::string roles_delete(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
+static HandlerResult roles_delete(const RequestContext& ctx,
+                                  const std::string& /*method*/,
+                                  const std::string& urlPath,
+                                  const std::string& /*body*/)
 {
     if (!HasPermission(ctx, kPermRolesWrite))
     {
-        return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:write permission"}})";
+        return ForbiddenResult("Missing identity:roles:write permission");
     }
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // The canonical admin role is infrastructural — the seeded admin
@@ -2098,35 +2240,35 @@ static std::string roles_delete(const RequestContext& ctx, const std::string& /*
     // protection).
     if (IsCanonicalAdminRoleId(id))
     {
-        return R"({"error":{"code":"CONFLICT","message":"The canonical admin role cannot be deleted"}})";
+        return ConflictResult("The canonical admin role cannot be deleted");
     }
     auto keyResult = KeyBuilder::Build("identity", "roles", id);
     if (!keyResult.has_value())
     {
-        return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+        return InvalidKeyEntityIdResult();
     }
     std::string existing;
     if (!s_storage->Get(keyResult.value(), existing))
     {
-        return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        return NotFoundResult("Entity not found");
     }
     try
     {
         json stored = json::parse(existing);
         if (RowTenantId(stored) != ctx.tenantId)
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+            return NotFoundResult("Entity not found");
         }
     }
     catch (const json::exception&)
     {
-        return R"({"error":{"code":"INVALID_REQUEST","message":"Stored record is malformed"}})";
+        return InvalidRequestResult("Stored record is malformed");
     }
     if (!s_storage->Delete(keyResult.value()))
     {
-        return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+        return StorageErrorResult("Failed to delete entity");
     }
-    return R"({"status":true})";
+    return HandlerResult::Ok(R"({"status":true})");
 }
 
 // ============================================================================
@@ -2496,18 +2638,30 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         SeedDevelopmentFixtures();
     }
 
-    pm->RegisterHandler("POST", "/api/v1/auth/login",    "auth_login",         auth_login,         "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("POST", "/api/v1/auth/logout",   "auth_logout",        auth_logout,        "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("GET",  "/api/v1/auth/me",       "auth_getCurrentUser",auth_getCurrentUser,"Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("POST", "/api/v1/auth/refresh",  "auth_refreshToken",  auth_refreshToken,  "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("POST", "/api/v1/users",         "users_create",       users_create,       "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("GET",  "/api/v1/users",         "users_list",         users_list,         "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("GET",  "/api/v1/users/{userId}", "users_get",        users_get,          "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("PATCH", "/api/v1/users/{userId}", "users_update",    users_update,       "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("DELETE", "/api/v1/users/{userId}", "users_delete",   users_delete,       "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("GET",  "/api/v1/roles",         "roles_list",         roles_list,         "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("POST", "/api/v1/roles",         "roles_create",       roles_create,       "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("GET",  "/api/v1/roles/{roleId}", "roles_get",        roles_get,          "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("PATCH", "/api/v1/roles/{roleId}", "roles_update",    roles_update,       "Identity", kOverrideHandlerPriority);
-    pm->RegisterHandler("DELETE", "/api/v1/roles/{roleId}", "roles_delete",   roles_delete,       "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "POST", "/api/v1/auth/login", "auth_login", auth_login, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "POST", "/api/v1/auth/logout", "auth_logout", auth_logout, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "GET", "/api/v1/auth/me", "auth_getCurrentUser", auth_getCurrentUser, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "POST", "/api/v1/auth/refresh", "auth_refreshToken", auth_refreshToken, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "POST", "/api/v1/users", "users_create", users_create, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler("GET", "/api/v1/users", "users_list", users_list, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "GET", "/api/v1/users/{userId}", "users_get", users_get, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "PATCH", "/api/v1/users/{userId}", "users_update", users_update, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "DELETE", "/api/v1/users/{userId}", "users_delete", users_delete, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler("GET", "/api/v1/roles", "roles_list", roles_list, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "POST", "/api/v1/roles", "roles_create", roles_create, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "GET", "/api/v1/roles/{roleId}", "roles_get", roles_get, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "PATCH", "/api/v1/roles/{roleId}", "roles_update", roles_update, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "DELETE", "/api/v1/roles/{roleId}", "roles_delete", roles_delete, "Identity", kOverrideHandlerPriority);
 }

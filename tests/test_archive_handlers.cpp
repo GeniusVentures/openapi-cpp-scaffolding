@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <string>
 
+#include <boost/beast/http/status.hpp>
+
+#include "base/http_status_for_result.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "storage/RocksDBEngine.hpp"
@@ -352,4 +355,68 @@ TEST_F(ArchiveHandlerTest, ConfigPersistence_SurvivesRestart)
         << "Expected auto-start after restart, got: " << statusResult;
 
     newPm.ShutdownAll();
+}
+
+// ============================================================================
+// Typed status mapping (D-06)
+// /api/v1/admin/* has no declaring OpenAPI spec, so the admin routes keep
+// their observable statuses: only FORBIDDEN maps to PermissionDenied (403);
+// every other envelope rides the success channel (200).
+// ============================================================================
+
+TEST_F(ArchiveHandlerTest, TypedStatus_ForbiddenMapsToPermissionDenied403)
+{
+    RequestContext anon;
+    anon.permissions.clear();
+
+    const HandlerResult result = m_pm.RouteTyped(anon, "GET", "/api/v1/admin/archive/status", "");
+
+    EXPECT_EQ(result.GetCategory(), ResultCategory::PermissionDenied);
+    EXPECT_EQ(genius::os::HttpStatusForResult(result), boost::beast::http::status::forbidden);
+    EXPECT_NE(result.GetBody().find("FORBIDDEN"), std::string::npos);
+}
+
+TEST_F(ArchiveHandlerTest, TypedStatus_NonForbiddenAdminEnvelopesStay200)
+{
+    const std::string missingFields = R"({
+        "endpoint": "https://s3.amazonaws.com",
+        "bucket": "test-bucket",
+        "access_key": "AKIAIOSFODNN7EXAMPLE"
+    })";
+    const std::string invalidConfig = R"({
+        "endpoint": "",
+        "bucket": "test-bucket",
+        "access_key": "AKIAIOSFODNN7EXAMPLE",
+        "secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    })";
+    const std::string unreachable = R"({
+        "endpoint": "https://localhost:1",
+        "bucket": "test-bucket",
+        "access_key": "AKIAIOSFODNN7EXAMPLE",
+        "secret_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    })";
+
+    struct Case
+    {
+        const char* method;
+        const char* path;
+        std::string body;
+        const char* code;
+    };
+    const Case cases[] = {
+        {"POST", "/api/v1/admin/archive/configure", missingFields, "INVALID_REQUEST"},
+        {"POST", "/api/v1/admin/archive/configure", "not-json", "PARSE_ERROR"},
+        {"POST", "/api/v1/admin/archive/configure", invalidConfig, "INVALID_CONFIG"},
+        {"POST", "/api/v1/admin/archive/pause", "", "NOT_CONFIGURED"},
+        {"POST", "/api/v1/admin/archive/test", unreachable, "CONNECTION_FAILED"},
+    };
+
+    for (const Case& c : cases)
+    {
+        const HandlerResult result = m_pm.RouteTyped(m_ctx, c.method, c.path, c.body);
+        EXPECT_EQ(result.GetCategory(), ResultCategory::Success) << c.code;
+        EXPECT_EQ(genius::os::HttpStatusForResult(result), boost::beast::http::status::ok) << c.code;
+        EXPECT_NE(result.GetBody().find(c.code), std::string::npos)
+            << "expected " << c.code << " in: " << result.GetBody();
+    }
 }

@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for receiveWebhook — create a new webhooks entity
 ///
-    virtual std::string receiveWebhook(
+    virtual HandlerResult receiveWebhook(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -96,25 +96,28 @@ protected:
             auto keyResult = KeyBuilder::Build("webhooks", "webhooks", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("POST", "/api/v1/webhooks", "receiveWebhook",
+        pm->RegisterTypedHandler("POST", "/api/v1/webhooks", "receiveWebhook",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return receiveWebhook(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

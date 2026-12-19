@@ -111,13 +111,13 @@ def generate_handler_method(operation_id: str, method: str, path: str,
 # Handler method signature templates. Non-static, virtual, full parameter names.
 # Create handlers use `ctx` to stamp tenant_id / organization_id from the JWT;
 # all others mark ctx as unused.
-_HANDLER_SIGNATURE = '''    virtual std::string {op}(
+_HANDLER_SIGNATURE = '''    virtual HandlerResult {op}(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)'''
 
-_HANDLER_SIGNATURE_CREATE = '''    virtual std::string {op}(
+_HANDLER_SIGNATURE_CREATE = '''    virtual HandlerResult {op}(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -154,19 +154,22 @@ def _generate_create_handler(operation_id: str, domain: str, entity: str) -> str
             auto keyResult = KeyBuilder::Build("{domain}", "{entity}", id);
             if (!keyResult.has_value())
             {{
-                return R"({{"error":{{"code":"INVALID_KEY","message":"Failed to build storage key"}}}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({{"error":{{"code":"INVALID_KEY","message":"Failed to build storage key"}}}})");
             }}
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {{
-                return R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to store entity"}}}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to store entity"}}}})");
             }}
-            return requestData.dump();
+            return HandlerResult::Ok(requestData.dump());
         }}
         catch (const json::parse_error&)
         {{
-            return R"({{"error":{{"code":"PARSE_ERROR","message":"Invalid JSON body"}}}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({{"error":{{"code":"PARSE_ERROR","message":"Invalid JSON body"}}}})");
         }}
     }}'''
 
@@ -203,7 +206,7 @@ def _generate_list_handler(operation_id: str, domain: str, entity: str) -> str:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }}'''
 
 
@@ -219,19 +222,21 @@ def _generate_get_handler(operation_id: str, domain: str, entity: str) -> str:
         auto keyResult = KeyBuilder::Build("{domain}", "{entity}", id);
         if (!keyResult.has_value())
         {{
-            return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})");
         }}
         std::string key = keyResult.value();
 
         std::string value;
         if (!m_storage->Get(key, value))
         {{
-            return R"({{"error":{{"code":"NOT_FOUND","message":"Entity not found"}}}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({{"error":{{"code":"NOT_FOUND","message":"Entity not found"}}}})");
         }}
         json item = json::parse(value);
         if (!item.contains("tenant_id")) {{ item["tenant_id"] = "default"; }}
         if (!item.contains("organization_id")) {{ item["organization_id"] = "default"; }}
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }}'''
 
 
@@ -247,14 +252,16 @@ def _generate_update_handler(operation_id: str, domain: str, entity: str) -> str
         auto keyResult = KeyBuilder::Build("{domain}", "{entity}", id);
         if (!keyResult.has_value())
         {{
-            return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})");
         }}
         std::string key = keyResult.value();
 
         std::string existing;
         if (!m_storage->Get(key, existing))
         {{
-            return R"({{"error":{{"code":"NOT_FOUND","message":"Entity not found"}}}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({{"error":{{"code":"NOT_FOUND","message":"Entity not found"}}}})");
         }}
 
         try
@@ -265,13 +272,15 @@ def _generate_update_handler(operation_id: str, domain: str, entity: str) -> str
 
             if (!m_storage->Put(key, updated.dump()))
             {{
-                return R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to update entity"}}}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to update entity"}}}})");
             }}
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }}
         catch (const json::parse_error&)
         {{
-            return R"({{"error":{{"code":"PARSE_ERROR","message":"Invalid JSON body"}}}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({{"error":{{"code":"PARSE_ERROR","message":"Invalid JSON body"}}}})");
         }}
     }}'''
 
@@ -288,15 +297,17 @@ def _generate_delete_handler(operation_id: str, domain: str, entity: str) -> str
         auto keyResult = KeyBuilder::Build("{domain}", "{entity}", id);
         if (!keyResult.has_value())
         {{
-            return R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({{"error":{{"code":"INVALID_KEY","message":"Invalid entity ID"}}}})");
         }}
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {{
-            return R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to delete entity"}}}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({{"error":{{"code":"STORAGE_ERROR","message":"Failed to delete entity"}}}})");
         }}
-        return R"({{"deleted":true}})";
+        return HandlerResult::Ok(R"({{"deleted":true}})");
     }}'''
 
 
@@ -307,14 +318,15 @@ def _generate_fallback_handler(operation_id: str) -> str:
 ///
 {decl}
     {{
-        return R"({{"error":{{"code":"INVALID_PATH","message":"Operation not supported"}}}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({{"error":{{"code":"INVALID_PATH","message":"Operation not supported"}}}})");
     }}'''
 
 
 def _generate_register_stub_handlers(operations):
     """Emit the protected virtual RegisterStubHandlers(PluginManager*) body.
 
-    One lambda-wrapped pm->RegisterHandler(...) call per handler, in sorted
+    One lambda-wrapped pm->RegisterTypedHandler(...) call per handler, in sorted
     operation order. Uses kStubHandlerPriority (direct constexpr from
     PluginManager.hpp — no macro).
     """
@@ -324,7 +336,7 @@ def _generate_register_stub_handlers(operations):
     for op in operations:
         op_id = op['operationId']
         lines.append(
-            f'        pm->RegisterHandler("{op["method"]}", "{op["path"]}", '
+            f'        pm->RegisterTypedHandler("{op["method"]}", "{op["path"]}", '
             f'"{op_id}",')
         lines.append(
             f'            [this](const RequestContext& ctx, const std::string& m, '
