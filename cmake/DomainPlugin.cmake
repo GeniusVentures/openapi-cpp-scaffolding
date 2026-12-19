@@ -9,19 +9,27 @@
 # generate_plugin.py during the backend_apis ExternalProject step.
 
 macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
-    if(${ARGC} EQUAL 1)
-        set(_SUBDIR "")
-    else()
-        set(_SUBDIR "${PLUGIN_SUBDIR}/")
+    # Standalone redirects the generated tree into the binary tree and
+    # publishes ${PREFIX}_GENERATED_DIR; parent mode leaves it unset and
+    # falls back to the tracked in-tree generated directory.
+    set(_GEN_DIR "${${PREFIX}_GENERATED_DIR}")
+    if(NOT _GEN_DIR)
+        set(_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated")
     endif()
 
-    set(PLUGIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/${_SUBDIR}${PREFIX}_plugin.cpp")
+    if(${ARGC} EQUAL 1)
+        set(_SUBDIR "")
+        set(PLUGIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/${PREFIX}_plugin.cpp")
+    else()
+        set(_SUBDIR "${PLUGIN_SUBDIR}/")
+        set(PLUGIN_CPP "${_GEN_DIR}/${PREFIX}_plugin.cpp")
+    endif()
 
     # Mark as generated — overwritten by generate_plugin.py during build
     set_source_files_properties(${PLUGIN_CPP} PROPERTIES GENERATED TRUE)
 
     # Model sources from OpenAPI-generated code (cpp-pistache-server template)
-    file(GLOB MODEL_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/generated/model/*.cpp")
+    file(GLOB MODEL_SOURCES CONFIGURE_DEPENDS "${_GEN_DIR}/model/*.cpp")
 
     option(USE_DERIVED_CLASS "Provide a hand-written derived plugin class with its own EXPORT_PLUGIN" OFF)
 
@@ -37,8 +45,8 @@ macro(build_domain_plugin PREFIX PLUGIN_SUBDIR)
 
     target_include_directories(${PREFIX}_api PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/generated"
-        "${CMAKE_CURRENT_SOURCE_DIR}/generated/model"
+        "${_GEN_DIR}"
+        "${_GEN_DIR}/model"
         "${_THIRDPARTY_DIR}/json/single_include"
     )
 

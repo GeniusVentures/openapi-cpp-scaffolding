@@ -240,17 +240,25 @@ add_test(NAME test_tunnel_setup COMMAND test_tunnel_setup)
 
 
 # Generated model null-guard regressions (tracked trees — see
-# test_generated_models.cpp header). Compiles the tracked model TUs
-# directly, whole trees per domain so model cross-references resolve.
-# Shared schemas (Helpers/ErrorResponse/...) generate identical TUs in every
-# tree — link one copy by skipping any locations file whose name already
-# appears in the commerce set (same rule as the parent twins).
+# test_generated_models.cpp header; standalone resolves identity through the
+# build-tree ${identity_GENERATED_DIR} published by src/CMakeLists.txt).
+# Compiles the model TUs directly, whole trees per domain so model
+# cross-references resolve. Shared schemas (Helpers/ErrorResponse/...)
+# generate identical TUs in every tree — link one copy by skipping any
+# locations file whose name already appears in the commerce set (same rule
+# as the parent twins).
+foreach(_domain IN ITEMS commerce locations identity)
+    set(_${_domain}_GEN_DIR "${${_domain}_GENERATED_DIR}")
+    if(NOT _${_domain}_GEN_DIR)
+        set(_${_domain}_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src/${_domain}/generated")
+    endif()
+endforeach()
 file(GLOB _GENERATED_COMMERCE_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/commerce/generated/model/*.cpp")
+    "${_commerce_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_LOCATIONS_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/locations/generated/model/*.cpp")
+    "${_locations_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_IDENTITY_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/generated/model/*.cpp")
+    "${_identity_GEN_DIR}/model/*.cpp")
 set(_COMMERCE_MODEL_FILE_NAMES "")
 foreach(_src ${_GENERATED_COMMERCE_MODEL_SRCS})
     get_filename_component(_name "${_src}" NAME)
@@ -275,8 +283,16 @@ add_unittest(test_generated_models
     ${_GENERATED_IDENTITY_MODEL_SRCS}
 )
 target_include_directories(test_generated_models PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/commerce/generated/model"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/locations/generated/model"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/generated/model"
+    "${_commerce_GEN_DIR}/model"
+    "${_locations_GEN_DIR}/model"
+    "${_identity_GEN_DIR}/model"
 )
 target_link_libraries(test_generated_models PRIVATE nlohmann_json::nlohmann_json)
+# Belt-and-braces race guard: the standalone build-tree identity models are
+# also rewritten by the build-time identity_api_ep steps (configure-time
+# pre-generation already satisfies them by stamp, so the EP is a no-op on a
+# fresh tree). Ordering the EP before this target's compilation prevents a
+# parallel `all` build from racing the model glob's source files.
+if(TARGET identity_api_ep)
+    add_dependencies(test_generated_models identity_api_ep)
+endif()
