@@ -172,10 +172,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
@@ -203,10 +209,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -354,10 +366,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
@@ -385,10 +403,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -471,10 +495,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -622,10 +652,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
@@ -813,10 +849,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
@@ -844,10 +886,16 @@ protected:
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
             return HandlerResult::Failure(ResultCategory::NotFound,
                 R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try

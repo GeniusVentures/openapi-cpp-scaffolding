@@ -61,6 +61,23 @@ target_include_directories(test_handler_result PRIVATE
 )
 add_test(NAME test_handler_result COMMAND test_handler_result)
 
+# Generated stub GET/UPDATE read triage (TryGet absence vs read failure)
+add_executable(test_generated_plugin_storage_triage
+    test_generated_plugin_storage_triage.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_generated_plugin_storage_triage PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_generated_plugin_storage_triage PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_generated_plugin_storage_triage COMMAND test_generated_plugin_storage_triage)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp
