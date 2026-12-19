@@ -1,20 +1,24 @@
-# Capture the consuming project's policy baseline before raising our own floor.
-if(DEFINED CMAKE_MINIMUM_REQUIRED_VERSION)
-    set(_SCAFFOLD_CONSUMER_POLICY_VERSION "${CMAKE_MINIMUM_REQUIRED_VERSION}")
-endif()
+# Snapshot the consuming project's policy baseline before raising our own
+# floor. Do not rely on CMAKE_MINIMUM_REQUIRED_VERSION: a platform toolchain
+# (e.g. build/apple.toolchain.cmake) calls cmake_minimum_required(3.10.0)
+# during the parent's project() and overwrites that variable, which would
+# restore the wrong baseline.
+cmake_policy(PUSH)
 
 cmake_minimum_required(VERSION 3.24)
 project(openapi-cpp-scaffolding LANGUAGES C CXX)
 
-if(NOT PROJECT_IS_TOP_LEVEL AND _SCAFFOLD_CONSUMER_POLICY_VERSION)
+cmake_policy(POP)
+if(PROJECT_IS_TOP_LEVEL)
+    # Standalone: keep our own 3.24 policy floor.
+    cmake_policy(VERSION 3.24)
+else()
     # Parent-integrated build: keep the consuming project's policy baseline
-    # (build/<Platform>/CMakeLists.txt pins 3.22) and its CMP0167 OLD pin.
-    cmake_policy(VERSION "${_SCAFFOLD_CONSUMER_POLICY_VERSION}")
+    # (restored by POP) and its CMP0167 OLD pin.
     if(POLICY CMP0167)
         cmake_policy(SET CMP0167 OLD)
     endif()
 endif()
-unset(_SCAFFOLD_CONSUMER_POLICY_VERSION)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
