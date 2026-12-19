@@ -196,6 +196,22 @@ function(_scaffold_require_hint_dir package hint_path)
     endif()
 endfunction()
 
+# Post-condition after each find_package: the package must have resolved
+# INSIDE the prebuilt thirdparty tree. A CONFIG search can accept an existing
+# hint directory whose package config is missing by wandering to
+# CMAKE_PREFIX_PATH or a system prefix — that would mix dependencies from
+# different builds (never use system-installed libraries), so refuse it.
+function(_scaffold_require_thirdparty_result package result_path)
+    string(FIND "${result_path}" "${_THIRDPARTY_BUILD_DIR}/" _scaffold_result_index)
+    if(NOT _scaffold_result_index EQUAL 0)
+        message(FATAL_ERROR
+            "Standalone ${package} resolved to '${result_path}', outside the prebuilt "
+            "thirdparty tree '${_THIRDPARTY_BUILD_DIR}'. Refusing a mixed-dependency build: "
+            "supply -DTHIRDPARTY_DIR=<path> (and -DTHIRDPARTY_BUILD_DIR=<path>) pointing "
+            "at the GeniusVentures prebuilt tree.")
+    endif()
+endfunction()
+
 # GTest (only when tests are enabled; production-only thirdparty trees may omit it)
 if(BUILD_TESTING)
     set(GTest_DIR "${_THIRDPARTY_BUILD_DIR}/GTest/lib/cmake/GTest")
@@ -203,6 +219,7 @@ if(BUILD_TESTING)
     _scaffold_require_hint_dir(GTest "${GTest_DIR}")
     _scaffold_require_hint_dir(GTest "${GTest_INCLUDE_DIR}")
     find_package(GTest CONFIG REQUIRED)
+    _scaffold_require_thirdparty_result(GTest "${GTest_DIR}")
     include_directories(${GTest_INCLUDE_DIR})
 endif()
 
@@ -217,6 +234,7 @@ _scaffold_require_hint_dir(OpenSSL "${OpenSSL_DIR}")
 _scaffold_require_hint_dir(OpenSSL "${OPENSSL_ROOT_DIR}")
 _scaffold_require_hint_dir(OpenSSL "${OPENSSL_INCLUDE_DIR}")
 find_package(OpenSSL REQUIRED CONFIG)
+_scaffold_require_thirdparty_result(OpenSSL "${OpenSSL_DIR}")
 
 # Boost 1.85
 set(BOOST_MAJOR_VERSION "1" CACHE STRING "Boost Major Version")
@@ -258,12 +276,18 @@ endif()
 _scaffold_require_hint_dir(Boost "${Boost_DIR}")
 foreach(_boost_hint
     atomic chrono container date_time filesystem headers json log log_setup
-    program_options random regex system thread context coroutine unit_test_framework)
+    program_options random regex system thread context coroutine)
     _scaffold_require_hint_dir("Boost.${_boost_hint}" "${boost_${_boost_hint}_DIR}")
 endforeach()
+# Boost.Test feeds only the test targets; a production-only thirdparty tree
+# may omit it, so require its hint only when tests are enabled.
+if(BUILD_TESTING)
+    _scaffold_require_hint_dir("Boost.unit_test_framework" "${boost_unit_test_framework_DIR}")
+endif()
 find_package(Boost REQUIRED COMPONENTS
     date_time filesystem random regex system thread log log_setup
     program_options json context coroutine)
+_scaffold_require_thirdparty_result(Boost "${Boost_INCLUDE_DIR}")
 include_directories(${Boost_INCLUDE_DIRS})
 
 # zlib
@@ -272,29 +296,35 @@ set(ZLIB_DIR "${_THIRDPARTY_BUILD_DIR}/zlib/lib/cmake/zlib")
 _scaffold_require_hint_dir(ZLIB "${ZLIB_DIR}")
 _scaffold_require_hint_dir(ZLIB "${ZLIB_ROOT}")
 find_package(ZLIB CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(ZLIB "${ZLIB_DIR}")
 
 # fmt, then spdlog (spdlog's find_dependency(fmt) resolves the located target)
 set(fmt_DIR "${_THIRDPARTY_BUILD_DIR}/fmt/lib/cmake/fmt")
 _scaffold_require_hint_dir(fmt "${fmt_DIR}")
 find_package(fmt CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(fmt "${fmt_DIR}")
 set(spdlog_DIR "${_THIRDPARTY_BUILD_DIR}/spdlog/lib/cmake/spdlog")
 _scaffold_require_hint_dir(spdlog "${spdlog_DIR}")
 find_package(spdlog CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(spdlog "${spdlog_DIR}")
 
 # snappy
 set(Snappy_DIR "${_THIRDPARTY_BUILD_DIR}/snappy/lib/cmake/Snappy")
 _scaffold_require_hint_dir(Snappy "${Snappy_DIR}")
 find_package(Snappy CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(Snappy "${Snappy_DIR}")
 
 # rocksdb
 set(RocksDB_DIR "${_THIRDPARTY_BUILD_DIR}/rocksdb/lib/cmake/rocksdb")
 _scaffold_require_hint_dir(RocksDB "${RocksDB_DIR}")
 find_package(RocksDB CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(RocksDB "${RocksDB_DIR}")
 
 # nlohmann_json
 set(nlohmann_json_DIR "${_THIRDPARTY_BUILD_DIR}/json/share/cmake/nlohmann_json")
 _scaffold_require_hint_dir(nlohmann_json "${nlohmann_json_DIR}")
 find_package(nlohmann_json CONFIG REQUIRED)
+_scaffold_require_thirdparty_result(nlohmann_json "${nlohmann_json_DIR}")
 
 # Pre-seed OPENAPI_GENERATOR_CLI before src/CMakeLists.txt runs its own
 # find_program: on Windows npm installs both an extensionless sh shim and a
@@ -319,6 +349,22 @@ set(BACKEND_GENERATED_ROOT "${CMAKE_BINARY_DIR}/generated" CACHE PATH
 # it lies inside the build tree (the default <bindir>/generated does when the
 # build directory is under the source root). Resolved real paths handle
 # symlinked/relative lexical forms.
+#
+# CMake < 3.28 file(REAL_PATH) collapses '..' BEFORE resolving symlinks
+# (CMP0152 fixes this only on 3.28+): '<link>/..' through a symlink aimed at
+# tracked source could evade the containment check below. Reject '..' path
+# segments outright — the override documents an absolute generation root.
+string(REPLACE "\\" "/" _scaffold_bgr_normalized "${BACKEND_GENERATED_ROOT}")
+string(REPLACE "/" ";" _scaffold_bgr_segments "${_scaffold_bgr_normalized}")
+foreach(_scaffold_segment IN LISTS _scaffold_bgr_segments)
+    if("${_scaffold_segment}" STREQUAL "..")
+        message(FATAL_ERROR
+            "BACKEND_GENERATED_ROOT '${BACKEND_GENERATED_ROOT}' contains '..' path "
+            "segments. CMake < 3.28 resolves symlinks after collapsing them, which can "
+            "evade the tracked-source containment check. Supply an absolute path with "
+            "no '..' segments (inside the build tree).")
+    endif()
+endforeach()
 if(POLICY CMP0152)
     cmake_policy(SET CMP0152 NEW)
 endif()
