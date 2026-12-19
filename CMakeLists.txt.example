@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.24)
 
 project(my_project VERSION 0.1.0
         DESCRIPTION "My Project"
@@ -12,7 +12,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Backend Scaffold Submodule
 # ============================================================================
 # Copy or symlink the openapi-cpp-scaffolding repo into backend/scaffold/,
-# then add it as a subdirectory. The scaffold provides:
+# then add it as a subdirectory. The scaffold root is dual-mode
+# (PROJECT_IS_TOP_LEVEL): this template shows parent add_subdirectory()
+# integration, where the parent controls dependencies, compiler settings,
+# tests and api-specs/. Standalone builds use the scaffold's own root entry
+# (see backend/scaffold/README.md). The scaffold provides:
 #   - Domain plugin framework (PluginManager, CServiceLocator)
 #   - Storage engine (RocksDB via IStorageEngine)
 #   - OpenAPI code generation (ExternalProject for each domain spec)
