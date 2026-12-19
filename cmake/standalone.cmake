@@ -315,24 +315,35 @@ set(BACKEND_GENERATED_ROOT "${CMAKE_BINARY_DIR}/generated" CACHE PATH
     "Standalone build-tree root for generated domain code")
 
 # Standalone code generation must never write into tracked sources: reject
-# any resolved BACKEND_GENERATED_ROOT inside the scaffold source tree.
-# Resolved real paths handle symlinked/relative lexical forms.
+# any resolved BACKEND_GENERATED_ROOT inside the scaffold source tree unless
+# it lies inside the build tree (the default <bindir>/generated does when the
+# build directory is under the source root). Resolved real paths handle
+# symlinked/relative lexical forms.
 if(POLICY CMP0152)
     cmake_policy(SET CMP0152 NEW)
 endif()
 file(REAL_PATH "${BACKEND_GENERATED_ROOT}" _SCAFFOLD_GENERATED_ROOT_REAL
      BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+file(REAL_PATH "${CMAKE_BINARY_DIR}" _SCAFFOLD_BINARY_DIR_REAL)
+set(_scaffold_binary_dir_prefix "${_SCAFFOLD_BINARY_DIR_REAL}/")
+string(FIND "${_SCAFFOLD_GENERATED_ROOT_REAL}" "${_scaffold_binary_dir_prefix}" _scaffold_in_binary_index)
+set(_scaffold_generated_in_binary FALSE)
+if("${_SCAFFOLD_GENERATED_ROOT_REAL}" STREQUAL "${_SCAFFOLD_BINARY_DIR_REAL}"
+   OR _scaffold_in_binary_index EQUAL 0)
+    set(_scaffold_generated_in_binary TRUE)
+endif()
 foreach(_scaffold_source_root IN ITEMS "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
     file(REAL_PATH "${_scaffold_source_root}" _scaffold_source_root_real)
     set(_scaffold_source_prefix "${_scaffold_source_root_real}/")
     string(FIND "${_SCAFFOLD_GENERATED_ROOT_REAL}" "${_scaffold_source_prefix}" _scaffold_inside_index)
-    if("${_SCAFFOLD_GENERATED_ROOT_REAL}" STREQUAL "${_scaffold_source_root_real}"
-       OR _scaffold_inside_index EQUAL 0)
+    if(("${_SCAFFOLD_GENERATED_ROOT_REAL}" STREQUAL "${_scaffold_source_root_real}"
+        OR _scaffold_inside_index EQUAL 0)
+       AND NOT _scaffold_generated_in_binary)
         message(FATAL_ERROR
             "BACKEND_GENERATED_ROOT '${BACKEND_GENERATED_ROOT}' resolves to "
             "'${_SCAFFOLD_GENERATED_ROOT_REAL}', inside the scaffold source tree "
-            "'${_scaffold_source_root}'. Standalone builds never generate into tracked "
-            "sources; use a path outside the source tree or leave the default "
-            "('${CMAKE_BINARY_DIR}/generated').")
+            "'${_scaffold_source_root}' and outside the build tree. Standalone builds "
+            "never generate into tracked sources; leave the default "
+            "('${CMAKE_BINARY_DIR}/generated') or use the build tree/outside the source tree.")
     endif()
 endforeach()
