@@ -202,11 +202,17 @@ endfunction()
 # CMAKE_PREFIX_PATH or a system prefix — that would mix dependencies from
 # different builds (never use system-installed libraries), so refuse it.
 function(_scaffold_require_thirdparty_result package result_path)
-    string(FIND "${result_path}" "${_THIRDPARTY_BUILD_DIR}/" _scaffold_result_index)
-    if(NOT _scaffold_result_index EQUAL 0)
+    # Compare RESOLVED paths: a raw text prefix cannot establish physical
+    # containment through a symlinked thirdparty or result path.
+    file(REAL_PATH "${_THIRDPARTY_BUILD_DIR}" _scaffold_tp_real)
+    file(REAL_PATH "${result_path}" _scaffold_result_real BASE_DIRECTORY "${_THIRDPARTY_BUILD_DIR}")
+    string(FIND "${_scaffold_result_real}" "${_scaffold_tp_real}/" _scaffold_result_index)
+    if(NOT _scaffold_result_index EQUAL 0
+       AND NOT "${_scaffold_result_real}" STREQUAL "${_scaffold_tp_real}")
         message(FATAL_ERROR
-            "Standalone ${package} resolved to '${result_path}', outside the prebuilt "
-            "thirdparty tree '${_THIRDPARTY_BUILD_DIR}'. Refusing a mixed-dependency build: "
+            "Standalone ${package} resolved to '${result_path}' (real: "
+            "'${_scaffold_result_real}'), outside the prebuilt thirdparty tree "
+            "'${_THIRDPARTY_BUILD_DIR}'. Refusing a mixed-dependency build: "
             "supply -DTHIRDPARTY_DIR=<path> (and -DTHIRDPARTY_BUILD_DIR=<path>) pointing "
             "at the GeniusVentures prebuilt tree.")
     endif()
@@ -287,6 +293,16 @@ endif()
 find_package(Boost REQUIRED COMPONENTS
     date_time filesystem random regex system thread log log_setup
     program_options json context coroutine)
+# Boost 1.85's config resolves each component through its own config search;
+# the per-component boost_<comp>_DIR variables are what actually got used —
+# an in-tree headers hint can coexist with a component config bound elsewhere
+# when a hinted component directory exists but lacks its config, so pin every
+# resolved component (plus the header dir) to the prebuilt tree.
+foreach(_scaffold_boost_comp
+    date_time filesystem random regex system thread log log_setup
+    program_options json context coroutine)
+    _scaffold_require_thirdparty_result("Boost.${_scaffold_boost_comp}" "${boost_${_scaffold_boost_comp}_DIR}")
+endforeach()
 _scaffold_require_thirdparty_result(Boost "${Boost_INCLUDE_DIR}")
 include_directories(${Boost_INCLUDE_DIRS})
 
@@ -354,17 +370,18 @@ set(BACKEND_GENERATED_ROOT "${CMAKE_BINARY_DIR}/generated" CACHE PATH
 # (CMP0152 fixes this only on 3.28+): '<link>/..' through a symlink aimed at
 # tracked source could evade the containment check below. Reject '..' path
 # segments outright — the override documents an absolute generation root.
+# The boundary regex tests the raw path STRING (no CMake list splitting: an
+# unmatched '[' suppresses list splitting and a literal ';' would act as a
+# separator, both of which corrupted the earlier segment loop) and matches
+# '..' only as a whole path segment.
 string(REPLACE "\\" "/" _scaffold_bgr_normalized "${BACKEND_GENERATED_ROOT}")
-string(REPLACE "/" ";" _scaffold_bgr_segments "${_scaffold_bgr_normalized}")
-foreach(_scaffold_segment IN LISTS _scaffold_bgr_segments)
-    if("${_scaffold_segment}" STREQUAL "..")
-        message(FATAL_ERROR
-            "BACKEND_GENERATED_ROOT '${BACKEND_GENERATED_ROOT}' contains '..' path "
-            "segments. CMake < 3.28 resolves symlinks after collapsing them, which can "
-            "evade the tracked-source containment check. Supply an absolute path with "
-            "no '..' segments (inside the build tree).")
-    endif()
-endforeach()
+if(_scaffold_bgr_normalized MATCHES "(^|/)\\.\\.(/|$)")
+    message(FATAL_ERROR
+        "BACKEND_GENERATED_ROOT '${BACKEND_GENERATED_ROOT}' contains '..' path "
+        "segments. CMake < 3.28 resolves symlinks after collapsing them, which can "
+        "evade the tracked-source containment check. Supply an absolute path with "
+        "no '..' segments (inside the build tree).")
+endif()
 if(POLICY CMP0152)
     cmake_policy(SET CMP0152 NEW)
 endif()
