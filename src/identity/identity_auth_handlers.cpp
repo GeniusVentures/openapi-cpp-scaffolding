@@ -1891,27 +1891,42 @@ static std::string roles_list(const RequestContext& ctx, const std::string& /*me
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:roles:read permission"}})";
     }
+    const ListPageQuery page = ParseListPageQuery(ctx.queryString);
     auto scanResult = s_storage->Scan(KeyBuilder::MakePrefix("identity", "roles"));
     json result = json::array();
     for (const auto& [k, v] : scanResult)
     {
+        json item;
         try
         {
-            json item = json::parse(v);
+            item = json::parse(v);
             if (RowTenantId(item) != ctx.tenantId)
             {
                 continue;
             }
-            result.push_back(std::move(item));
         }
         catch (const json::exception&)
         {
             continue; // skip malformed rows rather than fail the whole list
         }
+        // Type-safe id gate: a record whose id key is missing or holds a
+        // non-string is malformed — the Dart Role.fromJson checked contract
+        // REQUIRES id, and the cursor comparison needs the string.
+        const auto idIt = item.find("id");
+        if (idIt == item.end() || !idIt->is_string())
+        {
+            continue;
+        }
+        const std::string recordId = idIt->get<std::string>();
+        // Cursor pagination (scan order is key order = id order, so the
+        // lexicographic comparison chains pages without gaps or repeats).
+        if (!page.cursor.empty() && recordId <= page.cursor)
+        {
+            continue;
+        }
+        result.push_back(std::move(item));
     }
-    json response;
-    response["data"] = result;
-    return response.dump();
+    return MakeListPageResponse(result, page.limit);
 }
 
 static std::string roles_get(const RequestContext& ctx, const std::string& /*method*/, const std::string& urlPath, const std::string& /*body*/)
