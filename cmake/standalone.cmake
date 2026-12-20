@@ -299,8 +299,8 @@ find_package(Boost REQUIRED COMPONENTS
 # when a hinted component directory exists but lacks its config, so pin every
 # resolved component (plus the header dir) to the prebuilt tree.
 foreach(_scaffold_boost_comp
-    date_time filesystem random regex system thread log log_setup
-    program_options json context coroutine)
+    atomic chrono container date_time filesystem headers json log log_setup
+    program_options random regex system thread context coroutine)
     _scaffold_require_thirdparty_result("Boost.${_scaffold_boost_comp}" "${boost_${_scaffold_boost_comp}_DIR}")
 endforeach()
 _scaffold_require_thirdparty_result(Boost "${Boost_INCLUDE_DIR}")
