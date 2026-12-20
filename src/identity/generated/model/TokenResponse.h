@@ -66,12 +66,10 @@ public:
     std::string getAccessToken() const;
     void setAccessToken(std::string const& value);
     /// <summary>
-    /// 
+    /// Rotating refresh token (latest-wins per user, 7-day lifetime). Each login or refresh mints a new refresh token and invalidates the previously issued one — only the most recently issued refresh token for the user is valid at any time.
     /// </summary>
     std::string getRefreshToken() const;
     void setRefreshToken(std::string const& value);
-    bool refreshTokenIsSet() const;
-    void unsetRefresh_token();
     /// <summary>
     /// 
     /// </summary>
@@ -99,7 +97,7 @@ protected:
     std::string m_Access_token;
 
     std::string m_Refresh_token;
-    bool m_Refresh_tokenIsSet;
+
     std::string m_Token_type;
 
     int32_t m_Expires_in;

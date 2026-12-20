@@ -57,6 +57,17 @@ public:
     bool Get(const std::string& key, std::string& value_out) noexcept override;
 
     ///
+    /// Retrieve the value for a given key, distinguishing absence from a read
+    /// failure (B-C): RocksDB's IsNotFound maps to NotFound instead of the
+    /// boolean Get's collapsed false, so fail-closed readers can skip on
+    /// absence but abort on a genuine read error.
+    /// @param  key         The storage key to look up
+    /// @param  value_out   Output parameter — receives the stored value on Found
+    /// @return Found, NotFound or Error
+    ///
+    ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override;
+
+    ///
     /// Delete the value for a given key.
     /// @param  key     The storage key to delete
     /// @return true on success, false on failure
@@ -70,6 +81,19 @@ public:
     ///
     std::vector<std::pair<std::string, std::string>>
         Scan(const std::string& prefix) noexcept override;
+
+    ///
+    /// Scan all keys matching a prefix, reporting whether the scan completed:
+    /// the iterator status is checked after the loop, so a scan that stops
+    /// early on an error reads as Error (results_out empty), never as an
+    /// exhaustive result.
+    /// @param  prefix       The key prefix to scan
+    /// @param  results_out  Receives (key, value) pairs on Complete; empty on Error
+    /// @return Complete or Error
+    ///
+    ScanResult TryScan(
+        const std::string& prefix,
+        std::vector<std::pair<std::string, std::string>>& results_out) noexcept override;
 
     ///
     /// Execute multiple put and delete operations as an atomic batch.
@@ -108,6 +132,19 @@ private:
         const std::string& key,
         const std::string& value,
         bool isDelete) noexcept;
+
+    ///
+    /// Shared iteration path for Scan and TryScan: collects every (key,
+    /// value) pair under the prefix and reports the post-loop iterator
+    /// status, so an early stop reads as Error instead of an exhaustive
+    /// result.
+    /// @param  prefix        The key prefix to scan
+    /// @param  results_out   Receives every (key, value) pair visited
+    /// @return Complete or Error
+    ///
+    ScanResult IteratePrefix(
+        const std::string& prefix,
+        std::vector<std::pair<std::string, std::string>>& results_out) noexcept;
 
     std::unique_ptr<rocksdb::DB> m_db;          ///< Owned RocksDB instance
     rocksdb::ReadOptions m_readOptions;          ///< Default read options

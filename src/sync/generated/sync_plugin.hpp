@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for syncPull — list pull entities
 ///
-    virtual std::string syncPull(
+    virtual HandlerResult syncPull(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for syncPush — create a new push entity
 ///
-    virtual std::string syncPush(
+    virtual HandlerResult syncPush(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,29 +133,32 @@ protected:
             auto keyResult = KeyBuilder::Build("sync", "push", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Accepted(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/sync/pull", "syncPull",
+        pm->RegisterTypedHandler("GET", "/api/v1/sync/pull", "syncPull",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return syncPull(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/sync/push", "syncPush",
+        pm->RegisterTypedHandler("POST", "/api/v1/sync/push", "syncPush",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return syncPush(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

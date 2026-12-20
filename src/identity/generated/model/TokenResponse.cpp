@@ -23,7 +23,6 @@ TokenResponse::TokenResponse()
 {
     m_Access_token = "";
     m_Refresh_token = "";
-    m_Refresh_tokenIsSet = false;
     m_Token_type = "Bearer";
     m_Expires_in = 0;
     
@@ -87,8 +86,8 @@ bool TokenResponse::operator==(const TokenResponse& rhs) const
     (getAccessToken() == rhs.getAccessToken())
      &&
     
-    
-    ((!refreshTokenIsSet() && !rhs.refreshTokenIsSet()) || (refreshTokenIsSet() && rhs.refreshTokenIsSet() && getRefreshToken() == rhs.getRefreshToken())) &&
+    (getRefreshToken() == rhs.getRefreshToken())
+     &&
     
     (getTokenType() == rhs.getTokenType())
      &&
@@ -114,8 +113,7 @@ void to_json(nlohmann::json& j, const TokenResponse& o)
 {
     j = nlohmann::json::object();
     j["access_token"] = o.m_Access_token;
-    if(o.refreshTokenIsSet())
-        j["refresh_token"] = o.m_Refresh_token;
+    j["refresh_token"] = o.m_Refresh_token;
     j["token_type"] = o.m_Token_type;
     j["expires_in"] = o.m_Expires_in;
     j["user"] = o.m_User;
@@ -126,11 +124,7 @@ void to_json(nlohmann::json& j, const TokenResponse& o)
 void from_json(const nlohmann::json& j, TokenResponse& o)
 {
     j.at("access_token").get_to(o.m_Access_token);
-    if(j.find("refresh_token") != j.end())
-    {
-        j.at("refresh_token").get_to(o.m_Refresh_token);
-        o.m_Refresh_tokenIsSet = true;
-    } 
+    j.at("refresh_token").get_to(o.m_Refresh_token);
     j.at("token_type").get_to(o.m_Token_type);
     j.at("expires_in").get_to(o.m_Expires_in);
     j.at("user").get_to(o.m_User);
@@ -153,15 +147,6 @@ std::string TokenResponse::getRefreshToken() const
 void TokenResponse::setRefreshToken(std::string const& value)
 {
     m_Refresh_token = value;
-    m_Refresh_tokenIsSet = true;
-}
-bool TokenResponse::refreshTokenIsSet() const
-{
-    return m_Refresh_tokenIsSet;
-}
-void TokenResponse::unsetRefresh_token()
-{
-    m_Refresh_tokenIsSet = false;
 }
 std::string TokenResponse::getTokenType() const
 {

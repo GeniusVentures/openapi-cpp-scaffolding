@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for listDevices — list devices entities
 ///
-    virtual std::string listDevices(
+    virtual HandlerResult listDevices(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createDevice — create a new devices entity
 ///
-    virtual std::string createDevice(
+    virtual HandlerResult createDevice(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,26 +133,29 @@ protected:
             auto keyResult = KeyBuilder::Build("devices", "devices", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Created(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getDevice — get a single devices entity
 ///
-    virtual std::string getDevice(
+    virtual HandlerResult getDevice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -163,25 +166,33 @@ protected:
         auto keyResult = KeyBuilder::Build("devices", "devices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateDevice — update an existing devices entity
 ///
-    virtual std::string updateDevice(
+    virtual HandlerResult updateDevice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,14 +203,22 @@ protected:
         auto keyResult = KeyBuilder::Build("devices", "devices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -210,20 +229,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteDevice — delete a devices entity
 ///
-    virtual std::string deleteDevice(
+    virtual HandlerResult deleteDevice(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -234,52 +255,55 @@ protected:
         auto keyResult = KeyBuilder::Build("devices", "devices", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::NoContent();
     }
 
 ///
 /// Fallback handler for sendDeviceCommand — operation type not recognized
 ///
-    virtual std::string sendDeviceCommand(
+    virtual HandlerResult sendDeviceCommand(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
-        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})");
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/devices", "listDevices",
+        pm->RegisterTypedHandler("GET", "/api/v1/devices", "listDevices",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listDevices(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/devices", "createDevice",
+        pm->RegisterTypedHandler("POST", "/api/v1/devices", "createDevice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createDevice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/devices/{deviceId}", "getDevice",
+        pm->RegisterTypedHandler("GET", "/api/v1/devices/{deviceId}", "getDevice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getDevice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/devices/{deviceId}", "updateDevice",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/devices/{deviceId}", "updateDevice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateDevice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/devices/{deviceId}", "deleteDevice",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/devices/{deviceId}", "deleteDevice",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteDevice(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/devices/{deviceId}/commands", "sendDeviceCommand",
+        pm->RegisterTypedHandler("POST", "/api/v1/devices/{deviceId}/commands", "sendDeviceCommand",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return sendDeviceCommand(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

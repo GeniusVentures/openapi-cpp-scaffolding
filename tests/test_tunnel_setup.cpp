@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <string>
 
+#include <boost/beast/http/status.hpp>
+
+#include "base/http_status_for_result.hpp"
 #include "singleton/PluginManager.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "storage/RocksDBEngine.hpp"
@@ -48,6 +51,11 @@ protected:
 
         m_locator.RegisterService(Fnv1a("PluginManager"), &m_pm);
         m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
+
+        // 23.2-05 (A-06): the admin routes are HasPermission-gated — the
+        // default caller is the wildcard administrator (the identity
+        // fixture pattern); negative gate cases override m_ctx.permissions.
+        m_ctx.permissions = {"*:*"};
 
         // Create and initialize the tunnel plugin
         auto plugin = std::make_shared<TunnelPlugin>();
@@ -179,4 +187,55 @@ TEST_F(TunnelSetupTest, SetupTunnel_ValidInput_PassesValidation)
     // Should have an error (since the token is invalid) but from a later step
     EXPECT_NE(result.find("error"), std::string::npos)
         << "Expected error from Cloudflare API or binary discovery, got: " << result;
+}
+
+// ============================================================================
+// Typed status mapping (D-06)
+// /api/v1/admin/* has no declaring OpenAPI spec, so the admin routes keep
+// their observable statuses: only FORBIDDEN maps to PermissionDenied (403);
+// every other envelope rides the success channel (200).
+// ============================================================================
+
+TEST_F(TunnelSetupTest, TypedStatus_ForbiddenMapsToPermissionDenied403)
+{
+    RequestContext anon;
+    anon.permissions.clear();
+
+    const HandlerResult result = m_pm.RouteTyped(anon, "GET", "/api/v1/admin/tunnel/status", "");
+
+    EXPECT_EQ(result.GetCategory(), ResultCategory::PermissionDenied);
+    EXPECT_EQ(genius::os::HttpStatusForResult(result), boost::beast::http::status::forbidden);
+    EXPECT_NE(result.GetBody().find("FORBIDDEN"), std::string::npos);
+}
+
+TEST_F(TunnelSetupTest, TypedStatus_NonForbiddenAdminEnvelopesStay200)
+{
+    const std::string missingFields = R"({
+        "account_id": "acct",
+        "tunnel_id": "tun"
+    })";
+
+    struct Case
+    {
+        const char* method;
+        const char* path;
+        std::string body;
+        const char* code;
+    };
+    const Case cases[] = {
+        {"POST", "/api/v1/admin/tunnel/configure", missingFields, "INVALID_REQUEST"},
+        {"POST", "/api/v1/admin/tunnel/configure", "not-json", "PARSE_ERROR"},
+        {"POST", "/api/v1/admin/tunnel/start", "", "NOT_CONFIGURED"},
+        {"POST", "/api/v1/admin/tunnel/stop", "", "NOT_RUNNING"},
+        {"POST", "/api/v1/admin/tunnel/restart", "", "NOT_CONFIGURED"},
+    };
+
+    for (const Case& c : cases)
+    {
+        const HandlerResult result = m_pm.RouteTyped(m_ctx, c.method, c.path, c.body);
+        EXPECT_EQ(result.GetCategory(), ResultCategory::Success) << c.code;
+        EXPECT_EQ(genius::os::HttpStatusForResult(result), boost::beast::http::status::ok) << c.code;
+        EXPECT_NE(result.GetBody().find(c.code), std::string::npos)
+            << "expected " << c.code << " in: " << result.GetBody();
+    }
 }

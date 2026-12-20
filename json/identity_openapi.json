@@ -56,11 +56,21 @@
         },
         "responses": {
           "200": {
-            "description": "OK. The access_token is a signed JWT containing claims: sub (userId), tenant (tenantId), org (orgId), and perms (array of permission strings in {domain}:{action} format, flattened from all user roles). TokenResponse.permissions in the response body provides the same flattened permission list for client convenience.",
+            "description": "OK. The access_token is a signed JWT containing claims: sub (userId), tenant (tenantId), org (orgId), sid (session id), typ (credential type: access for the access token, refresh for the refresh token), and perms (array of permission strings in {domain}:{action} format, flattened from all user roles). TokenResponse.permissions in the response body provides the same flattened permission list for client convenience.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -105,6 +115,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -954,7 +974,8 @@
         "type": "object",
         "properties": {
           "refresh_token": {
-            "type": "string"
+            "type": "string",
+            "description": "The rotating refresh token issued by login or a previous refresh. Only the most recently issued refresh token for the user is valid."
           }
         },
         "required": [
@@ -1092,7 +1113,8 @@
             "type": "string"
           },
           "refresh_token": {
-            "type": "string"
+            "type": "string",
+            "description": "Rotating refresh token (latest-wins per user, 7-day lifetime). Each login or refresh mints a new refresh token and invalidates the previously issued one — only the most recently issued refresh token for the user is valid at any time."
           },
           "token_type": {
             "type": "string",
@@ -1114,6 +1136,7 @@
         },
         "required": [
           "access_token",
+          "refresh_token",
           "token_type",
           "expires_in",
           "user",

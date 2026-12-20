@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for listAssets — list assets entities
 ///
-    virtual std::string listAssets(
+    virtual HandlerResult listAssets(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -108,13 +108,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createAsset — create a new assets entity
 ///
-    virtual std::string createAsset(
+    virtual HandlerResult createAsset(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -133,26 +133,29 @@ protected:
             auto keyResult = KeyBuilder::Build("assets", "assets", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Created(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getAsset — get a single assets entity
 ///
-    virtual std::string getAsset(
+    virtual HandlerResult getAsset(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -163,25 +166,33 @@ protected:
         auto keyResult = KeyBuilder::Build("assets", "assets", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateAsset — update an existing assets entity
 ///
-    virtual std::string updateAsset(
+    virtual HandlerResult updateAsset(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,14 +203,22 @@ protected:
         auto keyResult = KeyBuilder::Build("assets", "assets", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -210,20 +229,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteAsset — delete a assets entity
 ///
-    virtual std::string deleteAsset(
+    virtual HandlerResult deleteAsset(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -234,36 +255,38 @@ protected:
         auto keyResult = KeyBuilder::Build("assets", "assets", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::NoContent();
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/assets", "listAssets",
+        pm->RegisterTypedHandler("GET", "/api/v1/assets", "listAssets",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listAssets(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/assets", "createAsset",
+        pm->RegisterTypedHandler("POST", "/api/v1/assets", "createAsset",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createAsset(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/assets/{assetId}", "getAsset",
+        pm->RegisterTypedHandler("GET", "/api/v1/assets/{assetId}", "getAsset",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getAsset(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/assets/{assetId}", "updateAsset",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/assets/{assetId}", "updateAsset",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateAsset(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/assets/{assetId}", "deleteAsset",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/assets/{assetId}", "deleteAsset",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteAsset(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

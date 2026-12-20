@@ -59,7 +59,7 @@ public:
     /// RefreshTokenRequest members
 
     /// <summary>
-    /// 
+    /// The rotating refresh token issued by login or a previous refresh. Only the most recently issued refresh token for the user is valid.
     /// </summary>
     std::string getRefreshToken() const;
     void setRefreshToken(std::string const& value);

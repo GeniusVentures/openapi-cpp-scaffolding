@@ -77,7 +77,7 @@ protected:
 ///
 /// CRUD handler for getEvidence — get a single evidence entity
 ///
-    virtual std::string getEvidence(
+    virtual HandlerResult getEvidence(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -88,25 +88,33 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "evidence", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for listJobs — list jobs entities
 ///
-    virtual std::string listJobs(
+    virtual HandlerResult listJobs(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -137,13 +145,13 @@ protected:
         pagination["limit"] = kDefaultPaginationLimit;
         pagination["has_more"] = false;
         response["pagination"] = pagination;
-        return response.dump();
+        return HandlerResult::Ok(response.dump());
     }
 
 ///
 /// CRUD handler for createJob — create a new jobs entity
 ///
-    virtual std::string createJob(
+    virtual HandlerResult createJob(
         const RequestContext& ctx,
         const std::string& /*method*/,
         const std::string& /*urlPath*/,
@@ -162,26 +170,29 @@ protected:
             auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
             if (!keyResult.has_value())
             {
-                return R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
             }
             std::string key = keyResult.value();
 
             if (!m_storage->Put(key, requestData.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
             }
-            return requestData.dump();
+            return HandlerResult::Created(requestData.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for getJob — get a single jobs entity
 ///
-    virtual std::string getJob(
+    virtual HandlerResult getJob(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -192,25 +203,33 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// CRUD handler for updateJob — update an existing jobs entity
 ///
-    virtual std::string updateJob(
+    virtual HandlerResult updateJob(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -221,14 +240,22 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string existing;
-        if (!m_storage->Get(key, existing))
+        switch (m_storage->TryGet(key, existing))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
 
         try
@@ -239,20 +266,22 @@ protected:
 
             if (!m_storage->Put(key, updated.dump()))
             {
-                return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})";
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
             }
-            return updated.dump();
+            return HandlerResult::Ok(updated.dump());
         }
         catch (const json::parse_error&)
         {
-            return R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})";
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
         }
     }
 
 ///
 /// CRUD handler for deleteJob — delete a jobs entity
 ///
-    virtual std::string deleteJob(
+    virtual HandlerResult deleteJob(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -263,21 +292,23 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "jobs", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         if (!m_storage->Delete(key))
         {
-            return R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})";
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to delete entity"}})");
         }
-        return R"({"deleted":true})";
+        return HandlerResult::NoContent();
     }
 
 ///
 /// CRUD handler for listEvidence — get a single evidence entity
 ///
-    virtual std::string listEvidence(
+    virtual HandlerResult listEvidence(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -288,37 +319,46 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "evidence", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// Fallback handler for createReport — operation type not recognized
 ///
-    virtual std::string createReport(
+    virtual HandlerResult createReport(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
-        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})");
     }
 
 ///
 /// CRUD handler for listReviews — get a single reviews entity
 ///
-    virtual std::string listReviews(
+    virtual HandlerResult listReviews(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -329,37 +369,46 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "reviews", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
 ///
 /// Fallback handler for createReview — operation type not recognized
 ///
-    virtual std::string createReview(
+    virtual HandlerResult createReview(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
         const std::string& body)
     {
-        return R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})";
+        return HandlerResult::Failure(ResultCategory::NotFound,
+            R"({"error":{"code":"INVALID_PATH","message":"Operation not supported"}})");
     }
 
 ///
 /// CRUD handler for getReport — get a single reports entity
 ///
-    virtual std::string getReport(
+    virtual HandlerResult getReport(
         const RequestContext& /*ctx*/,
         const std::string& /*method*/,
         const std::string& urlPath,
@@ -370,64 +419,72 @@ protected:
         auto keyResult = KeyBuilder::Build("jobs", "reports", id);
         if (!keyResult.has_value())
         {
-            return R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})";
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
         }
         std::string key = keyResult.value();
 
         std::string value;
-        if (!m_storage->Get(key, value))
+        switch (m_storage->TryGet(key, value))
         {
-            return R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})";
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
         }
         json item = json::parse(value);
         if (!item.contains("tenant_id")) { item["tenant_id"] = "default"; }
         if (!item.contains("organization_id")) { item["organization_id"] = "default"; }
-        return item.dump();
+        return HandlerResult::Ok(item.dump());
     }
 
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
-        pm->RegisterHandler("GET", "/api/v1/evidence/{evidenceId}", "getEvidence",
+        pm->RegisterTypedHandler("GET", "/api/v1/evidence/{evidenceId}", "getEvidence",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getEvidence(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/jobs", "listJobs",
+        pm->RegisterTypedHandler("GET", "/api/v1/jobs", "listJobs",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listJobs(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/jobs", "createJob",
+        pm->RegisterTypedHandler("POST", "/api/v1/jobs", "createJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createJob(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}", "getJob",
+        pm->RegisterTypedHandler("GET", "/api/v1/jobs/{jobId}", "getJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getJob(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("PATCH", "/api/v1/jobs/{jobId}", "updateJob",
+        pm->RegisterTypedHandler("PATCH", "/api/v1/jobs/{jobId}", "updateJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return updateJob(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("DELETE", "/api/v1/jobs/{jobId}", "deleteJob",
+        pm->RegisterTypedHandler("DELETE", "/api/v1/jobs/{jobId}", "deleteJob",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteJob(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}/evidence", "listEvidence",
+        pm->RegisterTypedHandler("GET", "/api/v1/jobs/{jobId}/evidence", "listEvidence",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listEvidence(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/jobs/{jobId}/reports", "createReport",
+        pm->RegisterTypedHandler("POST", "/api/v1/jobs/{jobId}/reports", "createReport",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createReport(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/jobs/{jobId}/reviews", "listReviews",
+        pm->RegisterTypedHandler("GET", "/api/v1/jobs/{jobId}/reviews", "listReviews",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return listReviews(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("POST", "/api/v1/jobs/{jobId}/reviews", "createReview",
+        pm->RegisterTypedHandler("POST", "/api/v1/jobs/{jobId}/reviews", "createReview",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return createReview(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
-        pm->RegisterHandler("GET", "/api/v1/reports/{reportId}", "getReport",
+        pm->RegisterTypedHandler("GET", "/api/v1/reports/{reportId}", "getReport",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getReport(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);

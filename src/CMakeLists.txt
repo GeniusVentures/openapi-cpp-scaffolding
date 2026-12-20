@@ -18,9 +18,14 @@ include(ExternalProject)
 file(GLOB SPEC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/../json/*_openapi.json")
 
 # Scan parent-project specs (e.g., gsm_openapi.json in api-specs/ — project-specific,
-# outside the submodule so the parent repo owns them)
-file(GLOB EXTERNAL_SPEC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../api-specs/*_openapi.json")
-list(APPEND SPEC_FILES ${EXTERNAL_SPEC_FILES})
+# outside the submodule so the parent repo owns them). Standalone builds own only
+# the scaffold's json/ specs, so the parent-layout glob is skipped when top-level.
+if(NOT PROJECT_IS_TOP_LEVEL)
+    file(GLOB EXTERNAL_SPEC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../api-specs/*_openapi.json")
+    list(APPEND SPEC_FILES ${EXTERNAL_SPEC_FILES})
+else()
+    set(EXTERNAL_SPEC_FILES "")
+endif()
 
 set(BACKEND_API_TARGETS "")
 set(BACKEND_PLUGIN_TARGETS "")
@@ -47,9 +52,13 @@ foreach(SPEC_FILE ${SPEC_FILES})
     # BACKEND_GENERATED_ROOT, and the PARENT builds their plugin dylibs —
     # the frontend-scaffold pattern: this repo is the generator + framework
     # and builds only its own modules (in-repo specs like identity).
-    # Standalone scaffold builds (no BACKEND_GENERATED_ROOT) stay in-tree.
+    # Standalone builds redirect every domain's generation into the binary
+    # tree (BACKEND_GENERATED_ROOT, default <bindir>/generated) so tracked
+    # sources are never mutated.
     set(_PARENT_REDIRECT FALSE)
-    if("${SPEC_FILE}" IN_LIST EXTERNAL_SPEC_FILES AND BACKEND_GENERATED_ROOT)
+    if(PROJECT_IS_TOP_LEVEL)
+        set(GEN_DIR "${BACKEND_GENERATED_ROOT}/${PREFIX}/generated")
+    elseif(NOT PROJECT_IS_TOP_LEVEL AND "${SPEC_FILE}" IN_LIST EXTERNAL_SPEC_FILES AND BACKEND_GENERATED_ROOT)
         set(_PARENT_REDIRECT TRUE)
         set(GEN_DIR "${BACKEND_GENERATED_ROOT}/${PREFIX}/generated")
     endif()
@@ -69,6 +78,89 @@ foreach(SPEC_FILE ${SPEC_FILES})
         set(_EP_WORK_DIR "${GEN_DIR}")
     endif()
 
+    # Standalone configure-time pre-generation: generate models, fix them and
+    # produce the plugin wrapper into the build tree BEFORE the domain
+    # subdirectory globs ${GEN_DIR}/model/*.cpp, so a clean single-pass build
+    # sees every generated source. The configure-time stamp is independent of
+    # the ExternalProject step stamps, so the first build may still re-run the
+    # ExternalProject generation steps.
+    if(PROJECT_IS_TOP_LEVEL)
+        file(MAKE_DIRECTORY "${GEN_DIR}")
+        set(_PREGEN_STAMP "${GEN_DIR}/.pregen_model_stamp")
+        set(_SCAFFOLD_GENERATOR_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_plugin.py")
+        set(_SCAFFOLD_FIX_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/fix_generated_destructors.py")
+        set(_SCAFFOLD_OPENAPITOOLS_JSON "${SRC_DIR}/openapitools.json")
+        set(_EXPECTED_STAMP "${SPEC_FILE}")
+        file(SHA256 "${_SCAFFOLD_GENERATOR_SCRIPT}" _SCAFFOLD_GENERATOR_HASH)
+        file(SHA256 "${_SCAFFOLD_FIX_SCRIPT}" _SCAFFOLD_FIX_HASH)
+        string(APPEND _EXPECTED_STAMP "|generate_plugin=${_SCAFFOLD_GENERATOR_HASH}")
+        string(APPEND _EXPECTED_STAMP "|fix_destructors=${_SCAFFOLD_FIX_HASH}")
+        if(EXISTS "${_SCAFFOLD_OPENAPITOOLS_JSON}")
+            file(SHA256 "${_SCAFFOLD_OPENAPITOOLS_JSON}" _SCAFFOLD_OPENAPITOOLS_HASH)
+            string(APPEND _EXPECTED_STAMP "|openapitools=${_SCAFFOLD_OPENAPITOOLS_HASH}")
+        endif()
+        if(EXISTS "${_PREGEN_STAMP}")
+            file(READ "${_PREGEN_STAMP}" _ACTUAL_STAMP)
+        else()
+            set(_ACTUAL_STAMP "")
+        endif()
+        set(_PREGEN_OPENAPITOOLS_NEWER FALSE)
+        if(EXISTS "${_SCAFFOLD_OPENAPITOOLS_JSON}")
+            if("${_SCAFFOLD_OPENAPITOOLS_JSON}" IS_NEWER_THAN "${_PREGEN_STAMP}")
+                set(_PREGEN_OPENAPITOOLS_NEWER TRUE)
+            endif()
+        endif()
+        if(NOT EXISTS "${GEN_DIR}/model"
+           OR "${SPEC_FILE}" IS_NEWER_THAN "${_PREGEN_STAMP}"
+           OR "${_SCAFFOLD_GENERATOR_SCRIPT}" IS_NEWER_THAN "${_PREGEN_STAMP}"
+           OR "${_SCAFFOLD_FIX_SCRIPT}" IS_NEWER_THAN "${_PREGEN_STAMP}"
+           OR _PREGEN_OPENAPITOOLS_NEWER
+           OR NOT _ACTUAL_STAMP STREQUAL _EXPECTED_STAMP)
+            execute_process(
+                COMMAND ${OPENAPI_GENERATOR_CLI} generate
+                    -i ${SPEC_FILE} -g cpp-pistache-server -o ${GEN_DIR}
+                    ${_SCHEMA_MAPPING_ARGS}
+                WORKING_DIRECTORY "${_EP_WORK_DIR}"
+                RESULT_VARIABLE _PREGEN_RESULT)
+            if(NOT _PREGEN_RESULT EQUAL 0)
+                message(FATAL_ERROR
+                    "Configure-time model pre-generation failed for ${PREFIX} (${SPEC_FILE})")
+            endif()
+            execute_process(
+                COMMAND ${PYTHON3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/fix_generated_destructors.py
+                    --spec ${SPEC_FILE} ${GEN_DIR}/model
+                WORKING_DIRECTORY "${_EP_WORK_DIR}"
+                RESULT_VARIABLE _PREGEN_FIX_RESULT)
+            if(NOT _PREGEN_FIX_RESULT EQUAL 0)
+                message(FATAL_ERROR
+                    "Configure-time destructor fix failed for ${PREFIX} (${SPEC_FILE})")
+            endif()
+            # Independent of ExternalProject step stamps; the first build may
+            # still run the EP generation steps.
+            file(WRITE "${_PREGEN_STAMP}" "${_EXPECTED_STAMP}")
+        endif()
+        if(NOT EXISTS "${GEN_DIR}/${PREFIX}_plugin.hpp")
+            execute_process(
+                COMMAND ${PYTHON3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_plugin.py
+                    ${SPEC_FILE} "${GEN_DIR}/${PREFIX}_plugin.cpp"
+                WORKING_DIRECTORY "${_EP_WORK_DIR}"
+                RESULT_VARIABLE _PREGEN_PLUGIN_RESULT)
+            if(NOT _PREGEN_PLUGIN_RESULT EQUAL 0)
+                message(FATAL_ERROR
+                    "Configure-time plugin wrapper generation failed for ${PREFIX} (${SPEC_FILE})")
+            endif()
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${GEN_DIR}/model" "${SPEC_FILE}")
+        # Publish locally for this directory's add_subdirectory(${SRC_DIR})
+        # and to the parent (scaffold root) scope so the sibling tests dir
+        # resolves the same generated tree.
+        set(${PREFIX}_GENERATED_DIR "${GEN_DIR}")
+        set(${PREFIX}_GENERATED_DIR "${GEN_DIR}" PARENT_SCOPE)
+    endif()
+
     set(PLUGIN_CPP "${GEN_DIR}/${PREFIX}_plugin.cpp")
 
     # Create cmake-time placeholder — overwritten by generate_plugin.py during build
@@ -76,6 +168,9 @@ foreach(SPEC_FILE ${SPEC_FILES})
         file(WRITE "${PLUGIN_CPP}" "// Placeholder — overwritten by generate_plugin.py during build\n")
     endif()
 
+    # ExternalProject keeps its own step stamps, independent of the
+    # configure-time pregen stamp above: the first build may re-run generation
+    # even after pre-generation.
     # Step 1: OpenAPI code generation (existing)
     # ExternalProject target uses _ep suffix to avoid conflict with add_library target
     ExternalProject_Add(${PREFIX}_api_ep

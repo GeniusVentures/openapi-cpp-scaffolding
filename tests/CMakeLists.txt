@@ -27,6 +27,57 @@ add_unittest(test_mock_plugin test_mock_plugin.cpp)
 add_unittest(test_storage_engine test_storage_engine.cpp)
 add_unittest(test_change_callback test_change_callback.cpp)
 
+# HTTP error-envelope status mapping (auth failures answered 200 — walk B1)
+add_executable(test_http_error_status
+    test_http_error_status.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_http_error_status PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_http_error_status PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_http_error_status COMMAND test_http_error_status)
+
+# Typed handler result contract (categories, success variants, legacy channel)
+add_executable(test_handler_result
+    test_handler_result.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_handler_result PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_handler_result PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_handler_result COMMAND test_handler_result)
+
+# Generated stub GET/UPDATE read triage (TryGet absence vs read failure)
+add_executable(test_generated_plugin_storage_triage
+    test_generated_plugin_storage_triage.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_generated_plugin_storage_triage PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_generated_plugin_storage_triage PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_generated_plugin_storage_triage COMMAND test_generated_plugin_storage_triage)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp
@@ -46,21 +97,44 @@ target_include_directories(test_auth PRIVATE
 add_test(NAME test_auth COMMAND test_auth)
 
 # Auth login handler integration tests (login, logout, me, refresh against real RocksDB)
+# P-12c: every target that compiles identity_auth_handlers.cpp also compiles
+# SessionStore.cpp — the handlers' session mutations live there.
+# 23.2-05 InfraGates: test_auth_login.cpp compiles the archive and tunnel
+# plugin .cpp files into unnamed namespaces (their registration entry
+# points — Initialize — register the admin routes on the fixture's
+# PluginManager), so this target also compiles the plugins' support TUs
+# and links their dependencies (Boost.Beast/Asio headers, OpenSSL::SSL
+# for the S3/Cloudflare clients, Boost::filesystem/system for
+# boost::process in SubprocessManager).
 add_executable(test_auth_login
     test_auth_login.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/auth_utils.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/SessionStore.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/identity_auth_handlers.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/S3Client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/StreamingWorker.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/BinaryDiscovery.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/CloudflareClient.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/SubprocessManager.cpp"
 )
 target_link_libraries(test_auth_login PRIVATE
     component_factory
     storage
     GTest::gtest_main
     OpenSSL::Crypto
+    OpenSSL::SSL
     spdlog::spdlog
+    Boost::headers
+    Boost::filesystem
+    Boost::system
 )
 target_include_directories(test_auth_login PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/../jwt-cpp/include"
+    # os::SetEnvVar/os::ClearEnvVar seam (23.2-02, P-12b): the platform
+    # header resolves exactly the way genius_ai_server resolves it.
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/os/${TARGET_PLATFORM}"
 )
 target_link_libraries(test_auth_login PRIVATE nlohmann_json::nlohmann_json)
 add_test(NAME test_auth_login COMMAND test_auth_login)
@@ -108,11 +182,16 @@ add_test(NAME test_streaming_worker COMMAND test_streaming_worker)
 # Archive admin API handler integration tests
 add_executable(test_archive_handlers
     test_archive_handlers.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/S3Client.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/archive/StreamingWorker.cpp"
 )
 target_link_libraries(test_archive_handlers PRIVATE
     component_factory
+    # auth_utils BEFORE storage: auth_utils.o references KeyBuilder from the
+    # storage library, and GNU ld is single-pass (DEF-01 class) — the
+    # dependency must be named before the library whose members it pulls.
+    auth_utils
     storage
     GTest::gtest_main
     Boost::headers
@@ -133,12 +212,17 @@ add_test(NAME test_archive_handlers COMMAND test_archive_handlers)
 # Tunnel setup wizard handler integration tests
 add_executable(test_tunnel_setup
     test_tunnel_setup.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/SubprocessManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/BinaryDiscovery.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/tunnel/CloudflareClient.cpp"
 )
 target_link_libraries(test_tunnel_setup PRIVATE
     component_factory
+    # auth_utils BEFORE storage: auth_utils.o references KeyBuilder from the
+    # storage library, and GNU ld is single-pass (DEF-01 class) — the
+    # dependency must be named before the library whose members it pulls.
+    auth_utils
     storage
     GTest::gtest_main
     Boost::headers
@@ -156,17 +240,25 @@ add_test(NAME test_tunnel_setup COMMAND test_tunnel_setup)
 
 
 # Generated model null-guard regressions (tracked trees — see
-# test_generated_models.cpp header). Compiles the tracked model TUs
-# directly, whole trees per domain so model cross-references resolve.
-# Shared schemas (Helpers/ErrorResponse/...) generate identical TUs in every
-# tree — link one copy by skipping any locations file whose name already
-# appears in the commerce set (same rule as the parent twins).
+# test_generated_models.cpp header; standalone resolves identity through the
+# build-tree ${identity_GENERATED_DIR} published by src/CMakeLists.txt).
+# Compiles the model TUs directly, whole trees per domain so model
+# cross-references resolve. Shared schemas (Helpers/ErrorResponse/...)
+# generate identical TUs in every tree — link one copy by skipping any
+# locations file whose name already appears in the commerce set (same rule
+# as the parent twins).
+foreach(_domain IN ITEMS commerce locations identity)
+    set(_${_domain}_GEN_DIR "${${_domain}_GENERATED_DIR}")
+    if(NOT _${_domain}_GEN_DIR)
+        set(_${_domain}_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src/${_domain}/generated")
+    endif()
+endforeach()
 file(GLOB _GENERATED_COMMERCE_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/commerce/generated/model/*.cpp")
+    "${_commerce_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_LOCATIONS_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/locations/generated/model/*.cpp")
+    "${_locations_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_IDENTITY_MODEL_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/generated/model/*.cpp")
+    "${_identity_GEN_DIR}/model/*.cpp")
 set(_COMMERCE_MODEL_FILE_NAMES "")
 foreach(_src ${_GENERATED_COMMERCE_MODEL_SRCS})
     get_filename_component(_name "${_src}" NAME)
@@ -191,8 +283,17 @@ add_unittest(test_generated_models
     ${_GENERATED_IDENTITY_MODEL_SRCS}
 )
 target_include_directories(test_generated_models PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/commerce/generated/model"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/locations/generated/model"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/identity/generated/model"
+    "${_commerce_GEN_DIR}/model"
+    "${_locations_GEN_DIR}/model"
+    "${_identity_GEN_DIR}/model"
 )
 target_link_libraries(test_generated_models PRIVATE nlohmann_json::nlohmann_json)
+# Belt-and-braces race guard: the standalone build-tree identity models are
+# also rewritten by the build-time identity_api_ep steps. Configure-time
+# pre-generation and the ExternalProject keep independent stamps, so the
+# first build may still run the EP generation steps; ordering the EP before
+# this target's compilation prevents a parallel `all` build from racing the
+# model glob's source files.
+if(TARGET identity_api_ep)
+    add_dependencies(test_generated_models identity_api_ep)
+endif()

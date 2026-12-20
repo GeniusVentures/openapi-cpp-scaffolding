@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "singleton/IComponent.hpp"
+#include "singleton/HandlerResult.hpp"
 
 class IServiceLocator;
 
@@ -27,7 +28,10 @@ struct RequestContext
     std::string locationId;
     bool        authenticated = false;
     std::string queryString;   ///< Raw query string after '?', empty when absent
+    std::string idempotencyKey;  ///< Idempotency-Key header value, empty when absent
     std::vector<std::string> permissions;  ///< Flattened role permissions ({domain}:{action}) from the token's perms claim
+    std::string sessionId;   ///< Session discriminator from the token's sid claim (32-hex, minted per login) — the session record's session_id it must match (D-15)
+    std::string tokenType;   ///< Credential type from the token's typ claim ("access"/"refresh"); empty on pre-claim tokens
 };
 
 ///
@@ -39,6 +43,15 @@ using HandlerFn = std::function<std::string(const RequestContext& ctx,
                                             const std::string& method,
                                             const std::string& urlPath,
                                             const std::string& body)>;
+
+///
+/// Function signature for typed plugin request handlers.
+/// Accepts the request context, HTTP method, URL path, and raw JSON body
+/// string. Returns a transport-independent HandlerResult carrying the result
+/// category, success variant, and response body.
+///
+using TypedHandlerFn = std::function<HandlerResult(
+    const RequestContext& ctx, const std::string& method, const std::string& urlPath, const std::string& body)>;
 
 ///
 /// Interface for loadable plugins.

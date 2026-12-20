@@ -16,6 +16,7 @@
 #include <rocksdb/db.h>
 
 #include "outcome/outcome.hpp"
+#include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
 #include "storage/RocksDBEngine.hpp"
 #include "storage/StorageError.hpp"
@@ -207,6 +208,99 @@ TEST_F(StorageEngineTest, Scan_EmptyResultForNoMatch)
 {
     auto results = m_engine->Scan("nonexistent/prefix/");
     EXPECT_TRUE(results.empty());
+}
+
+// ============================================================================
+// Read/Scan Outcome Tests
+// ============================================================================
+
+TEST_F(StorageEngineTest, TryGet_DistinguishesFoundFromNotFound)
+{
+    const std::string key = "hrm/employees/0123456789abcdef0123456789abcdef";
+    const std::string value = R"({"n":"A"})";
+    ASSERT_TRUE(m_engine->Put(key, value));
+
+    std::string retrieved;
+    EXPECT_EQ(m_engine->TryGet(key, retrieved), ReadResult::Found);
+    EXPECT_EQ(retrieved, value);
+
+    EXPECT_EQ(m_engine->TryGet("hrm/employees/nonexistent", retrieved),
+              ReadResult::NotFound);
+}
+
+TEST_F(StorageEngineTest, TryScan_ReportsCompleteWithRows)
+{
+    const std::string prefix = "hrm/employees/";
+    ASSERT_TRUE(m_engine->Put(prefix + "aaaa0000000000000000000000000001", R"({"n":"A"})"));
+    ASSERT_TRUE(m_engine->Put("commerce/orders/bbbb0000000000000000000000000002", R"({"n":"B"})"));
+
+    std::vector<std::pair<std::string, std::string>> rows;
+    EXPECT_EQ(m_engine->TryScan(prefix, rows), ScanResult::Complete);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].first, prefix + "aaaa0000000000000000000000000001");
+}
+
+TEST_F(StorageEngineTest, TryScan_EmptyPrefixRangeIsComplete)
+{
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.emplace_back("stale", "row");
+    EXPECT_EQ(m_engine->TryScan("nonexistent/prefix/", rows), ScanResult::Complete);
+    EXPECT_TRUE(rows.empty());
+}
+
+namespace
+{
+
+/// Minimal engine that cannot report read or scan outcomes — the stand-in
+/// for every subclass that only implements the boolean/vector contract. The
+/// inherited defaults must fail closed: a read is Error, never NotFound, and
+/// a scan is Error with no rows, never a silent Complete.
+class OpaqueOutcomeEngine final : public IStorageEngine
+{
+public:
+    bool Put(const std::string& /*key*/, const std::string& /*value*/) noexcept override
+    {
+        return false;
+    }
+
+    bool Get(const std::string& /*key*/, std::string& /*value_out*/) noexcept override
+    {
+        return false;
+    }
+
+    bool Delete(const std::string& /*key*/) noexcept override
+    {
+        return false;
+    }
+
+    std::vector<std::pair<std::string, std::string>>
+        Scan(const std::string& /*prefix*/) noexcept override
+    {
+        return {};
+    }
+
+    bool WriteBatch(const std::vector<std::pair<std::string, std::string>>& /*puts*/,
+                    const std::vector<std::string>& /*deletes*/) noexcept override
+    {
+        return false;
+    }
+
+    void RegisterChangeCallback(ChangeCallback /*callback*/) noexcept override {}
+};
+
+}  // namespace
+
+TEST(StorageOutcomeDefaultsTest, UnoverriddenEngineFailsClosed)
+{
+    OpaqueOutcomeEngine engine;
+
+    std::string value;
+    EXPECT_EQ(engine.TryGet("any/key", value), ReadResult::Error);
+
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.emplace_back("stale", "row");
+    EXPECT_EQ(engine.TryScan("any/prefix/", rows), ScanResult::Error);
+    EXPECT_TRUE(rows.empty());
 }
 
 // ============================================================================
