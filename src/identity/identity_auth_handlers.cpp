@@ -1449,8 +1449,92 @@ static std::string users_create(const RequestContext& ctx, const std::string& /*
 // fixes per record.
 // ============================================================================
 
-static constexpr unsigned int kUsersListDefaultLimit = 50;
-static constexpr unsigned int kUsersListMaxLimit     = 100;
+static constexpr unsigned int kListDefaultLimit = 50;
+static constexpr unsigned int kListMaxLimit     = 100;
+
+/// Parsed ?limit=&cursor= query of a paginated list route.
+struct ListPageQuery
+{
+    unsigned int limit  = kListDefaultLimit;
+    std::string  cursor;
+};
+
+/**
+ * @brief      Parse the limit/cursor query parameters of a list route
+ *
+ * A non-numeric or non-positive limit keeps the default; a numeric one
+ * caps at the max limit. cursor is the opaque continuation token — the
+ * next_cursor of a previous page.
+ */
+static ListPageQuery ParseListPageQuery(const std::string& queryString)
+{
+    ListPageQuery page;
+    const size_t limitPos = queryString.find("limit=");
+    if (limitPos != std::string::npos)
+    {
+        const size_t valuePos = limitPos + 6; // strlen("limit=")
+        const size_t endPos   = queryString.find('&', valuePos);
+        const std::string value = queryString.substr(
+            valuePos, endPos == std::string::npos ? std::string::npos : endPos - valuePos);
+        try
+        {
+            const long parsed = std::stol(value);
+            if (parsed > 0)
+            {
+                page.limit = static_cast<unsigned int>(std::min<long>(parsed, kListMaxLimit));
+            }
+        }
+        catch (const std::exception&)
+        {
+            // Non-numeric limit — keep the default.
+        }
+    }
+
+    // Opaque continuation token: the id of the last row served on the
+    // previous page. Records at or before it were already delivered.
+    const size_t cursorPos = queryString.find("cursor=");
+    if (cursorPos != std::string::npos)
+    {
+        const size_t valuePos = cursorPos + 7; // strlen("cursor=")
+        const size_t endPos   = queryString.find('&', valuePos);
+        page.cursor = queryString.substr(
+            valuePos, endPos == std::string::npos ? std::string::npos : endPos - valuePos);
+    }
+    return page;
+}
+
+/**
+ * @brief      Trim rows to one page and wrap them in the pagination envelope
+ *
+ * Emits {"data": rows, "pagination": {limit, has_more[, next_cursor]}} —
+ * next_cursor only when there is a next page.
+ */
+static std::string MakeListPageResponse(json& rows, unsigned int limit)
+{
+    const bool hasMore = rows.size() > static_cast<size_t>(limit);
+    if (hasMore)
+    {
+        rows.erase(rows.begin() + static_cast<long>(limit), rows.end());
+    }
+
+    json response;
+    response["data"] = rows;
+    json pagination;
+    pagination["limit"] = limit;
+    pagination["has_more"] = hasMore;
+    if (hasMore && !rows.empty())
+    {
+        // Next page starts strictly after the last id on this page. Only
+        // emitted when there is a next page — absent means "end of list".
+        const std::string nextCursor = rows.back().value("id", std::string());
+        if (!nextCursor.empty())
+        {
+            pagination["next_cursor"] = nextCursor;
+        }
+    }
+    response["pagination"] = pagination;
+    return response.dump();
+}
 
 /**
  * @brief      List users with password stripping and role normalization
@@ -1475,39 +1559,7 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
     {
         return R"({"error":{"code":"FORBIDDEN","message":"Missing identity:users:read permission"}})";
     }
-    unsigned int limit = kUsersListDefaultLimit;
-    const size_t limitPos = ctx.queryString.find("limit=");
-    if (limitPos != std::string::npos)
-    {
-        const size_t valuePos = limitPos + 6; // strlen("limit=")
-        const size_t endPos   = ctx.queryString.find('&', valuePos);
-        const std::string value = ctx.queryString.substr(
-            valuePos, endPos == std::string::npos ? std::string::npos : endPos - valuePos);
-        try
-        {
-            const long parsed = std::stol(value);
-            if (parsed > 0)
-            {
-                limit = static_cast<unsigned int>(std::min<long>(parsed, kUsersListMaxLimit));
-            }
-        }
-        catch (const std::exception&)
-        {
-            // Non-numeric limit — keep the default.
-        }
-    }
-
-    // Opaque continuation token: the id of the last row served on the
-    // previous page. Records at or before it were already delivered.
-    std::string cursor;
-    const size_t cursorPos = ctx.queryString.find("cursor=");
-    if (cursorPos != std::string::npos)
-    {
-        const size_t valuePos = cursorPos + 7; // strlen("cursor=")
-        const size_t endPos   = ctx.queryString.find('&', valuePos);
-        cursor = ctx.queryString.substr(
-            valuePos, endPos == std::string::npos ? std::string::npos : endPos - valuePos);
-    }
+    const ListPageQuery page = ParseListPageQuery(ctx.queryString);
 
     auto scanResult = s_storage->Scan(KeyBuilder::MakePrefix("identity", "users"));
 
@@ -1555,7 +1607,7 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
             continue;
         }
         const std::string recordId = idIt->get<std::string>();
-        if (!cursor.empty() && recordId <= cursor)
+        if (!page.cursor.empty() && recordId <= page.cursor)
         {
             continue;
         }
@@ -1568,29 +1620,7 @@ static std::string users_list(const RequestContext& ctx, const std::string& /*me
         result.push_back(item);
     }
 
-    const bool hasMore = result.size() > static_cast<size_t>(limit);
-    if (hasMore)
-    {
-        result.erase(result.begin() + static_cast<long>(limit), result.end());
-    }
-
-    json response;
-    response["data"] = result;
-    json pagination;
-    pagination["limit"] = limit;
-    pagination["has_more"] = hasMore;
-    if (hasMore && !result.empty())
-    {
-        // Next page starts strictly after the last id on this page. Only
-        // emitted when there is a next page — absent means "end of list".
-        const std::string nextCursor = result.back().value("id", std::string());
-        if (!nextCursor.empty())
-        {
-            pagination["next_cursor"] = nextCursor;
-        }
-    }
-    response["pagination"] = pagination;
-    return response.dump();
+    return MakeListPageResponse(result, page.limit);
 }
 
 // ============================================================================
