@@ -106,6 +106,9 @@ bool ValidateJwtToken(
     RequestContext&     ctx_out,
     int                 leewaySeconds = 0) noexcept;
 
+/// Return distinct authoritative role bindings, falling back to embedded role IDs.
+std::vector<std::string> CollectRoleIds(const nlohmann::json& user);
+
 ///
 /// Resolve a user document's effective permissions from the LIVE role
 /// records (A-05) — the permission-only entry of the live-resolution owner

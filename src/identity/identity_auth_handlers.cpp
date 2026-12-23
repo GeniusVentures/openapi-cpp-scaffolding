@@ -15,6 +15,7 @@
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
 #include "identity/SessionStore.hpp"
+#include "pos_capabilities.hpp"
 #include "base/DeploymentMode.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
@@ -28,7 +29,9 @@
 #include <ctime>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <random>
 #include <sstream>
 
@@ -689,25 +692,7 @@ static std::optional<HandlerResult> CheckRoleAssignmentAuthority(const RequestCo
     {
         return ForbiddenResult(kAssignmentDeniedMessage);
     }
-    // Caller role ids: role_ids first, else the embedded roles' ids — the
-    // same resolution order as the live-permission owner (auth_utils).
-    std::vector<std::string> callerRoleIds;
-    if (callerUser.contains("role_ids") && callerUser.at("role_ids").is_array()
-        && !callerUser.at("role_ids").empty())
-    {
-        callerRoleIds = ToStringVector(callerUser.at("role_ids"));
-    }
-    else if (callerUser.contains("roles") && callerUser.at("roles").is_array())
-    {
-        for (const auto& role : callerUser.at("roles"))
-        {
-            if (role.is_object() && role.contains("id") && role.at("id").is_string())
-            {
-                callerRoleIds.push_back(role.at("id").get<std::string>());
-            }
-        }
-    }
-
+    const auto callerRoleIds = CollectRoleIds(callerUser);
     // The caller's live authority: (scope rank, permissions) per live role
     // record. A missing role record contributes nothing; a corrupt one
     // fails closed.
@@ -836,7 +821,7 @@ using RoleNameIndex = std::map<std::string, json>;
  * Malformed rows are skipped. Only callers that resolve many users build
  * this; a single-record caller resolves through the direct scan instead.
  */
-static RoleNameIndex LoadRoleNameIndex()
+static RoleNameIndex LoadRoleNameIndex(const std::string& tenantId)
 {
     RoleNameIndex index;
     const auto rows = s_storage->Scan(KeyBuilder::MakePrefix("identity", "roles"));
@@ -846,7 +831,7 @@ static RoleNameIndex LoadRoleNameIndex()
         {
             json record = json::parse(v);
             if (!record.is_object() || !record.contains("name") ||
-                !record.at("name").is_string())
+                !record.at("name").is_string() || RowTenantId(record) != tenantId)
             {
                 continue;
             }
@@ -954,7 +939,7 @@ static void ResolveRolesFromRoleIds(json& user, const RoleNameIndex* roleNames =
                     {
                         json parsed = json::parse(v);
                         if (parsed.is_object() && parsed.contains("name") &&
-                            parsed.at("name").is_string() &&
+                            RowTenantId(parsed) == RowTenantId(user) && parsed.at("name").is_string() &&
                             parsed.at("name").get<std::string>() == name)
                         {
                             record = std::move(parsed);
@@ -1412,6 +1397,10 @@ static std::string GenerateUserUuid() noexcept
     return result;
 }
 
+using IdentityPuts = std::vector<std::pair<std::string, std::string>>;
+static std::mutex s_roleMutationMutex;
+static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName);
+
 /**
  * @brief      Create a user with contract-required defaults
  *
@@ -1445,6 +1434,7 @@ static HandlerResult users_create(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:users:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     try
     {
         json requestData = json::parse(body);
@@ -1527,8 +1517,8 @@ static HandlerResult users_create(const RequestContext& ctx,
         {
             return ConflictResult("A user with this email already exists");
         }
-        if (!s_storage->WriteBatch(
-                {{keyResult.value(), user.dump()}, {emailKey.value(), id}}, {}))
+        IdentityPuts puts = {{keyResult.value(), user.dump()}, {emailKey.value(), id}};
+        if (!AppendPosDefaults(puts, ctx.tenantId, {}) || !s_storage->WriteBatch(puts, {}))
         {
             return StorageErrorResult("Failed to store entity");
         }
@@ -1680,7 +1670,7 @@ static HandlerResult users_list(const RequestContext& ctx,
     auto scanResult = s_storage->Scan(KeyBuilder::MakePrefix("identity", "users"));
 
     // One roles scan per request, not one per legacy-role user row.
-    const RoleNameIndex roleNames = LoadRoleNameIndex();
+    const RoleNameIndex roleNames = LoadRoleNameIndex(ctx.tenantId);
 
     json result = json::array();
     for (const auto& [k, v] : scanResult)
@@ -1809,6 +1799,7 @@ static HandlerResult users_update(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:users:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
@@ -1959,6 +1950,7 @@ static HandlerResult users_delete(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:users:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
@@ -2141,6 +2133,7 @@ static HandlerResult roles_create(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:roles:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     try
     {
         json patch = json::parse(body);
@@ -2178,7 +2171,9 @@ static HandlerResult roles_create(const RequestContext& ctx,
         {
             return InvalidKeyBuildFailedResult("Failed to build storage key");
         }
-        if (!s_storage->Put(keyResult.value(), role.dump()))
+        IdentityPuts puts = {{keyResult.value(), role.dump()}};
+        if (!AppendPosDefaults(puts, ctx.tenantId, role.at("name").get<std::string>()) ||
+            !s_storage->WriteBatch(puts, {}))
         {
             return StorageErrorResult("Failed to store entity");
         }
@@ -2203,6 +2198,7 @@ static HandlerResult roles_update(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:roles:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // A-03: the canonical admin role is infrastructural — modifiable by no
     // caller, and the identity compare happens AFTER normalization so a
@@ -2276,6 +2272,7 @@ static HandlerResult roles_delete(const RequestContext& ctx,
     {
         return ForbiddenResult("Missing identity:roles:write permission");
     }
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
     // The canonical admin role is infrastructural — the seeded admin
     // user embeds it and the seed re-creates it on restart, so deleting
@@ -2350,6 +2347,106 @@ static json CanonicalAdminRoleRow()
     r["updated_at"]      = kRoleDefaultTimestamp;
     r["scope"]           = kRoleDefaultScope;
     return r;
+}
+
+// An empty tenant selects startup backfill. Runtime provisioning only seeds a
+// tenant's first identity transaction, so admin deletions survive until restart.
+static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName)
+{
+    std::map<std::string, std::set<std::string>> names;
+    std::set<std::string> bindings;
+    IdentityPuts rows;
+    for (const std::string entity : {"roles", "users"})
+    {
+        if (s_storage->TryScan(KeyBuilder::MakePrefix("identity", entity), rows) != ScanResult::Complete)
+        {
+            return false;
+        }
+        for (const auto& entry : rows)
+        {
+            // One malformed row of any tenant must not block every tenant's
+            // provisioning; skip it like the other scans in this file do.
+            const auto row = json::parse(entry.second, nullptr, false);
+            if (!row.is_object() || (row.contains("tenant_id") && !row.at("tenant_id").is_string()) ||
+                (entity == "roles" && (!row.contains("name") || !row.at("name").is_string())))
+            {
+                SPDLOG_WARN("Skipping malformed identity {} row {}", entity, entry.first);
+                continue;
+            }
+            auto& existing = names[RowTenantId(row)];
+            if (entity == "roles")
+            {
+                existing.insert(row.at("name").get<std::string>());
+            }
+            else
+            {
+                for (const auto& id : CollectRoleIds(row))
+                {
+                    bindings.insert(KeyBuilder::StripHyphens(id));
+                }
+            }
+        }
+    }
+    if (tenant.empty())
+    {
+        names.try_emplace(kRoleDefaultTenantId);
+    }
+    else if (names.count(tenant) != 0)
+    {
+        return true;
+    }
+    else
+    {
+        names.clear();
+        names[tenant].insert(pendingName);
+    }
+
+    for (const auto& [tenantId, existing] : names)
+    {
+        json permissions = json::array({pos::POS_TABLE_SERVICE, pos::POS_QUICK_ORDER,
+                                        pos::POS_PAYMENT_TERMINAL, pos::POS_VIEW_CHECKS});
+        for (const std::string name : {"floor", "manager"})
+        {
+            if (name == "manager")
+            {
+                permissions.push_back(pos::POS_VIEW_REPORTS);
+                permissions.push_back(pos::POS_CUSTOM_ITEM);
+            }
+            const auto id = name + "role" + HexEncode(tenantId);
+            const auto key = KeyBuilder::Build("identity", "roles", id);
+            if (!key.has_value())
+            {
+                return false;
+            }
+            std::string stored;
+            const auto probe = s_storage->TryGet(key.value(), stored);
+            if (probe == ReadResult::Error)
+            {
+                return false;
+            }
+            // Restoring a deleted ID must never grant a dangling membership.
+            if (probe == ReadResult::Found || existing.count(name) || bindings.count(id))
+            {
+                continue;
+            }
+            auto role = CanonicalAdminRoleRow();
+            role["id"] = id;
+            role["name"] = name;
+            role["tenant_id"] = tenantId;
+            role["permissions"] = permissions;
+            puts.emplace_back(key.value(), role.dump());
+        }
+    }
+    return true;
+}
+
+static void SeedPosDefaults()
+{
+    IdentityPuts puts;
+    if (!AppendPosDefaults(puts, {}, {}) || (!puts.empty() && !s_storage->WriteBatch(puts, {})))
+    {
+        SPDLOG_ERROR("Failed to provision POS roles");
+    }
 }
 
 /**
@@ -2647,6 +2744,7 @@ static void SeedDevelopmentFixtures()
             }
         }
     }
+    SeedPosDefaults();
 }
 
 // ============================================================================
@@ -2677,6 +2775,7 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
     if (mode == DeploymentMode::Production)
     {
         BootstrapProductionAdministrator(locator);
+        SeedPosDefaults();
     }
     else
     {

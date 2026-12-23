@@ -195,7 +195,7 @@ bool ValidateJwtToken(
  *
  * @return     Distinct role ids in first-seen order (possibly empty)
  */
-static std::vector<std::string> CollectRoleIds(const nlohmann::json& user)
+std::vector<std::string> CollectRoleIds(const nlohmann::json& user)
 {
     std::vector<std::string> ids;
     const auto appendDistinct = [&ids](const std::string& id)

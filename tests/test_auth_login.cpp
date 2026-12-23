@@ -1351,6 +1351,69 @@ TEST_F(AuthLoginTest, UsersUpdate_ItemRoute_AllowlistProtectsServerOwnedFields)
         << "forged roles must never be stored: " << s.dump();
 }
 
+TEST_F(AuthLoginTest, PosDefaultsRespectTenantNamesCanonicalRowsAndDeletedBindings)
+{
+    const auto roleKey = [](const std::string& id) {
+        return KeyBuilder::Build("identity", "roles", id).value();
+    };
+    const auto userKey = KeyBuilder::Build("identity", "users", "member").value();
+    const json member = {{"id", "member"}, {"tenant_id", "a-b"}, {"role_ids", {"floor-role612d62"}}};
+    ASSERT_TRUE(m_engine->Put(userKey, member.dump()));
+    const json renamed = {{"id", "managerrole612d62"}, {"tenant_id", "a-b"}, {"name", "lead"},
+                          {"permissions", {"view_orders"}}};
+    ASSERT_TRUE(m_engine->Put(roleKey("managerrole612d62"), renamed.dump()));
+    const json other = {{"id", "other"}, {"tenant_id", "ab"}, {"name", "floor"}};
+    ASSERT_TRUE(m_engine->Put(roleKey("other"), other.dump()));
+    const json collision = {{"id", "managerrole6162"}, {"tenant_id", "foreign"}, {"name", "reserved"}};
+    ASSERT_TRUE(m_engine->Put(roleKey("managerrole6162"), collision.dump()));
+    init_identity_overrides(&m_pm, m_locator);
+    std::string raw;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(roleKey("floorrole612d62"), raw));
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(roleKey("floorrole6162"), raw));
+    ASSERT_TRUE(m_engine->Get(roleKey("managerrole612d62"), raw));
+    EXPECT_EQ(renamed.dump(), raw);
+    ASSERT_TRUE(m_engine->Get(roleKey("managerrole6162"), raw));
+    EXPECT_EQ(collision.dump(), raw);
+    ASSERT_TRUE(m_engine->Get(roleKey("floorrole666f726569676e"), raw));
+    EXPECT_EQ("foreign", json::parse(raw).at("tenant_id"));
+    ASSERT_TRUE(m_engine->Get(userKey, raw));
+    EXPECT_EQ(member.dump(), raw);
+}
+
+TEST_F(AuthLoginTest, FirstTenantProvisioningPreservesPendingRoleAndNeverAssignsDefaults)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    m_ctx.tenantId = "a";
+    const auto created = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor"})"));
+    ASSERT_TRUE(created.contains("id")) << created.dump();
+    std::string raw;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet("identity/roles/floorrole61", raw));
+    ASSERT_TRUE(m_engine->Get("identity/roles/managerrole61", raw));
+    EXPECT_EQ("a", json::parse(raw).at("tenant_id"));
+    m_ctx.tenantId = "b";
+    const auto user = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", R"({"email":"new@example.org"})"));
+    ASSERT_TRUE(user.contains("id")) << user.dump();
+    EXPECT_TRUE(user.at("roles").empty());
+    EXPECT_TRUE(m_engine->Get("identity/roles/floorrole62", raw));
+    EXPECT_TRUE(m_engine->Get("identity/roles/managerrole62", raw));
+}
+
+TEST_F(AuthLoginTest, MalformedUserRowDoesNotBlockOtherTenantProvisioning)
+{
+    // One corrupt user row must be skipped (and logged), not fail every
+    // tenant's users_create/roles_create — the tolerance the other identity
+    // scans already have. floor is pending (name wins), so only manager seeds.
+    PutRawUserRecord("corrupt", "not-json{");
+    init_identity_overrides(&m_pm, m_locator);
+    m_ctx.tenantId = "b";
+    const auto created = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor"})"));
+    ASSERT_TRUE(created.contains("id")) << created.dump();
+    std::string raw;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet("identity/roles/floorrole62", raw));
+    ASSERT_TRUE(m_engine->Get("identity/roles/managerrole62", raw));
+    EXPECT_EQ("b", json::parse(raw).at("tenant_id"));
+}
+
 TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
 {
     // DB has users (SetUp seeded one) but an empty identity/roles prefix —
@@ -1359,9 +1422,12 @@ TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
     init_identity_overrides(&m_pm, m_locator);
 
     auto scanned = m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
-    ASSERT_EQ(1u, scanned.size())
+    ASSERT_EQ(3u, scanned.size())
         << "exactly one canonical admin role must be seeded";
-    json role = json::parse(scanned.begin()->second);
+    std::string admin;
+    ASSERT_TRUE(m_engine->Get(KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed).value(), admin));
+    json role = json::parse(admin);
+    EXPECT_EQ(json::array({"*:*"}), role.at("permissions"));
     EXPECT_TRUE(role.contains("id")) << role.dump();
     EXPECT_EQ("admin", role.value("name", ""));
     EXPECT_TRUE(role.contains("scope")) << role.dump();
@@ -1369,8 +1435,27 @@ TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
 
     // Idempotency: a second init (server restart) must add nothing.
     init_identity_overrides(&m_pm, m_locator);
-    EXPECT_EQ(1u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size())
+    EXPECT_EQ(3u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size())
         << "repeated starts must not duplicate the seeded role";
+    EXPECT_EQ(scanned, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")));
+    json expected = json::array({"pos:table_service", "pos:quick_order", "pos:payment_terminal", "pos:view_checks"});
+    for (const std::string name : {"floor", "manager"})
+    {
+        if (name == "manager")
+        {
+            expected.push_back("pos:view_reports");
+            expected.push_back("pos:custom_item");
+        }
+        const auto id = name + "role64656661756c74";
+        std::string row;
+        ASSERT_TRUE(m_engine->Get(KeyBuilder::Build("identity", "roles", id).value(), row));
+        const auto seeded = json::parse(row);
+        EXPECT_EQ(id, seeded.at("id"));
+        EXPECT_EQ(name, seeded.at("name"));
+        EXPECT_EQ("default", seeded.at("tenant_id"));
+        EXPECT_EQ("tenant", seeded.at("scope"));
+        EXPECT_EQ(expected, seeded.at("permissions"));
+    }
 }
 
 // ============================================================================
@@ -2432,7 +2517,7 @@ protected:
     /// static-storage std::string initialization can throw.
     std::string m_testSecret = "test-secret-key-for-jwt-signing-32bytes!";
     /// Fixture bootstrap credentials (test data, never a real secret).
-    static constexpr const char* kBootstrapEmail    = "bootstrap.admin@test.local";
+    static constexpr const char* kBootstrapEmail = "bootstrap.admin@test.local";
     static constexpr const char* kBootstrapPassword = "bootstrap-password-32-chars-test!!";
     /// Mirrors the handlers' kAdminRoleId (deterministic canonical role id).
     static constexpr const char* kAdminRoleIdSeed =
@@ -2517,19 +2602,31 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_InvalidModeValueRejected)
         << "exact lowercase only — casing must not be forgiven";
 }
 
-/// A fresh database in production mode seeds NOTHING: no admin fixture, no
-/// PIN fixture, no role row — and no bootstrap marker (D-03/A-01).
-TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsNothing)
+TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
+{
+    RegisterMode(DeploymentMode::Production);
+    FailingEngine incomplete(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &incomplete);
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_TRUE(m_engine->Scan("").empty());
+    EXPECT_FALSE(incomplete.m_writeBatchAttempted);
+    const auto rejected = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"new"})"));
+    EXPECT_EQ("STORAGE_ERROR", rejected.at("error").at("code"));
+    EXPECT_TRUE(m_engine->Scan("").empty());
+}
+
+/// Production defaults grant no user access and never complete bootstrap.
+TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsOnlyPosRoles)
 {
     RegisterMode(DeploymentMode::Production);
     init_identity_overrides(&m_pm, m_locator);
 
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
-    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    EXPECT_EQ(2u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string marker;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker))
-        << "nothing at all may be written in production mode";
+        << "role provisioning must not mark bootstrap complete";
 }
 
 /// The mode gate gates BOTH directions: Test mode authorization runs the
@@ -2680,7 +2777,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapCreatesAdminRoleAndM
         }
     }
     EXPECT_EQ(1u, usersWithEmail) << "the bootstrap must be idempotent";
-    EXPECT_EQ(1u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    EXPECT_EQ(3u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string markerStill;
     EXPECT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), markerStill));
 }
@@ -2735,7 +2832,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapWithoutEnvCreatesNot
 
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
-    EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).empty());
+    EXPECT_EQ(2u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string marker;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker));
 }
