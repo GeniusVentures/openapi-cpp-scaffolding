@@ -46,7 +46,7 @@ protected:
 
     IStorageEngine* m_storage = nullptr;
 
-    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}"}))
+    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/pin-login", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}", "/api/v1/users/{userId}/pin"}))
 
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
@@ -191,6 +191,47 @@ protected:
         pagination["has_more"] = false;
         response["pagination"] = pagination;
         return HandlerResult::Ok(response.dump());
+    }
+
+///
+/// CRUD handler for pinLogin — create a new pin-login entity
+///
+    virtual HandlerResult pinLogin(
+        const RequestContext& ctx,
+        const std::string& /*method*/,
+        const std::string& /*urlPath*/,
+        const std::string& body)
+    {
+        try
+        {
+            json requestData = json::parse(body);
+            std::string id = GenerateUuid();
+            requestData["id"] = id;
+            requestData["tenant_id"] = ctx.tenantId;
+            requestData["organization_id"] = ctx.organizationId;
+            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["updated_at"] = requestData["created_at"];
+
+            auto keyResult = KeyBuilder::Build("identity", "pin-login", id);
+            if (!keyResult.has_value())
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
+            }
+            std::string key = keyResult.value();
+
+            if (!m_storage->Put(key, requestData.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+            }
+            return HandlerResult::Ok(requestData.dump());
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
     }
 
 ///
@@ -622,6 +663,58 @@ protected:
         return HandlerResult::NoContent();
     }
 
+///
+/// CRUD handler for setUserPin — update an existing pin entity
+///
+    virtual HandlerResult setUserPin(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
+
+        auto keyResult = KeyBuilder::Build("identity", "pin", id);
+        if (!keyResult.has_value())
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+        }
+        std::string key = keyResult.value();
+
+        std::string existing;
+        switch (m_storage->TryGet(key, existing))
+        {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
+        }
+
+        try
+        {
+            json updated = json::parse(existing);
+            updated.update(json::parse(body));
+            updated["updated_at"] = GetCurrentTimestamp();
+
+            if (!m_storage->Put(key, updated.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
+            }
+            return HandlerResult::NoContent();
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
         pm->RegisterTypedHandler("POST", "/api/v1/auth/login", "login",
@@ -635,6 +728,10 @@ protected:
         pm->RegisterTypedHandler("GET", "/api/v1/auth/me", "getCurrentUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getCurrentUser(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("POST", "/api/v1/auth/pin-login", "pinLogin",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return pinLogin(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
         pm->RegisterTypedHandler("POST", "/api/v1/auth/refresh", "refreshToken",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
@@ -679,6 +776,10 @@ protected:
         pm->RegisterTypedHandler("DELETE", "/api/v1/users/{userId}", "deleteUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteUser(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("PUT", "/api/v1/users/{userId}/pin", "setUserPin",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return setUserPin(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
     }
 

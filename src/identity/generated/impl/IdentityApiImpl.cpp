@@ -120,7 +120,13 @@ void IdentityApiImpl::login(const LoginRequest &loginRequest, Pistache::Http::Re
 void IdentityApiImpl::logout(const HttpBearerToken &bearerToken, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response) {
     response.send(Pistache::Http::Code::Ok, "Do some magic\n");
 }
+void IdentityApiImpl::pin_login(const PinLoginRequest &pinLoginRequest, Pistache::Http::ResponseWriter &response) {
+    response.send(Pistache::Http::Code::Ok, "Do some magic\n");
+}
 void IdentityApiImpl::refresh_token(const RefreshTokenRequest &refreshTokenRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, Pistache::Http::ResponseWriter &response) {
+    response.send(Pistache::Http::Code::Ok, "Do some magic\n");
+}
+void IdentityApiImpl::set_user_pin(const HttpBearerToken &bearerToken, const std::string &userId, const SetPinRequest &setPinRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response) {
     response.send(Pistache::Http::Code::Ok, "Do some magic\n");
 }
 void IdentityApiImpl::update_role(const HttpBearerToken &bearerToken, const std::string &roleId, const RoleUpdate &roleUpdate, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response) {
