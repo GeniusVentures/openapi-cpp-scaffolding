@@ -212,6 +212,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kPinLoginRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -737,7 +743,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kSetUserPinRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -826,6 +839,9 @@ public:
     /// Request schema of login from the spec, checked before anything is stored
     static constexpr const char* kLoginRequestSchema = R"json({"type":"object","required":["email","password"],"properties":{"email":{"type":"string"},"password":{"type":"string"},"mfa_code":{"type":"string","nullable":true}}})json";
 
+    /// Request schema of pinLogin from the spec, checked before anything is stored
+    static constexpr const char* kPinLoginRequestSchema = R"json({"type":"object","required":["pin"],"properties":{"pin":{"type":"string"}}})json";
+
     /// Request schema of refreshToken from the spec, checked before anything is stored
     static constexpr const char* kRefreshTokenRequestSchema = R"json({"type":"object","required":["refresh_token"],"properties":{"refresh_token":{"type":"string"}}})json";
 
@@ -840,6 +856,9 @@ public:
 
     /// Request schema of updateUser from the spec, checked before anything is stored
     static constexpr const char* kUpdateUserRequestSchema = R"json({"type":"object","properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["invited","active","disabled","locked"]}}})json";
+
+    /// Request schema of setUserPin from the spec, checked before anything is stored
+    static constexpr const char* kSetUserPinRequestSchema = R"json({"type":"object","required":["pin"],"properties":{"pin":{"type":"string"}}})json";
 
     ~IdentityPlugin() override = default;
 
