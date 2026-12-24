@@ -1446,7 +1446,9 @@ auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::s
  * with the remaining attempts, and the fifth answers PIN_LOCKED with the
  * lock's end. A correct PIN clears the counter before the mint; a commit
  * the session store refuses puts it back and spends, a failed mint leaves
- * it cleared. Email and password sign-in is untouched.
+ * it cleared. One hold of the mutex spans that decision, the mint and the
+ * spend, so competing PIN requests decide in turn. Email and password
+ * sign-in is untouched.
  */
 static HandlerResult
 auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
@@ -1510,27 +1512,27 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
             return SpendPinAttemptLocked();
         }
 
+        // One hold from the decision through the mint: no other PIN request
+        // lands between the clear and a refused commit's spend.
+        std::lock_guard<std::mutex> pinLock(s_pinMutex);
         PinLoginState state;
-        {
-            std::lock_guard<std::mutex> pinLock(s_pinMutex);
-            if (!TryReadPinStateLocked(state))
-                return StorageErrorResult("Failed to store entity");
-            if (IsPinLocked(state))
-                return PinLockedResult(state);
-            // The row was verified outside the mutex. A rotation or a
-            // removal commits its index change under this same mutex, so
-            // a PIN that no longer maps to this user is a wrong PIN.
-            std::string ownerNow;
-            const ReadResult ownerProbe = s_storage->TryGet(indexKey.value(), ownerNow);
-            if (ownerProbe == ReadResult::Error)
-                return StorageErrorResult("Failed to store entity");
-            if (ownerProbe != ReadResult::Found || ownerNow != ownerId)
-                return SpendPinAttemptLocked();
-            // The counter dies before the mint, so a failed clear refuses
-            // without a session.
-            if (state.present && !s_storage->Delete(PinStateKey().value()))
-                return StorageErrorResult("Failed to store entity");
-        }
+        if (!TryReadPinStateLocked(state))
+            return StorageErrorResult("Failed to store entity");
+        if (IsPinLocked(state))
+            return PinLockedResult(state);
+        // The row was verified outside the mutex. A rotation or a removal
+        // commits its index change under this same mutex, so a PIN that no
+        // longer maps to this user is a wrong PIN.
+        std::string ownerNow;
+        const ReadResult ownerProbe = s_storage->TryGet(indexKey.value(), ownerNow);
+        if (ownerProbe == ReadResult::Error)
+            return StorageErrorResult("Failed to store entity");
+        if (ownerProbe != ReadResult::Found || ownerNow != ownerId)
+            return SpendPinAttemptLocked();
+        // The counter dies before the mint, so a failed clear refuses
+        // without a session.
+        if (state.present && !s_storage->Delete(PinStateKey().value()))
+            return StorageErrorResult("Failed to store entity");
 
         const SessionMintResult minted = MintSession(ownerId, user);
         switch (minted.status)
@@ -1540,15 +1542,8 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
         case SessionMintStatus::CommitDenied:
             // The account vanished or was disabled between the check and
             // the serialized commit — indistinguishable from a wrong PIN,
-            // and it counts together with the failures before the clear. A
-            // record written since that clear is the live counter.
-            {
-                std::lock_guard<std::mutex> pinLock(s_pinMutex);
-                PinLoginState current;
-                if (!TryReadPinStateLocked(current))
-                    return StorageErrorResult("Failed to store entity");
-                return SpendPinAttemptLocked(current.present ? current : state);
-            }
+            // and it counts together with the failures before the clear.
+            return SpendPinAttemptLocked(state);
         case SessionMintStatus::MintFailed:
             return TokenMintFailedResult();
         case SessionMintStatus::StorageError:

@@ -62,6 +62,7 @@ namespace fs = std::filesystem;
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4825,6 +4826,8 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExpo
 static const std::string kPinFixtureEmail = "pin_user_0000@touchpos.local";
 static const std::string kPinFixturePin   = "0000";
 constexpr long long       kPinLockSeconds = 60;
+/// How long a competing request gets to answer while another one is parked.
+constexpr auto kCompetitorAnswerBound = std::chrono::milliseconds(300);
 
 /// The one site-wide attempt record.
 static std::string PinLoginStateKey()
@@ -5091,6 +5094,12 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_hideAfterNextKey = key;
     }
+    /// Park the next read of exactly this key that is hidden until Release().
+    void BlockNextHiddenReadOf(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_blockHiddenReadKey = key;
+    }
     void UnhideReadsOf(const std::string& key)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -5185,6 +5194,10 @@ private:
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_hiddenKeys.count(key) != 0)
         {
+            if (ConsumeIfEqual(m_blockHiddenReadKey, key))
+            {
+                ParkLocked(lock);
+            }
             return ReadGate::Hidden;
         }
         if (ConsumeIfEqual(m_hideAfterNextKey, key))
@@ -5251,6 +5264,7 @@ private:
     std::string         m_failReadKey;
     std::string         m_failBatchKey;
     std::string         m_hideAfterNextKey;
+    std::string m_blockHiddenReadKey;
     std::set<std::string> m_hiddenKeys;
 };
 
@@ -5748,6 +5762,70 @@ TEST_F(AuthLoginTest, PinLogin_CommitDeniedAfterFailures_LocksFromTheExistingCou
     EXPECT_EQ(5, record.at("attempts").get<int>()) << "the earlier failures must not be forgotten";
     EXPECT_GT(record.at("locked_until").get<long long>(), NowEpoch());
     EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_CommitPending_CompetingDecisionsWait)
+{
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+    ASSERT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(4, 0)));
+
+    // The correct PIN parks at the session commit, after its clear, with the
+    // account gone by then. A wrong PIN and a sign-in on another account
+    // start meanwhile: neither may decide against the cleared counter.
+    gate.HideReadsOfAfterNext(UserKeyOf(fixtureId));
+    gate.BlockNextHiddenReadOf(UserKeyOf(fixtureId));
+    auto first = std::async(std::launch::async,
+                            [&]
+                            {
+                                return PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+                            });
+    if (!gate.WaitUntilBlocked())
+    {
+        gate.Release();
+        FAIL() << "the verified try never reached the session commit: " << first.get();
+    }
+    auto wrong = std::async(std::launch::async,
+                            [&]
+                            {
+                                return PinLoginRaw(m_pm, m_ctx, "1111");
+                            });
+    EXPECT_EQ(std::future_status::timeout, wrong.wait_for(kCompetitorAnswerBound))
+        << "a wrong PIN answered while the first request stood at its commit";
+    auto other = std::async(std::launch::async,
+                            [&]
+                            {
+                                return PinLoginRaw(m_pm, m_ctx, "8765");
+                            });
+    EXPECT_EQ(std::future_status::timeout, other.wait_for(kCompetitorAnswerBound))
+        << "a sign-in on another account answered while the first request stood at its commit";
+    gate.Release();
+    const std::string firstAnswer = first.get();
+    const std::string wrongAnswer = wrong.get();
+    const std::string otherAnswer = other.get();
+
+    // The parked request decides first: its refused commit is the fifth
+    // denial, and the two behind it answer that same live lock.
+    EXPECT_EQ("PIN_LOCKED", DenialCode(firstAnswer)) << firstAnswer;
+    EXPECT_EQ("PIN_LOCKED", DenialCode(wrongAnswer)) << wrongAnswer;
+    EXPECT_EQ("PIN_LOCKED", DenialCode(otherAnswer)) << otherAnswer;
+    EXPECT_EQ(DenialSummary(firstAnswer), DenialSummary(wrongAnswer)) << "the deadline must not move";
+    EXPECT_EQ(DenialSummary(firstAnswer), DenialSummary(otherAnswer));
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    const json record = json::parse(state);
+    EXPECT_EQ(5, record.at("attempts").get<int>());
+    EXPECT_GT(record.at("locked_until").get<long long>(), NowEpoch());
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+    EXPECT_FALSE(HasSessionRecord(*m_engine, "user-second-002")) << "no sign-in may complete behind the lock";
 }
 
 TEST_F(AuthLoginTest, PinLogin_StateRecordTheWriterNeverWrote_FailsClosed)
