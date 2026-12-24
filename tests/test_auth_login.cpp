@@ -1058,9 +1058,9 @@ TEST_F(AuthLoginTest, UsersList_Pagination_LimitParsingCapAndFallbacks)
 {
     RegisterStubUsersList();
     init_identity_overrides(&m_pm, m_locator);
-    // 110 raw users + SetUp's user-test-001 = 111 — enough to observe the
-    // limit=100 cap, not just the default.
-    for (int i = 0; i < 110; ++i)
+    // 260 raw users + SetUp's user-test-001 = 261 — enough to observe the
+    // limit=250 cap (the contract's maximum), not just the default.
+    for (int i = 0; i < 260; ++i)
     {
         char id[32];
         std::snprintf(id, sizeof(id), "user-cap-%03d", i);
@@ -1075,10 +1075,10 @@ TEST_F(AuthLoginTest, UsersList_Pagination_LimitParsingCapAndFallbacks)
                               resp.at("pagination").at("limit").get<unsigned int>());
     };
 
-    // Cap: limit=200 serves at most 100 and reports the effective limit.
-    auto [capped, capLimit] = dataSizeFor("limit=200");
-    EXPECT_EQ(100u, capped);
-    EXPECT_EQ(100u, capLimit);
+    // Cap: limit=300 serves at most 250 and reports the effective limit.
+    auto [capped, capLimit] = dataSizeFor("limit=300");
+    EXPECT_EQ(250u, capped);
+    EXPECT_EQ(250u, capLimit);
 
     // Fallbacks: non-numeric, negative, and zero all serve the default 50.
     EXPECT_EQ(50u, dataSizeFor("limit=abc").first);

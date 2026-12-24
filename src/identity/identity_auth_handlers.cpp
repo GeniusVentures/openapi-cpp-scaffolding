@@ -1573,7 +1573,8 @@ static HandlerResult users_create(const RequestContext& ctx,
 // ============================================================================
 
 static constexpr unsigned int kListDefaultLimit = 50;
-static constexpr unsigned int kListMaxLimit     = 100;
+// The contract's maximum for ?limit on every list route.
+static constexpr unsigned int kListMaxLimit     = 250;
 
 /// Parsed ?limit=&cursor= query of a paginated list route.
 struct ListPageQuery
