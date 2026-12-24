@@ -83,25 +83,33 @@ endif()
 # Identity compiles in standalone mode too and needs the POS capability wire
 # names; the Restaurant spec (three levels up in a parent checkout) owns the
 # vocabulary. A bare clone has no such spec: configure then only reports it,
-# the header is not generated and the POS role seeding compiles out. A spec
-# passed explicitly through the cached POS_CAPABILITIES_SPEC must exist.
+# the header is not generated and the POS role seeding compiles out. Only an
+# empty POS_CAPABILITIES_SPEC selects that default; any value a caller passes,
+# even the default path itself, must exist.
 set(_pos_default_spec "${CMAKE_CURRENT_LIST_DIR}/../../../api-specs/restaurant_openapi.json")
-set(POS_CAPABILITIES_SPEC "${_pos_default_spec}"
-    CACHE FILEPATH "Restaurant OpenAPI spec owning the POS capability vocabulary")
+set(POS_CAPABILITIES_SPEC ""
+    CACHE FILEPATH "Restaurant OpenAPI spec owning the POS capability vocabulary (empty: the parent checkout's)")
+if(POS_CAPABILITIES_SPEC STREQUAL "")
+    set(_pos_spec "${_pos_default_spec}")
+    set(_pos_spec_required FALSE)
+else()
+    set(_pos_spec "${POS_CAPABILITIES_SPEC}")
+    set(_pos_spec_required TRUE)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/PosCapabilities.cmake)
-if(EXISTS "${POS_CAPABILITIES_SPEC}")
-    scaffold_generate_pos_capabilities("${POS_CAPABILITIES_SPEC}" "${CMAKE_BINARY_DIR}/pos")
+if(EXISTS "${_pos_spec}")
+    scaffold_generate_pos_capabilities("${_pos_spec}" "${CMAKE_BINARY_DIR}/pos")
     # Standalone has no parent wiring that already depends on the spec, so a
     # spec edit must reconfigure this tree for the constants header to
     # regenerate.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${POS_CAPABILITIES_SPEC}")
-elseif(POS_CAPABILITIES_SPEC STREQUAL _pos_default_spec)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_pos_spec}")
+elseif(_pos_spec_required)
+    message(FATAL_ERROR "POS capability spec not found: ${_pos_spec}")
+else()
     message(STATUS
-        "POS capability spec not found at '${POS_CAPABILITIES_SPEC}': the header is not "
+        "POS capability spec not found at '${_pos_spec}': the header is not "
         "generated and POS role seeding is compiled out. Pass "
         "-DPOS_CAPABILITIES_SPEC=<repo>/api-specs/restaurant_openapi.json to enable it.")
-else()
-    message(FATAL_ERROR "POS capability spec not found: ${POS_CAPABILITIES_SPEC}")
 endif()
 
 # --- thirdparty resolution ----------------------------------------------------
