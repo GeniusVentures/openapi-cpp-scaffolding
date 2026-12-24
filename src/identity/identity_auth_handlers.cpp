@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <map>
@@ -126,20 +127,23 @@ static constexpr int kMaxPasswordIterations = 1000000;
  * corrupt row could still verify against a valid hash. Only a MISSING key
  * falls back to PasswordHash's default count.
  */
-static PasswordHash BuildStoredHash(const json& u)
+static PasswordHash BuildStoredHashOf(const json& u,
+                                      const char*   hashField,
+                                      const char*   saltField,
+                                      const char*   iterationsField)
 {
     try
     {
         PasswordHash s;
-        if (!u.contains("password_hash") || !u.contains("password_salt")) return s;
-        auto hb = HexDecode(u["password_hash"].get<std::string>());
-        auto sb = HexDecode(u["password_salt"].get<std::string>());
+        if (!u.contains(hashField) || !u.contains(saltField)) return s;
+        auto hb = HexDecode(u[hashField].get<std::string>());
+        auto sb = HexDecode(u[saltField].get<std::string>());
         s.hash.assign(hb.begin(), hb.end()); s.salt.assign(sb.begin(), sb.end());
-        if (!u.contains("password_iterations")) return s;
+        if (!u.contains(iterationsField)) return s;
         // Narrow through int64 BEFORE the range check so an oversized
         // unsigned count can only land out of range (negative on every
         // two's-complement toolchain), never wrap back into [1, max].
-        const json& iterations = u["password_iterations"];
+        const json& iterations = u[iterationsField];
         if (!iterations.is_number_integer())
         {
             return PasswordHash{};
@@ -158,7 +162,26 @@ static PasswordHash BuildStoredHash(const json& u)
     }
 }
 
-static void StripPasswordFields(json& u) noexcept { u.erase("password_hash"); u.erase("password_salt"); u.erase("password_iterations"); }
+static PasswordHash BuildStoredHash(const json& u)
+{
+    return BuildStoredHashOf(u, "password_hash", "password_salt", "password_iterations");
+}
+
+static PasswordHash BuildStoredPinHash(const json& u)
+{
+    return BuildStoredHashOf(u, "pin_hash", "pin_salt", "pin_iterations");
+}
+
+static void StripPasswordFields(json& u) noexcept
+{
+    u.erase("password_hash");
+    u.erase("password_salt");
+    u.erase("password_iterations");
+    u.erase("pin_hash");
+    u.erase("pin_salt");
+    u.erase("pin_iterations");
+    u.erase("pin_index_token");
+}
 
 // ============================================================================
 // Role contract (regenerated Dart client — checked deserialization)
@@ -228,6 +251,11 @@ static auto EmailIndexKey(const std::string& email)
 static std::string ErrorEnvelope(const char* code, const std::string& message)
 {
     return json{{"error", {{"code", code}, {"message", message}}}}.dump();
+}
+
+static std::string ErrorEnvelope(const char* code, const std::string& message, const json& details)
+{
+    return json{{"error", {{"code", code}, {"message", message}, {"details", details}}}}.dump();
 }
 
 static HandlerResult InvalidRequestResult(const std::string& message)
@@ -300,6 +328,194 @@ static HandlerResult InvalidRefreshTokenResult()
     static constexpr const char* kInvalidRefreshEnvelope =
         R"({"error":{"code":"INVALID_TOKEN","message":"Refresh token is no longer valid"}})";
     return HandlerResult::Failure(ResultCategory::Unauthenticated, kInvalidRefreshEnvelope);
+}
+
+// ============================================================================
+// PIN sign-in: the server-owned attempt limit and the PIN index
+// ============================================================================
+
+static constexpr int       kPinMaxAttempts = 5;
+static constexpr long long kPinLockSeconds = 60;
+static constexpr size_t    kPinLength      = 4;
+
+/// The one site-wide attempt record. ponytail: site-wide until devices are
+/// enrolled with their own identities; then the counter moves to a
+/// per-device record keyed by that identity — the storage shape does not
+/// change.
+struct PinLoginState
+{
+    int       attempts         = 0;
+    long long lockedUntilEpoch = 0;
+    bool      present          = false;
+};
+
+/// Serializes every PIN-state read-modify-write (taken after s_roleMutationMutex).
+static std::mutex s_pinMutex;
+
+static auto PinStateKey() -> decltype(KeyBuilder::Build("identity", "pin_login_state", "site"))
+{
+    return KeyBuilder::Build("identity", "pin_login_state", "site");
+}
+
+/// The index token of a PIN is a secret-keyed digest, so the keyspace never
+/// carries a PIN. ponytail: whoever holds the database AND the secret can
+/// enumerate the 10 000 tokens; rotating the secret invalidates every
+/// index key.
+static std::string PinIndexToken(const std::string& pin)
+{
+    return Sha256Hex("identity:pin_index:v1:" + s_jwtSecret + pin);
+}
+
+static auto PinIndexKey(const std::string& pin)
+    -> decltype(KeyBuilder::Build("identity", "users_by_pin", pin))
+{
+    return KeyBuilder::Build("identity", "users_by_pin", PinIndexToken(pin));
+}
+
+static bool IsValidPin(const std::string& pin) noexcept
+{
+    if (pin.size() != kPinLength) { return false; }
+    for (const char c : pin)
+    {
+        if (c < '0' || c > '9') { return false; }
+    }
+    return true;
+}
+
+static long long NowEpoch() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+/// RFC 3339 UTC stamp by calendar arithmetic — no shared tm state, so
+/// concurrent lock answers are safe.
+static std::string UtcStamp(long long epochSeconds) noexcept
+{
+    long long days = epochSeconds / 86400;
+    long long secs = epochSeconds % 86400;
+    if (secs < 0) { secs += 86400; --days; }
+    days += 719468;
+    const long long era = (days >= 0 ? days : days - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(days - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const long long y = static_cast<long long>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned m = mp < 10 ? mp + 3 : mp - 9;
+    const int year = static_cast<int>(y + (m <= 2));
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02u:%02u:%02uZ",
+                  year, m, d, static_cast<unsigned>(secs / 3600),
+                  static_cast<unsigned>((secs / 60) % 60), static_cast<unsigned>(secs % 60));
+    return buffer;
+}
+
+/// Requires s_pinMutex. An unreadable or corrupt record fails closed.
+static bool TryReadPinStateLocked(PinLoginState& state)
+{
+    state = PinLoginState{};
+    const auto key = PinStateKey();
+    if (!key.has_value()) { return false; }
+    std::string stored;
+    const ReadResult probe = s_storage->TryGet(key.value(), stored);
+    if (probe == ReadResult::NotFound) { return true; }
+    if (probe != ReadResult::Found) { return false; }
+    try
+    {
+        const json record = json::parse(stored);
+        if (!record.is_object() || !record.contains("attempts") || !record.contains("locked_until") ||
+            !record.at("attempts").is_number_integer() || !record.at("locked_until").is_number_integer())
+        {
+            return false;
+        }
+        const long long attempts = record.at("attempts").get<long long>();
+        state.lockedUntilEpoch = record.at("locked_until").get<long long>();
+        if (attempts < 0 || state.lockedUntilEpoch < 0) { return false; }
+        state.attempts = static_cast<int>(attempts);
+        state.present  = true;
+        return true;
+    }
+    catch (const json::exception&)
+    {
+        return false;
+    }
+}
+
+static bool IsPinLocked(const PinLoginState& state) noexcept
+{
+    return NowEpoch() < state.lockedUntilEpoch;
+}
+
+static std::string PinStateRecord(const PinLoginState& state)
+{
+    return json{{"attempts", state.attempts}, {"locked_until", state.lockedUntilEpoch}}.dump();
+}
+
+static HandlerResult InvalidPinResult(int attemptsRemaining)
+{
+    const json details = {{"attempts_remaining", attemptsRemaining}};
+    return HandlerResult::Failure(ResultCategory::Unauthenticated,
+                                  ErrorEnvelope("INVALID_PIN", "Invalid PIN", details));
+}
+
+/// Formatted from the STORED epoch, so every contender denied by one lock
+/// sees a byte-identical body.
+static HandlerResult PinLockedResult(const PinLoginState& state)
+{
+    const json details = {{"attempts_remaining", 0}, {"locked_until", UtcStamp(state.lockedUntilEpoch)}};
+    return HandlerResult::Failure(ResultCategory::Unauthenticated,
+                                  ErrorEnvelope("PIN_LOCKED", "Too many incorrect PIN attempts", details));
+}
+
+/// Requires s_pinMutex. Spends one attempt; the fifth writes the lock in the
+/// same Put. An expired lock resets the counter first.
+static HandlerResult SpendPinAttemptLocked()
+{
+    PinLoginState state;
+    if (!TryReadPinStateLocked(state))
+    {
+        return StorageErrorResult("Failed to store entity");
+    }
+    if (IsPinLocked(state))
+    {
+        return PinLockedResult(state);
+    }
+    if (state.lockedUntilEpoch != 0)
+    {
+        state.attempts = 0;
+        state.lockedUntilEpoch = 0;
+    }
+    state.present = true;
+    ++state.attempts;
+    if (state.attempts >= kPinMaxAttempts)
+    {
+        state.lockedUntilEpoch = NowEpoch() + kPinLockSeconds;
+    }
+    if (!s_storage->Put(PinStateKey().value(), PinStateRecord(state)))
+    {
+        return StorageErrorResult("Failed to store entity");
+    }
+    return state.lockedUntilEpoch != 0 ? PinLockedResult(state)
+                                        : InvalidPinResult(kPinMaxAttempts - state.attempts);
+}
+
+/// One home for the stored password material: the hex-encoded PBKDF2 fields.
+static void StampPasswordFields(json& u, const PasswordHash& hash)
+{
+    u["password_hash"]       = HexEncode(std::string(hash.hash.begin(), hash.hash.end()));
+    u["password_salt"]       = HexEncode(std::string(hash.salt.begin(), hash.salt.end()));
+    u["password_iterations"] = hash.iterations;
+}
+
+/// One home for the stored PIN material: PBKDF2 fields plus the index token.
+static void StampPinFields(json& u, const PasswordHash& hash, const std::string& pin)
+{
+    u["pin_hash"]        = HexEncode(std::string(hash.hash.begin(), hash.hash.end()));
+    u["pin_salt"]        = HexEncode(std::string(hash.salt.begin(), hash.salt.end()));
+    u["pin_iterations"]  = hash.iterations;
+    u["pin_index_token"] = PinIndexToken(pin);
 }
 
 /**
@@ -1071,6 +1287,54 @@ static json DefaultAdminRoles()
                              {"scope",            kRoleDefaultScope}}});
 }
 
+enum class SessionMintStatus { Ok, CommitDenied, MintFailed, StorageError };
+
+struct SessionMintResult
+{
+    SessionMintStatus status;
+    std::string       body;
+};
+
+/// The one mint path shared by the password and PIN sign-ins: live-role
+/// permissions, the access + rotating refresh pair, and the serialized
+/// session commit (D-02, latest-login-wins).
+static SessionMintResult MintSession(const std::string& userId, const json& user)
+{
+    const std::string sessionId = GenerateSessionId();
+    if (sessionId.empty())
+    {
+        return {SessionMintStatus::MintFailed, {}};
+    }
+    const std::string tenantId = user.value("tenant_id", "");
+    const std::string orgId    = user.value("organization_id", "");
+    std::vector<std::string> permissions = ResolveLivePermissions(user, *s_storage);
+    std::string tok = CreateJwtToken(s_jwtSecret, userId, tenantId, orgId, kTokenExpirySeconds, permissions, sessionId);
+    if (tok.empty())
+    {
+        return {SessionMintStatus::MintFailed, {}};
+    }
+    std::string refreshTok;
+    json sessionRecord;
+    if (IssueRefreshToken(userId, tenantId, orgId, sessionId, refreshTok, sessionRecord))
+    {
+        return {SessionMintStatus::MintFailed, {}};
+    }
+    const SessionMutationResult committed = s_sessionStore->ReplaceSession(userId, sessionRecord);
+    if (committed == SessionMutationResult::NoMatch)
+    {
+        return {SessionMintStatus::CommitDenied, {}};
+    }
+    if (committed == SessionMutationResult::StorageError)
+    {
+        return {SessionMintStatus::StorageError, {}};
+    }
+    json u = user;
+    StripPasswordFields(u);
+    NormalizeEmbeddedRoles(u);
+    json r; r["access_token"]=tok; r["refresh_token"]=refreshTok; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
+    return {SessionMintStatus::Ok, r.dump()};
+}
+
 static HandlerResult
 auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
 {
@@ -1133,43 +1397,133 @@ auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::s
         if (u.value("status", std::string()) != kUserStatusActive)
             return InvalidCredentialsResult();
 
-        const std::string sessionId = GenerateSessionId();
-        if (sessionId.empty())
-            return TokenMintFailedResult();
-
-        // A-05: resolve the minted token's permissions from the LIVE role
-        // records through the ONE live-resolution owner — never the user
-        // doc's embedded snapshots (display data only).
-        std::vector<std::string> permissions = ResolveLivePermissions(u, *s_storage);
-        std::string tok = CreateJwtToken(s_jwtSecret, userId, u.value("tenant_id",""), u.value("organization_id",""), kTokenExpirySeconds, permissions, sessionId);
-        if (tok.empty())
-            return TokenMintFailedResult();
-
-        // D-04/D-15: login issues the access + rotating refresh pair; the
-        // record write goes through the ONE serialized mechanism (D-02) —
-        // latest-login-wins, invalidating any previous login's session.
-        std::string refreshTok;
-        json sessionRecord;
-        if (auto err = IssueRefreshToken(userId, u.value("tenant_id",""), u.value("organization_id",""), sessionId, refreshTok, sessionRecord))
-            return *err;
-
-        const SessionMutationResult committed = s_sessionStore->ReplaceSession(userId, sessionRecord);
-        if (committed == SessionMutationResult::NoMatch)
+        const SessionMintResult minted = MintSession(userId, u);
+        switch (minted.status)
         {
-            // The account was deleted or disabled between the credential
-            // check and the serialized commit (P-11) — same denial envelope,
-            // nothing written.
+        case SessionMintStatus::Ok:
+            return HandlerResult::Ok(minted.body);
+        case SessionMintStatus::CommitDenied:
             return InvalidCredentialsResult();
-        }
-        if (committed == SessionMutationResult::StorageError)
-        {
+        case SessionMintStatus::MintFailed:
+            return TokenMintFailedResult();
+        case SessionMintStatus::StorageError:
             return StorageErrorResult("Failed to store entity");
         }
+        return TokenMintFailedResult();
+    }
+    catch (const json::parse_error&)
+    {
+        return ParseErrorResult();
+    }
+    catch (const json::exception&)
+    {
+        return InvalidRequestResult("Request body fields have invalid types");
+    }
+}
 
-        StripPasswordFields(u);
-        NormalizeEmbeddedRoles(u);
-        json r; r["access_token"]=tok; r["refresh_token"]=refreshTok; r["token_type"]="Bearer"; r["expires_in"]=kTokenExpirySeconds; r["user"]=u; r["permissions"]=permissions;
-        return HandlerResult::Ok(r.dump());
+/**
+ * @brief      PIN sign-in (issue 101): one server-owned attempt limit
+ *
+ * Five wrong PINs stop PIN sign-in for the whole site for kPinLockSeconds;
+ * the counter and the lock live in ONE record under s_pinMutex, so a reload
+ * or a second device changes nothing. A malformed PIN spends nothing. Every
+ * denial — wrong PIN, unknown PIN, disabled account, a vanished account at
+ * the serialized commit — answers the byte-identical INVALID_PIN envelope
+ * with the remaining attempts, and the fifth answers PIN_LOCKED with the
+ * lock's end. A correct PIN clears the counter before the mint; a failed
+ * mint never restores it. Email and password sign-in is untouched.
+ */
+static HandlerResult
+auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
+{
+    try
+    {
+        const json req = json::parse(body);
+        if (!req.is_object() || !req.contains("pin") || !req.at("pin").is_string())
+            return InvalidRequestResult("PIN is required");
+        const std::string pin = req.at("pin").get<std::string>();
+        if (!IsValidPin(pin))
+            return InvalidRequestResult("PIN must be 4 digits");
+
+        // A locked site answers before any PIN work: no index read, no
+        // KDF, nothing spent.
+        {
+            std::lock_guard<std::mutex> pinLock(s_pinMutex);
+            PinLoginState state;
+            if (!TryReadPinStateLocked(state))
+                return StorageErrorResult("Failed to store entity");
+            if (IsPinLocked(state))
+                return PinLockedResult(state);
+        }
+
+        auto indexKey = PinIndexKey(pin);
+        if (!indexKey.has_value())
+            return StorageErrorResult("Failed to store entity");
+        std::string ownerId;
+        const ReadResult indexProbe = s_storage->TryGet(indexKey.value(), ownerId);
+        if (indexProbe == ReadResult::Error)
+            return StorageErrorResult("Failed to store entity");
+
+        bool accountFound = false;
+        json user;
+        if (indexProbe == ReadResult::Found)
+        {
+            auto userKey = KeyBuilder::Build("identity", "users", ownerId);
+            if (!userKey.has_value())
+                return StorageErrorResult("Failed to store entity");
+            std::string userStr;
+            const ReadResult userProbe = s_storage->TryGet(userKey.value(), userStr);
+            if (userProbe == ReadResult::Error)
+                return StorageErrorResult("Failed to store entity");
+            accountFound = (userProbe == ReadResult::Found);
+            if (accountFound)
+            {
+                // A corrupt row answers like a wrong PIN and spends an
+                // attempt (A-17 deny path, uniform with every other denial).
+                user = json::parse(userStr, nullptr, false);
+                accountFound = user.is_object();
+            }
+        }
+
+        // Equal work for an absent PIN and a wrong one (A-19).
+        const bool pinOk = VerifyPassword(pin, accountFound ? BuildStoredPinHash(user) : kDummyVerificationHash);
+        if (!accountFound || !pinOk || user.value("status", std::string()) != kUserStatusActive)
+        {
+            std::lock_guard<std::mutex> pinLock(s_pinMutex);
+            return SpendPinAttemptLocked();
+        }
+
+        PinLoginState state;
+        {
+            std::lock_guard<std::mutex> pinLock(s_pinMutex);
+            if (!TryReadPinStateLocked(state))
+                return StorageErrorResult("Failed to store entity");
+            if (IsPinLocked(state))
+                return PinLockedResult(state);
+            // The counter dies before the mint; a failed mint never
+            // restores it.
+            if (state.present && !s_storage->Delete(PinStateKey().value()))
+                return StorageErrorResult("Failed to store entity");
+        }
+
+        const SessionMintResult minted = MintSession(ownerId, user);
+        switch (minted.status)
+        {
+        case SessionMintStatus::Ok:
+            return HandlerResult::Ok(minted.body);
+        case SessionMintStatus::CommitDenied:
+            // The account vanished or was disabled between the check and
+            // the serialized commit — indistinguishable from a wrong PIN.
+        {
+            std::lock_guard<std::mutex> pinLock(s_pinMutex);
+            return SpendPinAttemptLocked();
+        }
+        case SessionMintStatus::MintFailed:
+            return TokenMintFailedResult();
+        case SessionMintStatus::StorageError:
+            return StorageErrorResult("Failed to store entity");
+        }
+        return TokenMintFailedResult();
     }
     catch (const json::parse_error&)
     {
@@ -1805,6 +2159,7 @@ static HandlerResult users_update(const RequestContext& ctx,
         return ForbiddenResult("Missing identity:users:write permission");
     }
     std::lock_guard<std::mutex> lock(s_roleMutationMutex);
+    std::lock_guard<std::mutex> pinLock(s_pinMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
@@ -1956,6 +2311,7 @@ static HandlerResult users_delete(const RequestContext& ctx,
         return ForbiddenResult("Missing identity:users:write permission");
     }
     std::lock_guard<std::mutex> lock(s_roleMutationMutex);
+    std::lock_guard<std::mutex> pinLock(s_pinMutex);
     const std::string id = urlPath.substr(urlPath.rfind(kUsersPathSeparator) + 1);
 
     auto keyResult = KeyBuilder::Build("identity", "users", id);
@@ -1985,12 +2341,151 @@ static HandlerResult users_delete(const RequestContext& ctx,
                 deletes.push_back(emailKey.value());
             }
         }
+        // The PIN index dies with the row (issue 101) — the same batch.
+        const std::string pinToken = stored.value("pin_index_token", std::string());
+        if (!pinToken.empty())
+        {
+            auto pinKey = KeyBuilder::Build("identity", "users_by_pin", pinToken);
+            if (pinKey.has_value())
+            {
+                deletes.push_back(pinKey.value());
+            }
+        }
         // D-15c: the session record dies in the SAME batch as the user row
         // and the login index — administrative revocation is atomic with the
         // account removal, through the ONE session-mutation mechanism.
         if (s_sessionStore->RevokeWithUser(id, {}, deletes) != SessionMutationResult::Success)
         {
             return StorageErrorResult("Failed to delete entity");
+        }
+        return HandlerResult::NoContent();
+    }
+    catch (const json::exception&)
+    {
+        return InvalidRequestResult("Stored record is malformed");
+    }
+}
+
+// ============================================================================
+// Users Set PIN Override
+//
+// The one operation that writes PIN material (issue 101): users:write plus
+// the same assignment authority as a role change — the caller may only
+// manage a user whose live grants do not exceed the caller's own. The row
+// and its PIN index move in one batch; the index is the uniqueness
+// constraint.
+// ============================================================================
+
+static HandlerResult users_set_pin(const RequestContext& ctx,
+                                   const std::string& /*method*/,
+                                   const std::string& urlPath,
+                                   const std::string& body)
+{
+    if (!HasPermission(ctx, kPermUsersWrite))
+    {
+        return ForbiddenResult("Missing identity:users:write permission");
+    }
+    static constexpr size_t kPinRouteSuffixLength = 4; // "/pin"
+    const std::string userPath = urlPath.substr(0, urlPath.size() - kPinRouteSuffixLength);
+    const std::string id = userPath.substr(userPath.rfind(kUsersPathSeparator) + 1);
+
+    auto keyResult = KeyBuilder::Build("identity", "users", id);
+    if (!keyResult.has_value())
+    {
+        return InvalidKeyEntityIdResult();
+    }
+    const std::string key = keyResult.value();
+
+    std::string pin;
+    try
+    {
+        const json req = json::parse(body);
+        if (!req.is_object() || !req.contains("pin") || !req.at("pin").is_string())
+            return InvalidRequestResult("PIN is required");
+        pin = req.at("pin").get<std::string>();
+    }
+    catch (const json::parse_error&)
+    {
+        return ParseErrorResult();
+    }
+    catch (const json::exception&)
+    {
+        return InvalidRequestResult("Request body fields have invalid types");
+    }
+    if (!IsValidPin(pin))
+    {
+        return InvalidRequestResult("PIN must be 4 digits");
+    }
+
+    // The KDF runs outside every lock.
+    const PasswordHash pinHash = HashPassword(pin);
+    if (pinHash.salt.empty())
+    {
+        return StorageErrorResult("Failed to update entity");
+    }
+
+    std::lock_guard<std::mutex> lock(s_roleMutationMutex);
+    std::lock_guard<std::mutex> pinLock(s_pinMutex);
+    std::string existing;
+    if (!s_storage->Get(key, existing))
+    {
+        return NotFoundResult("Entity not found");
+    }
+    try
+    {
+        json updated = json::parse(existing);
+        if (RowTenantId(updated) != ctx.tenantId)
+        {
+            return NotFoundResult("Entity not found");
+        }
+        // An unreadable live role is a storage fault, never a grant decision.
+        std::vector<std::string> liveGrants;
+        if (!TryResolveLivePermissions(updated, *s_storage, liveGrants))
+        {
+            return StorageErrorResult("Failed to update entity");
+        }
+        if (auto denial = CheckRoleAssignmentAuthority(ctx,
+                                                       RowTenantId(updated),
+                                                       CollectRoleIds(updated),
+                                                       UnionRolePermissions(updated.value("roles", json::array())),
+                                                       std::string(),
+                                                       std::string()))
+        {
+            return *denial;
+        }
+
+        auto indexKey = PinIndexKey(pin);
+        if (!indexKey.has_value())
+        {
+            return InvalidKeyBuildFailedResult("Failed to build the PIN index key");
+        }
+        std::string owner;
+        const ReadResult indexProbe = s_storage->TryGet(indexKey.value(), owner);
+        if (indexProbe == ReadResult::Error)
+        {
+            return StorageErrorResult("Failed to update entity");
+        }
+        if (indexProbe == ReadResult::Found && owner != id)
+        {
+            return ConflictResult("PIN is already in use");
+        }
+
+        const std::string oldToken = updated.value("pin_index_token", std::string());
+        StampPinFields(updated, pinHash, pin);
+        updated["updated_at"] = GetCurrentTimestamp();
+
+        std::vector<std::string> indexDeletes;
+        if (!oldToken.empty() && oldToken != updated["pin_index_token"].get<std::string>())
+        {
+            auto oldKey = KeyBuilder::Build("identity", "users_by_pin", oldToken);
+            if (oldKey.has_value())
+            {
+                indexDeletes.push_back(oldKey.value());
+            }
+        }
+        if (!s_storage->WriteBatch({{key, updated.dump()}, {indexKey.value(), id}}, indexDeletes))
+        {
+            return StorageErrorResult("Failed to update entity");
         }
         return HandlerResult::NoContent();
     }
@@ -2354,6 +2849,13 @@ static json CanonicalAdminRoleRow()
     return r;
 }
 
+/// The id of a seeded POS role of a tenant (floor, manager) — one home for
+/// the rule, so the PIN fixture resolves the same record the seeder writes.
+static std::string PosRoleId(const std::string& name, const std::string& tenantId)
+{
+    return name + "role" + HexEncode(tenantId);
+}
+
 #if __has_include("pos_capabilities.hpp")
 // An empty tenant selects startup backfill. Runtime provisioning only seeds a
 // tenant's first identity transaction, so admin deletions survive until restart.
@@ -2418,7 +2920,7 @@ static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, con
                 permissions.push_back(pos::POS_VIEW_REPORTS);
                 permissions.push_back(pos::POS_CUSTOM_ITEM);
             }
-            const auto id = name + "role" + HexEncode(tenantId);
+            const auto id = PosRoleId(name, tenantId);
             const auto key = KeyBuilder::Build("identity", "roles", id);
             if (!key.has_value())
             {
@@ -2467,6 +2969,191 @@ static void SeedPosDefaults() {}
 
 #endif  // __has_include("pos_capabilities.hpp")
 
+// ============================================================================
+// Touch-pos PIN fixture reconcile (Development/Test only)
+//
+// Phase 25 SCAF-01 handoff (owner directive): this fixture's PHYSICAL
+// RELOCATION to its owning product module is Phase 25's scoped work — do
+// not front-run it here. Its material is one PIN (hash, salt, iterations,
+// index token) behind the server sign-in of issue 101; the pre-101 derived
+// email/password pair is replaced by a random value nobody knows, so an old
+// build's ordinary sign-in fails INVALID_CREDENTIALS instead of bypassing the
+// attempt limit. The fixture's EMAIL CONTAINS the PIN value: identifiers only
+// in log lines — never the email or the PIN (P-05).
+// ============================================================================
+
+static constexpr const char* kPinFixtureEmail          = "pin_user_0000@touchpos.local";
+static constexpr const char* kPinFixturePin            = "0000";
+/// The pre-101 derived password; its presence on a row marks the pair to retire.
+static constexpr const char* kPinFixtureLegacyPassword = "pin_0000";
+static constexpr const char* kPinFixtureTimestamp      = "2026-01-01T00:00:00Z";
+
+/// One idempotent reconcile on every Development/Test start: a fresh row is
+/// created, a pre-101 row is brought to the issue 101 shape, a current row is
+/// left byte-identical. Everything lands in ONE batch, so a failed write
+/// leaves nothing behind.
+static void ReconcilePinFixture()
+{
+    std::lock_guard<std::mutex> pinLock(s_pinMutex);
+    try
+    {
+        auto emailKey = EmailIndexKey(kPinFixtureEmail);
+        if (!emailKey.has_value())
+        {
+            SPDLOG_ERROR("Touch-pos PIN fixture: unusable email index key");
+            return;
+        }
+        std::string id;
+        const ReadResult emailProbe = s_storage->TryGet(emailKey.value(), id);
+        if (emailProbe == ReadResult::Error)
+        {
+            SPDLOG_ERROR("Touch-pos PIN fixture: email index unreadable");
+            return;
+        }
+        const bool emailIndexMissing = (emailProbe == ReadResult::NotFound);
+        if (emailIndexMissing)
+        {
+            id = GenerateUserUuid();
+        }
+
+        auto userKey = KeyBuilder::Build("identity", "users", id);
+        if (!userKey.has_value())
+        {
+            SPDLOG_ERROR("Touch-pos PIN fixture: unusable user key");
+            return;
+        }
+
+        bool freshRow = emailIndexMissing;
+        json u;
+        if (!freshRow)
+        {
+            std::string stored;
+            const ReadResult userProbe = s_storage->TryGet(userKey.value(), stored);
+            if (userProbe == ReadResult::Error)
+            {
+                SPDLOG_ERROR("Touch-pos PIN fixture: user row unreadable");
+                return;
+            }
+            freshRow = (userProbe == ReadResult::NotFound);
+            if (!freshRow)
+            {
+                u = json::parse(stored, nullptr, false);
+                if (!u.is_object())
+                {
+                    SPDLOG_ERROR("Touch-pos PIN fixture: user row malformed");
+                    return;
+                }
+            }
+        }
+
+        bool needsWrite = freshRow;
+        if (freshRow)
+        {
+            u["id"]              = id;
+            u["email"]           = kPinFixtureEmail;
+            u["display_name"]    = "Pin User";
+            u["roles"]           = json::array();
+            u["status"]          = kUserStatusActive;
+            u["tenant_id"]       = kRoleDefaultTenantId;
+            u["organization_id"] = kRoleDefaultOrganizationId;
+            u["created_at"]      = kPinFixtureTimestamp;
+            u["updated_at"]      = kPinFixtureTimestamp;
+        }
+        if (!u.contains("status"))
+        {
+            // A pre-101 row carries no status; the fixture is an active account.
+            u["status"] = kUserStatusActive;
+            needsWrite  = true;
+        }
+        if (!u.contains("pin_hash") || !u.contains("pin_index_token"))
+        {
+            const PasswordHash pinHash = HashPassword(kPinFixturePin);
+            if (pinHash.salt.empty())
+            {
+                SPDLOG_ERROR("Touch-pos PIN fixture: PIN hashing failed");
+                return;
+            }
+            StampPinFields(u, pinHash, kPinFixturePin);
+            needsWrite = true;
+        }
+        if (freshRow || VerifyPassword(kPinFixtureLegacyPassword, BuildStoredHash(u)))
+        {
+            // A random value nobody knows: the ordinary sign-in is closed for
+            // this fixture from here on.
+            const PasswordHash password = HashPassword(GenerateSessionId());
+            if (password.salt.empty())
+            {
+                SPDLOG_ERROR("Touch-pos PIN fixture: password hashing failed");
+                return;
+            }
+            StampPasswordFields(u, password);
+            needsWrite = true;
+        }
+        const std::vector<std::string> roleIds = CollectRoleIds(u);
+        if (freshRow || std::find(roleIds.begin(), roleIds.end(), std::string(kAdminRoleId)) != roleIds.end())
+        {
+            // The fixture's grant set is the seeded manager role of its tenant.
+            // A missing or malformed role record leaves it role-less — never admin.
+            auto roleKey = KeyBuilder::Build("identity", "roles", PosRoleId("manager", RowTenantId(u)));
+            std::string storedRole;
+            const ReadResult roleProbe = roleKey.has_value()
+                                             ? s_storage->TryGet(roleKey.value(), storedRole)
+                                             : ReadResult::Error;
+            const json manager = (roleProbe == ReadResult::Found)
+                                     ? json::parse(storedRole, nullptr, false)
+                                     : json();
+            if (manager.is_object() && manager.contains("id") && manager.at("id").is_string())
+            {
+                u["roles"] = json::array({manager});
+            }
+            else
+            {
+                u["roles"] = json::array();
+                SPDLOG_ERROR("Touch-pos PIN fixture: manager role missing; seeded without a role");
+            }
+            u.erase("role_ids");
+            u.erase("role");
+            needsWrite = true;
+        }
+        if (!needsWrite)
+        {
+            return;
+        }
+
+        // The index is the uniqueness constraint: a token another user already
+        // holds means the fixture's PIN is taken, so nothing is written.
+        auto pinKey = KeyBuilder::Build("identity", "users_by_pin",
+                                        u.value("pin_index_token", std::string()));
+        std::string owner;
+        const ReadResult indexProbe = pinKey.has_value()
+                                          ? s_storage->TryGet(pinKey.value(), owner)
+                                          : ReadResult::Error;
+        if (indexProbe == ReadResult::Error || (indexProbe == ReadResult::Found && owner != id))
+        {
+            SPDLOG_ERROR("Touch-pos PIN fixture: PIN index unavailable");
+            return;
+        }
+
+        IdentityPuts puts;
+        puts.emplace_back(userKey.value(), u.dump());
+        if (emailIndexMissing)
+        {
+            puts.emplace_back(emailKey.value(), id);
+        }
+        puts.emplace_back(pinKey.value(), id);
+        if (!s_storage->WriteBatch(puts, {}))
+        {
+            SPDLOG_ERROR("Failed to seed the touch-pos PIN user fixture");
+            return;
+        }
+        SPDLOG_INFO("Seeded touch-pos PIN user (dev/test fixture)");
+    }
+    catch (const json::exception&)
+    {
+        SPDLOG_ERROR("Touch-pos PIN fixture: stored row is malformed");
+    }
+}
+
 /**
  * @brief      Validate a stored canonical admin role row before relying on it
  *
@@ -2513,9 +3200,7 @@ static void StampAdminCredential(json& u, const PasswordHash& hash)
     u["status"]              = kUserStatusActive;
     u["tenant_id"]           = kRoleDefaultTenantId;
     u["organization_id"]      = kRoleDefaultOrganizationId;
-    u["password_hash"]       = HexEncode(std::string(hash.hash.begin(), hash.hash.end()));
-    u["password_salt"]        = HexEncode(std::string(hash.salt.begin(), hash.salt.end()));
-    u["password_iterations"] = hash.iterations;
+    StampPasswordFields(u, hash);
 }
 
 /**
@@ -2699,53 +3384,13 @@ static void SeedDevelopmentFixtures()
         }
     }
 
-    // Seed touch-pos PIN quick-login user if absent. Seeded independently of
-    // the empty-DB check so existing dev databases get it too.
-    //
-    // Phase 25 SCAF-01 handoff (owner directive): this fixture's PHYSICAL
-    // RELOCATION to its owning product module is Phase 25's scoped work —
-    // do not front-run it here. This phase's deliverable is the mode gate
-    // (dev/test only) and the never-log rule; the fixture stays in the
-    // scaffold until the touch-pos setup applier receives it.
-    {
-        std::string existingPinUser;
-        auto pk = KeyBuilder::Build("identity", "users_by_email", "pin_user_0000@touchpos.local");
-        if (pk.has_value() && !s_storage->Get(pk.value(), existingPinUser))
-        {
-            auto hr = HashPassword("pin_0000");
-            if (!hr.salt.empty())
-            {
-                json u; u["id"]=GenerateUserUuid(); u["email"]="pin_user_0000@touchpos.local";
-                u["display_name"]="Pin User";
-                StampAdminCredential(u, hr);
-                u["created_at"]="2026-01-01T00:00:00Z"; u["updated_at"]="2026-01-01T00:00:00Z";
-                auto uk = KeyBuilder::Build("identity","users",u["id"].get<std::string>());
-                auto ek = KeyBuilder::Build("identity","users_by_email","pin_user_0000@touchpos.local");
-                if (uk.has_value() && ek.has_value())
-                {
-                    if (s_storage->WriteBatch({{uk.value(),u.dump()},{ek.value(),u["id"].get<std::string>()}},{}))
-                    {
-                        // The fixture's EMAIL CONTAINS the PIN value, so
-                        // logging it would leak the credential (P-05) —
-                        // identifiers only, never the email or the PIN.
-                        SPDLOG_INFO("Seeded touch-pos PIN user (dev/test fixture)");
-                    }
-                    else
-                    {
-                        SPDLOG_ERROR("Failed to seed the touch-pos PIN user fixture");
-                    }
-                }
-            }
-        }
-    }
-
     // Seed the canonical admin role for the admin Role List screen. Nothing
     // else populates the identity/roles prefix (dev.json seeds restaurant
     // fixtures only), so GET /api/v1/roles returned {"data":[]} and the
     // screen rendered empty. Seeded independently of the empty-users check
-    // (PIN-user precedent above) so existing dev databases get the role on
-    // the next server start; guarded by a prefix-empty check plus a Get
-    // probe so repeated starts add nothing.
+    // so existing dev databases get the role on the next server start;
+    // guarded by a prefix-empty check plus a Get probe so repeated starts
+    // add nothing.
     {
         auto rk = KeyBuilder::Build("identity", "roles", kAdminRoleId);
         std::string existingRole;
@@ -2763,6 +3408,7 @@ static void SeedDevelopmentFixtures()
         }
     }
     SeedPosDefaults();
+    ReconcilePinFixture();
 }
 
 // ============================================================================
@@ -2809,6 +3455,8 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
     pm->RegisterTypedHandler(
         "POST", "/api/v1/auth/refresh", "auth_refreshToken", auth_refreshToken, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler(
+        "POST", "/api/v1/auth/pin-login", "auth_pin_login", auth_pin_login, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
         "POST", "/api/v1/users", "users_create", users_create, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler("GET", "/api/v1/users", "users_list", users_list, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler(
@@ -2817,6 +3465,8 @@ void init_identity_overrides(PluginManager* pm, IServiceLocator& locator)
         "PATCH", "/api/v1/users/{userId}", "users_update", users_update, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler(
         "DELETE", "/api/v1/users/{userId}", "users_delete", users_delete, "Identity", kOverrideHandlerPriority);
+    pm->RegisterTypedHandler(
+        "PUT", "/api/v1/users/{userId}/pin", "users_set_pin", users_set_pin, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler("GET", "/api/v1/roles", "roles_list", roles_list, "Identity", kOverrideHandlerPriority);
     pm->RegisterTypedHandler(
         "POST", "/api/v1/roles", "roles_create", roles_create, "Identity", kOverrideHandlerPriority);

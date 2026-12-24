@@ -88,6 +88,61 @@
         }
       }
     },
+    "/api/v1/auth/pin-login": {
+      "post": {
+        "tags": [
+          "Identity"
+        ],
+        "summary": "Sign in with a PIN",
+        "description": "Signs in the one user who holds the submitted PIN and opens the same session shape as the login. Every failed submission spends one attempt of a site-wide counter; after five attempts PIN sign-in is locked for 60 seconds. A successful sign-in clears the counter.",
+        "operationId": "pinLogin",
+        "security": [
+
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PinLoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Wrong PIN: INVALID_PIN with details.attempts_remaining. Locked out (the last attempt is spent, or any attempt during the lock): PIN_LOCKED with details.attempts_remaining = 0 and details.locked_until, an RFC 3339 UTC timestamp.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/refresh": {
       "post": {
         "tags": [
@@ -521,6 +576,94 @@
         }
       }
     },
+    "/api/v1/users/{userId}/pin": {
+      "put": {
+        "tags": [
+          "Identity"
+        ],
+        "summary": "Set a user's sign-in PIN",
+        "description": "Sets or replaces the PIN the user signs in with. Requires identity:users:write and the same role-assignment authority as changing the user's roles. A PIN held by another user is refused with CONFLICT. No endpoint ever returns a stored PIN.",
+        "operationId": "setUserPin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "$ref": "#/components/parameters/OrganizationId"
+          },
+          {
+            "$ref": "#/components/parameters/LocationId"
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPinRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "PIN set"
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "PIN already held by another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/roles": {
       "get": {
         "tags": [
@@ -943,6 +1086,18 @@
           "password"
         ]
       },
+      "PinLoginRequest": {
+        "type": "object",
+        "properties": {
+          "pin": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$"
+          }
+        },
+        "required": [
+          "pin"
+        ]
+      },
       "Pagination": {
         "type": "object",
         "properties": {
@@ -1293,6 +1448,18 @@
         },
         "required": [
 
+        ]
+      },
+      "SetPinRequest": {
+        "type": "object",
+        "properties": {
+          "pin": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$"
+          }
+        },
+        "required": [
+          "pin"
         ]
       }
     }

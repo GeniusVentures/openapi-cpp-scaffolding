@@ -532,7 +532,8 @@ private:
             // Paths that do not require JWT authentication
             const bool isUnauthenticatedPath =
                 (method == "POST" && target == "/api/v1/auth/login") ||
-                (method == "POST" && target == "/api/v1/auth/refresh");
+                (method == "POST" && target == "/api/v1/auth/refresh") ||
+                (method == "POST" && target == "/api/v1/auth/pin-login");
 
             if (!isUnauthenticatedPath)
             {

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -1916,26 +1917,49 @@ TEST_F(AuthLoginTest, RealHandler_Refresh_DeletedUser_ReturnsInvalidToken)
 }
 
 // ============================================================================
-// Seeded dev accounts carry explicit admin roles: the
-// legacy "role":"admin" marker flattens to zero permissions, so the seeds
-// now include roles [{name: "admin", permissions: ["*:*"]}]. The PIN user
-// seeds independently of the empty-DB check, making it the reachable seed
-// from this fixture (SetUp already seeded kTestEmail).
+// The seeded PIN user signs in through the server PIN route and authorizes via
+// the seeded manager role of the default tenant (never the admin wildcard); its
+// old derived email/password pair no longer opens the ordinary login.
 // ============================================================================
 
-TEST_F(AuthLoginTest, RealHandler_Login_SeededPinUser_CarriesWildcardPermissions)
+TEST_F(AuthLoginTest, RealHandler_PinLogin_SeededPinUser_CarriesManagerPermissions)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string response = m_pm.Route(m_ctx, "POST", "/api/v1/auth/pin-login",
+                                      json{{"pin", "0000"}}.dump());
+    ASSERT_FALSE(response.empty()) << "pin-login route is not registered";
+    auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << "a correct PIN must sign in";
+
+#if __has_include("pos_capabilities.hpp")
+    const json expected = json::array({"pos:table_service", "pos:quick_order",
+                                       "pos:payment_terminal", "pos:view_checks",
+                                       "pos:view_reports", "pos:custom_item"});
+#else
+    const json expected = json::array();
+#endif
+    EXPECT_EQ(expected, data.at("permissions"))
+        << "the seeded PIN user must authorize via the seeded manager role";
+    EXPECT_EQ("Bearer", data.at("token_type")) << "token_type must be Bearer";
+}
+
+TEST_F(AuthLoginTest, RealHandler_Login_SeededPinUser_DerivedPairRefused)
 {
     init_identity_overrides(&m_pm, m_locator);
 
     json body;
-    body["email"] = "pin_user_0000@touchpos.local";
+    body["email"]    = "pin_user_0000@touchpos.local";
     body["password"] = "pin_0000";
-    std::string response = m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", body.dump());
-    auto data = json::parse(response);
-    ASSERT_FALSE(data.contains("error")) << response;
+    const std::string derived = m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", body.dump());
+    auto data = json::parse(derived);
+    ASSERT_TRUE(data.contains("error")) << "the derived pair must not open the ordinary login";
+    EXPECT_EQ("INVALID_CREDENTIALS", data.at("error").at("code").get<std::string>())
+        << derived;
 
-    EXPECT_EQ(json::array({"*:*"}), data.at("permissions"))
-        << "seeded dev accounts must authorize via the seeded admin role";
+    // Full-work denial: byte-identical to a wrong password on the same account.
+    body["password"] = "not-the-pin-password";
+    EXPECT_EQ(derived, m_pm.Route(m_ctx, "POST", "/api/v1/auth/login", body.dump()));
 }
 
 // ============================================================================
@@ -4787,4 +4811,1161 @@ TEST_F(FallbackSecretTest, RealHandler_FallbackSecret_AtomicPublicationNeverExpo
     // Private from creation, and both temps cleaned up.
     EXPECT_TRUE(genius::os::IsFileUserOnly(secretPath.string()));
     EXPECT_EQ(1u, CountDirectoryEntries(m_dir));
+}
+
+// ============================================================================
+// #101 Server PIN sign-in with an attempt limit.
+//
+// The attempt counter and the lock are SERVER state. Every test below drives
+// the real handlers through PluginManager::Route and inspects the engine
+// directly. The record lives at identity/pin_login_state/site; the PIN index
+// at identity/users_by_pin/<token>. Never print a PIN-bearing body.
+// ============================================================================
+
+static const std::string kPinFixtureEmail = "pin_user_0000@touchpos.local";
+static const std::string kPinFixturePin   = "0000";
+constexpr long long       kPinLockSeconds = 60;
+
+/// The one site-wide attempt record.
+static std::string PinLoginStateKey()
+{
+    return KeyBuilder::Build("identity", "pin_login_state", "site").value();
+}
+/// The PIN index prefix (identity/users_by_pin/).
+static std::string PinIndexPrefix()
+{
+    return KeyBuilder::MakePrefix("identity", "users_by_pin");
+}
+static std::string UserKeyOf(const std::string& userId)
+{
+    return KeyBuilder::Build("identity", "users", userId).value();
+}
+static std::string EmailKeyOf(const std::string& email)
+{
+    return KeyBuilder::Build("identity", "users_by_email", email).value();
+}
+static long long NowEpoch()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+/// The stored record exactly as the handler writes it (both keys always present).
+static std::string PinStateRecord(int attempts, long long lockedUntil)
+{
+    return json{{"attempts", attempts}, {"locked_until", lockedUntil}}.dump();
+}
+/// Route a raw body to the PIN route; empty means the route is not registered.
+static std::string PinLoginRawBody(PluginManager&       pm,
+                                   const RequestContext& ctx,
+                                   const std::string&    body)
+{
+    return pm.Route(ctx, "POST", "/api/v1/auth/pin-login", body);
+}
+static std::string PinLoginRaw(PluginManager& pm, const RequestContext& ctx, const std::string& pin)
+{
+    return PinLoginRawBody(pm, ctx, json{{"pin", pin}}.dump());
+}
+/// PUT /api/v1/users/{userId}/pin; empty means 204 or an unregistered route.
+static std::string SetPinRaw(PluginManager&       pm,
+                             const RequestContext& ctx,
+                             const std::string&    userId,
+                             const std::string&    pin)
+{
+    return pm.Route(ctx, "PUT", "/api/v1/users/" + userId + "/pin",
+                    json{{"pin", pin}}.dump());
+}
+/// Parse a route answer; an empty body (unregistered route, 204) parses as null.
+static json ParseAnswer(const std::string& raw)
+{
+    return raw.empty() ? json() : json::parse(raw);
+}
+/// The user a PIN sign-in authenticated: empty unless the answer carries a valid access token.
+static std::string SignedInUserId(const std::string& raw, const std::string& secret)
+{
+    const json data = ParseAnswer(raw);
+    if (!data.is_object() || !data.contains("access_token") ||
+        !data.at("access_token").is_string())
+    {
+        return {};
+    }
+    RequestContext ctx;
+    if (!ValidateJwtToken(data.at("access_token").get<std::string>(), secret, ctx))
+    {
+        return {};
+    }
+    return ctx.userId;
+}
+static std::string PinSignInAs(PluginManager&       pm,
+                               const RequestContext& ctx,
+                               const std::string&    pin,
+                               const std::string&    secret)
+{
+    return SignedInUserId(PinLoginRaw(pm, ctx, pin), secret);
+}
+static json StoredUserRow(IStorageEngine& engine, const std::string& userId)
+{
+    std::string raw;
+    EXPECT_TRUE(engine.Get(UserKeyOf(userId), raw)) << "user row missing: " << userId;
+    return raw.empty() ? json() : json::parse(raw);
+}
+static bool RowExists(IStorageEngine& engine, const std::string& userId)
+{
+    std::string raw;
+    return engine.Get(UserKeyOf(userId), raw);
+}
+/// The user id the email index points at (raw string value), empty when absent.
+static std::string UserIdOf(IStorageEngine& engine, const std::string& email)
+{
+    std::string raw;
+    return engine.Get(EmailKeyOf(email), raw) ? raw : std::string();
+}
+/// Every user id owning a PIN index entry.
+static std::vector<std::string> PinIndexOwners(IStorageEngine& engine)
+{
+    std::vector<std::string> owners;
+    for (const auto& entry : engine.Scan(PinIndexPrefix()))
+    {
+        owners.push_back(entry.second);
+    }
+    return owners;
+}
+/// The token segment of every PIN index key (the text after the last '/').
+static std::vector<std::string> PinIndexTokenSegments(IStorageEngine& engine)
+{
+    std::vector<std::string> segments;
+    for (const auto& entry : engine.Scan(PinIndexPrefix()))
+    {
+        segments.push_back(entry.first.substr(entry.first.find_last_of('/') + 1));
+    }
+    return segments;
+}
+static size_t CountUsersWithEmail(IStorageEngine& engine, const std::string& email)
+{
+    size_t count = 0;
+    for (const auto& entry : engine.Scan(KeyBuilder::MakePrefix("identity", "users")))
+    {
+        if (json::parse(entry.second).value("email", std::string()) == email)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+/// The error code of a denial; empty for an empty body or a success envelope.
+static std::string DenialCode(const std::string& raw)
+{
+    const json data = ParseAnswer(raw);
+    if (!data.is_object() || !data.contains("error"))
+    {
+        return {};
+    }
+    return data.at("error").value("code", std::string());
+}
+/// Code plus the details object, for byte-uniformity checks.
+static std::string DenialSummary(const std::string& raw)
+{
+    const json data = ParseAnswer(raw);
+    if (!data.is_object() || !data.contains("error"))
+    {
+        return {};
+    }
+    const json& error = data.at("error");
+    return error.value("code", std::string()) + " " + error.value("details", json()).dump();
+}
+static std::string HexBytes(const std::vector<unsigned char>& bytes)
+{
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string           hex;
+    for (unsigned char b : bytes)
+    {
+        hex += kHexDigits[(b >> 4) & 0xF];
+        hex += kHexDigits[b & 0xF];
+    }
+    return hex;
+}
+/// RFC 3339 UTC stamp for an epoch time, the handler's locked_until format.
+static std::string UtcStamp(long long epochSeconds)
+{
+    const std::time_t when  = static_cast<std::time_t>(epochSeconds);
+    const std::tm     parts = *std::gmtime(&when);
+    char              buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday,
+                  parts.tm_hour, parts.tm_min, parts.tm_sec);
+    return buffer;
+}
+static bool HasSessionRecord(IStorageEngine& engine, const std::string& userId)
+{
+    std::string raw;
+    return engine.Get(SessionRecordKeyFor(userId), raw);
+}
+static bool RowHasPinFields(const json& row)
+{
+    return row.contains("pin_hash") && row.contains("pin_salt") &&
+           row.contains("pin_iterations") && row.contains("pin_index_token");
+}
+/// The pre-change fixture row: admin wildcard role and the derived password.
+static json LegacyPinFixtureRow(const std::string&  userId,
+                                const std::string&  adminRoleId,
+                                const PasswordHash& legacy)
+{
+    json role;
+    role["id"]              = adminRoleId;
+    role["name"]            = "admin";
+    role["permissions"]     = json::array({"*:*"});
+    role["tenant_id"]       = "default";
+    role["organization_id"] = "default";
+    role["scope"]           = "tenant";
+    role["created_at"]      = "2026-01-01T00:00:00Z";
+    role["updated_at"]      = "2026-01-01T00:00:00Z";
+    json user;
+    user["id"]                  = userId;
+    user["email"]               = kPinFixtureEmail;
+    user["display_name"]        = "Pin User";
+    user["tenant_id"]           = "default";
+    user["organization_id"]     = "default";
+    user["status"]              = "active";
+    user["role"]                = "admin";
+    user["roles"]               = json::array({role});
+    user["created_at"]          = "2026-01-01T00:00:00Z";
+    user["updated_at"]          = "2026-01-01T00:00:00Z";
+    user["password_hash"]       = HexBytes(legacy.hash);
+    user["password_salt"]       = HexBytes(legacy.salt);
+    user["password_iterations"] = legacy.iterations;
+    return user;
+}
+
+/// What a gated read answers: pass through, look absent, or fail.
+enum class ReadGate
+{
+    Pass,
+    Hidden,
+    Failed
+};
+
+/// Engine wrapper that parks, fails or hides single reads and single batches
+/// for the race and failure tests. A parked call waits (bounded, no sleeps)
+/// until Release(); afterwards nothing parks again.
+class GateEngine : public IStorageEngine
+{
+public:
+    explicit GateEngine(IStorageEngine& wrapped)
+        : m_wrapped(wrapped)
+    {
+    }
+
+    /// Park the next read of exactly this key inside the engine until Release().
+    void BlockNextReadOf(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_blockReadKey = key;
+    }
+    /// Park the next read of any key under this prefix until Release().
+    void BlockNextReadUnder(const std::string& prefix)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_blockReadPrefix = prefix;
+    }
+    /// Park the next batch touching this key until Release().
+    void BlockNextWriteBatchTouching(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_blockBatchKey = key;
+    }
+    /// Make the next read of exactly this key answer an error.
+    void FailNextReadOf(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_failReadKey = key;
+    }
+    /// Make the next batch touching this key fail.
+    void FailNextWriteBatchTouching(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_failBatchKey = key;
+    }
+    /// After the next read of this key, hide the key (answer NotFound) until UnhideReadsOf.
+    void HideReadsOfAfterNext(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_hideAfterNextKey = key;
+    }
+    void UnhideReadsOf(const std::string& key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_hiddenKeys.erase(key);
+    }
+    /// True once a read or batch is parked (bounded wait, no sleeps).
+    bool WaitUntilBlocked()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(10), [this] { return m_parked > 0; });
+    }
+    /// Let every parked call through; nothing parks again.
+    void Release()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_open = true;
+        m_cv.notify_all();
+    }
+
+    bool Put(const std::string& key, const std::string& value) noexcept override
+    {
+        return m_wrapped.Put(key, value);
+    }
+
+    bool Get(const std::string& key, std::string& value_out) noexcept override
+    {
+        if (BeforeRead(key) != ReadGate::Pass)
+        {
+            value_out.clear();
+            return false;
+        }
+        return m_wrapped.Get(key, value_out);
+    }
+
+    ReadResult TryGet(const std::string& key, std::string& value_out) noexcept override
+    {
+        const ReadGate gate = BeforeRead(key);
+        if (gate == ReadGate::Hidden)
+        {
+            return ReadResult::NotFound;
+        }
+        if (gate == ReadGate::Failed)
+        {
+            return ReadResult::Error;
+        }
+        return m_wrapped.TryGet(key, value_out);
+    }
+
+    bool Delete(const std::string& key) noexcept override
+    {
+        return m_wrapped.Delete(key);
+    }
+
+    std::vector<std::pair<std::string, std::string>>
+    Scan(const std::string& prefix) noexcept override
+    {
+        return m_wrapped.Scan(prefix);
+    }
+
+    ScanResult TryScan(const std::string&                             prefix,
+                       std::vector<std::pair<std::string, std::string>>& results_out) noexcept override
+    {
+        return m_wrapped.TryScan(prefix, results_out);
+    }
+
+    bool WriteBatch(const std::vector<std::pair<std::string, std::string>>& puts,
+                    const std::vector<std::string>& deletes) noexcept override
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        if (!m_blockBatchKey.empty() && Touches(puts, deletes, m_blockBatchKey))
+        {
+            m_blockBatchKey.clear();
+            ParkLocked(lock);
+        }
+        if (!m_failBatchKey.empty() && Touches(puts, deletes, m_failBatchKey))
+        {
+            m_failBatchKey.clear();
+            return false;
+        }
+        lock.unlock();
+        return m_wrapped.WriteBatch(puts, deletes);
+    }
+
+    void RegisterChangeCallback(ChangeCallback callback) noexcept override
+    {
+        m_wrapped.RegisterChangeCallback(std::move(callback));
+    }
+
+private:
+    ReadGate BeforeRead(const std::string& key)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        if (m_hiddenKeys.count(key) != 0)
+        {
+            return ReadGate::Hidden;
+        }
+        if (ConsumeIfEqual(m_hideAfterNextKey, key))
+        {
+            m_hiddenKeys.insert(key);
+        }
+        if (ConsumeIfEqual(m_failReadKey, key))
+        {
+            return ReadGate::Failed;
+        }
+        bool park = ConsumeIfEqual(m_blockReadKey, key);
+        if (!m_blockReadPrefix.empty() && key.rfind(m_blockReadPrefix, 0) == 0)
+        {
+            m_blockReadPrefix.clear();
+            park = true;
+        }
+        if (park)
+        {
+            ParkLocked(lock);
+        }
+        return ReadGate::Pass;
+    }
+
+    static bool ConsumeIfEqual(std::string& armed, const std::string& key)
+    {
+        if (armed.empty() || armed != key)
+        {
+            return false;
+        }
+        armed.clear();
+        return true;
+    }
+
+    void ParkLocked(std::unique_lock<std::mutex>& lock)
+    {
+        ++m_parked;
+        m_cv.notify_all();
+        m_cv.wait_for(lock, std::chrono::seconds(10), [this] { return m_open; });
+        --m_parked;
+    }
+
+    static bool Touches(const std::vector<std::pair<std::string, std::string>>& puts,
+                        const std::vector<std::string>&                        deletes,
+                        const std::string&                                    key)
+    {
+        for (const auto& entry : puts)
+        {
+            if (entry.first == key)
+            {
+                return true;
+            }
+        }
+        return std::find(deletes.begin(), deletes.end(), key) != deletes.end();
+    }
+
+    IStorageEngine&     m_wrapped;
+    std::mutex          m_mutex;
+    std::condition_variable m_cv;
+    bool                m_open = false;
+    unsigned int        m_parked = 0;
+    std::string         m_blockReadKey;
+    std::string         m_blockReadPrefix;
+    std::string         m_blockBatchKey;
+    std::string         m_failReadKey;
+    std::string         m_failBatchKey;
+    std::string         m_hideAfterNextKey;
+    std::set<std::string> m_hiddenKeys;
+};
+
+TEST_F(AuthLoginTest, PinLogin_CorrectPin_ReturnsSessionAndClearsTheCounter)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty()) << "the PIN fixture is not seeded";
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(3, 0)));
+
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    ASSERT_FALSE(raw.empty()) << "pin-login route is not registered";
+    const json data = ParseAnswer(raw);
+    ASSERT_FALSE(data.contains("error")) << "a correct PIN must sign in";
+    EXPECT_TRUE(data.contains("access_token") && data.at("access_token").is_string());
+    EXPECT_TRUE(data.contains("refresh_token") && data.at("refresh_token").is_string());
+    EXPECT_EQ("Bearer", data.at("token_type").get<std::string>());
+    EXPECT_EQ(fixtureId, SignedInUserId(raw, kTestSecret));
+    EXPECT_TRUE(HasSessionRecord(*m_engine, fixtureId));
+
+    std::string state;
+    EXPECT_FALSE(m_engine->Get(stateKey, state)) << "a successful sign-in clears the counter";
+}
+
+TEST_F(AuthLoginTest, PinLogin_WrongPin_SpendsAnAttemptAndReportsTheRemainder)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string first = PinLoginRaw(m_pm, m_ctx, "1111");
+    ASSERT_FALSE(first.empty()) << "pin-login route is not registered";
+    const json denied = json::parse(first);
+    ASSERT_TRUE(denied.contains("error")) << "a wrong PIN must be refused";
+    EXPECT_EQ("INVALID_PIN", DenialCode(first)) << first;
+    EXPECT_EQ("Invalid PIN", denied.at("error").at("message").get<std::string>());
+    ASSERT_TRUE(denied.at("error").contains("details"));
+    const json& details = denied.at("error").at("details");
+    EXPECT_EQ(4, details.at("attempts_remaining").get<int>());
+    EXPECT_FALSE(details.contains("locked_until"));
+
+    EXPECT_EQ("INVALID_PIN {\"attempts_remaining\":3}",
+              DenialSummary(PinLoginRaw(m_pm, m_ctx, "2222")));
+
+    const std::string stateKey = PinLoginStateKey();
+    std::string       state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state)) << "the failed tries must leave a counter record";
+    EXPECT_EQ(2, json::parse(state).at("attempts").get<int>());
+
+    const std::string signedIn = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    ASSERT_FALSE(signedIn.empty());
+    ASSERT_FALSE(json::parse(signedIn).contains("error")) << "the counter must not block a correct PIN";
+    EXPECT_FALSE(m_engine->Get(stateKey, state));
+}
+
+TEST_F(AuthLoginTest, PinLogin_LastAttempt_LocksWithAnExpiry)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const long long   now      = NowEpoch();
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(4, 0)));
+
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, "1111");
+    ASSERT_FALSE(raw.empty());
+    const json denied = json::parse(raw);
+    ASSERT_TRUE(denied.contains("error")) << "the last try must lock";
+    EXPECT_EQ("PIN_LOCKED", DenialCode(raw)) << raw;
+    EXPECT_EQ("Too many incorrect PIN attempts",
+              denied.at("error").at("message").get<std::string>());
+    const json& details = denied.at("error").at("details");
+    EXPECT_EQ(0, details.at("attempts_remaining").get<int>());
+    ASSERT_TRUE(details.contains("locked_until") && details.at("locked_until").is_string());
+    const std::string lockedUntil = details.at("locked_until").get<std::string>();
+    EXPECT_EQ(20u, lockedUntil.size());
+    EXPECT_EQ('Z', lockedUntil.back());
+    EXPECT_LT(UtcStamp(now), lockedUntil);
+    EXPECT_GE(UtcStamp(now + kPinLockSeconds + 1), lockedUntil);
+
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    const json    record     = json::parse(state);
+    const long long storedLock = record.at("locked_until").get<long long>();
+    EXPECT_EQ(5, record.at("attempts").get<int>());
+    EXPECT_GT(storedLock, now);
+    EXPECT_LE(storedLock, now + kPinLockSeconds + 1);
+    EXPECT_EQ(UtcStamp(storedLock), lockedUntil);
+    EXPECT_FALSE(HasSessionRecord(*m_engine, UserIdOf(*m_engine, kPinFixtureEmail)));
+}
+
+TEST_F(AuthLoginTest, PinLogin_LockedOut_CorrectPinIsRefusedAndMintsNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string armed    = PinStateRecord(5, NowEpoch() + 60);
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, armed));
+
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    ASSERT_FALSE(raw.empty());
+    const json denied = json::parse(raw);
+    ASSERT_TRUE(denied.contains("error")) << "a locked site must refuse even the correct PIN";
+    EXPECT_EQ("PIN_LOCKED", DenialCode(raw)) << raw;
+    EXPECT_EQ(0, denied.at("error").at("details").at("attempts_remaining").get<int>());
+    EXPECT_TRUE(denied.at("error").at("details").contains("locked_until"));
+
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(armed, state) << "a refused try must not touch the armed record";
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_ExpiredLock_CountsInsteadOfRefusing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(5, NowEpoch() - 1)));
+
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, "1111");
+    ASSERT_FALSE(raw.empty());
+    EXPECT_EQ("INVALID_PIN {\"attempts_remaining\":4}", DenialSummary(raw));
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(1, json::parse(state).at("attempts").get<int>());
+
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(5, NowEpoch() - 1)));
+    const std::string signedIn = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    ASSERT_FALSE(signedIn.empty());
+    ASSERT_FALSE(json::parse(signedIn).contains("error")) << "an expired lock must not refuse a correct PIN";
+}
+
+TEST_F(AuthLoginTest, PinLogin_MalformedPin_IsRejectedWithoutSpendingAnAttempt)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::vector<std::string> malformed = {
+        R"({"pin":"12a4"})", R"({"pin":"12345"})", R"({"pin":"123"})", R"({"pin":1234})", "{}"};
+    for (size_t i = 0; i < malformed.size(); ++i)
+    {
+        EXPECT_EQ("INVALID_REQUEST", DenialCode(PinLoginRawBody(m_pm, m_ctx, malformed[i])))
+            << "body index " << i;
+    }
+    EXPECT_EQ("PARSE_ERROR", DenialCode(PinLoginRawBody(m_pm, m_ctx, "{not json")));
+
+    std::string state;
+    EXPECT_FALSE(m_engine->Get(PinLoginStateKey(), state)) << "a malformed body spends no attempt";
+}
+
+TEST_F(AuthLoginTest, PinLogin_LastAttempt_TwoWrongTriesCannotBothSpendIt)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(4, 0)));
+
+    // The contending try parks on the index read, outside the attempt mutex.
+    gate.BlockNextReadUnder(PinIndexPrefix());
+    std::string parked;
+    std::thread contender(
+        [&]
+        {
+            parked = PinLoginRaw(m_pm, m_ctx, "2222");
+        });
+    EXPECT_TRUE(gate.WaitUntilBlocked()) << "the contending try never reached the index read";
+    const std::string winner = PinLoginRaw(m_pm, m_ctx, "1111");
+    gate.Release();
+    contender.join();
+
+    ASSERT_FALSE(winner.empty());
+    EXPECT_EQ(winner, parked) << "the second try must answer the locked denial, not spend";
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(5, json::parse(state).at("attempts").get<int>());
+}
+
+TEST_F(AuthLoginTest, PinLogin_VerifiedPinRacingTheLock_IsRefusedAndMintsNothing)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(4, 0)));
+
+    // The correct PIN parks on the user-row read: verified after the lock armed.
+    gate.BlockNextReadOf(UserKeyOf(fixtureId));
+    std::string verified;
+    std::thread contender(
+        [&]
+        {
+            verified = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+        });
+    EXPECT_TRUE(gate.WaitUntilBlocked()) << "the verified try never reached the user-row read";
+    const std::string winner = PinLoginRaw(m_pm, m_ctx, "1111");
+    gate.Release();
+    contender.join();
+
+    ASSERT_FALSE(winner.empty());
+    EXPECT_EQ(winner, verified) << "a PIN verified before the lock armed must answer the locked denial";
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(5, json::parse(state).at("attempts").get<int>());
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_StorageFailure_NeverCountsAsABadPin)
+{
+    FailingEngine failingEngine(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+    std::string       state;
+
+    // The session commit fails: no count, no session.
+    failingEngine.m_failNextPut = true;
+    const std::string commitFailure = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    EXPECT_EQ("STORAGE_ERROR", DenialCode(commitFailure)) << "a failed session commit answers STORAGE_ERROR";
+    EXPECT_FALSE(m_engine->Get(stateKey, state)) << "a storage failure must not count as a bad PIN";
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+
+    // The counter write itself fails: the try is not spent.
+    failingEngine.m_failNextPut = true;
+    const std::string countFailure = PinLoginRaw(m_pm, m_ctx, "1111");
+    EXPECT_EQ("STORAGE_ERROR", DenialCode(countFailure)) << "a failed counter write answers STORAGE_ERROR";
+    EXPECT_FALSE(m_engine->Get(stateKey, state)) << "a storage failure must not count as a bad PIN";
+
+    // The counter clear fails on a pre-existing record: refused, record intact.
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(3, 0)));
+    failingEngine.m_failNextDelete = true;
+    const std::string clearFailure = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    EXPECT_EQ("STORAGE_ERROR", DenialCode(clearFailure)) << "a failed counter clear answers STORAGE_ERROR";
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(3, json::parse(state).at("attempts").get<int>()) << "the record must stay intact";
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_StateRecord_SurvivesARestartThroughAFreshEngine)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string armed    = PinStateRecord(5, NowEpoch() + 60);
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, armed));
+
+    m_engine.reset();
+    auto reopened = RocksDBEngine::Create(m_tempPath.string());
+    ASSERT_TRUE(reopened.has_value()) << "Failed to reopen the engine";
+    m_engine = std::move(reopened.value());
+    m_locator.RegisterService(Fnv1a("StorageEngine"), m_engine.get());
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(armed, state);
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    ASSERT_FALSE(raw.empty());
+    EXPECT_EQ("PIN_LOCKED", DenialCode(raw)) << raw;
+}
+
+TEST_F(AuthLoginTest, PinLogin_Denials_AreByteIdenticalFromTheSameCounterState)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+    const std::string userKey  = UserKeyOf(fixtureId);
+
+    std::string firstBody;
+    std::string firstState;
+    const auto checkDenial = [&](const std::string& raw, const char* flavor)
+    {
+        EXPECT_FALSE(raw.empty()) << flavor << ": pin-login route is not registered";
+        if (raw.empty())
+        {
+            return;
+        }
+        EXPECT_EQ("INVALID_PIN", DenialCode(raw)) << flavor;
+        std::string state;
+        EXPECT_TRUE(m_engine->Get(stateKey, state)) << flavor << ": the failed try must leave a counter record";
+        EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId)) << flavor;
+        if (firstBody.empty())
+        {
+            firstBody  = raw;
+            firstState = state;
+            return;
+        }
+        EXPECT_EQ(firstBody, raw) << flavor;
+        EXPECT_EQ(firstState, state) << flavor;
+    };
+
+    checkDenial(PinLoginRaw(m_pm, m_ctx, "1111"), "wrong PIN");
+    ASSERT_TRUE(m_engine->Delete(stateKey));
+    checkDenial(PinLoginRaw(m_pm, m_ctx, "9999"), "absent PIN");
+    ASSERT_TRUE(m_engine->Delete(stateKey));
+
+    const json activeRow = StoredUserRow(*m_engine, fixtureId);
+    OverwriteUserField(fixtureId, "status", "disabled");
+    checkDenial(PinLoginRaw(m_pm, m_ctx, kPinFixturePin), "verified PIN on a disabled account");
+    ASSERT_TRUE(m_engine->Delete(stateKey));
+    ASSERT_TRUE(m_engine->Put(userKey, activeRow.dump()));
+
+    gate.HideReadsOfAfterNext(userKey);
+    checkDenial(PinLoginRaw(m_pm, m_ctx, kPinFixturePin), "session commit denial");
+    gate.UnhideReadsOf(userKey);
+
+    EXPECT_EQ("INVALID_PIN {\"attempts_remaining\":4}", DenialSummary(firstBody));
+}
+
+TEST_F(AuthLoginTest, PinFixture_PreChangeRow_IsReconciledOnceAndOnlyOnce)
+{
+    const PasswordHash legacy = HashPassword("pin_0000");
+    const std::string  userId = "pin-user-legacy-001";
+    ASSERT_TRUE(m_engine->Put(UserKeyOf(userId), LegacyPinFixtureRow(userId, kAdminRoleIdSeed, legacy).dump()));
+    ASSERT_TRUE(m_engine->Put(EmailKeyOf(kPinFixtureEmail), userId));
+
+    init_identity_overrides(&m_pm, m_locator);
+
+    const json reconciled = StoredUserRow(*m_engine, userId);
+    EXPECT_TRUE(RowHasPinFields(reconciled));
+    EXPECT_NE(HexBytes(legacy.hash), reconciled.value("password_hash", std::string()))
+        << "the derived password must be replaced";
+    const json denied = LoginViaRoute(m_pm, m_ctx, kPinFixtureEmail, "pin_0000");
+    ASSERT_TRUE(denied.contains("error")) << "the derived pair must not open the ordinary login";
+    EXPECT_EQ("INVALID_CREDENTIALS", denied.at("error").at("code").get<std::string>());
+    EXPECT_EQ(userId, PinSignInAs(m_pm, m_ctx, kPinFixturePin, kTestSecret));
+
+#if __has_include("pos_capabilities.hpp")
+    const std::vector<std::string> expectedRoles = {"managerrole64656661756c74"};
+    const std::vector<std::string> expectedPerms = {"pos:table_service",
+                                                    "pos:quick_order",
+                                                    "pos:payment_terminal",
+                                                    "pos:view_checks",
+                                                    "pos:view_reports",
+                                                    "pos:custom_item"};
+#else
+    const std::vector<std::string> expectedRoles;
+    const std::vector<std::string> expectedPerms;
+#endif
+    EXPECT_EQ(expectedRoles, CollectRoleIds(reconciled));
+    EXPECT_EQ(expectedPerms, ResolveLivePermissions(reconciled, *m_engine));
+    for (const auto& role : reconciled.value("roles", json::array()))
+    {
+        for (const auto& permission : role.value("permissions", json::array()))
+        {
+            EXPECT_NE(json("*:*"), permission) << "no admin fallback exists at any tree state";
+        }
+    }
+
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_EQ(reconciled.dump(), StoredUserRow(*m_engine, userId).dump())
+        << "a second reconcile must be a no-op";
+
+    EXPECT_TRUE(SetPinRaw(m_pm, m_ctx, userId, "4321").empty()) << "set-pin route is not registered";
+    const std::string rotatedHash = StoredUserRow(*m_engine, userId).value("pin_hash", std::string());
+
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, kPinFixturePin)));
+    EXPECT_EQ(userId, PinSignInAs(m_pm, m_ctx, "4321", kTestSecret));
+    EXPECT_EQ(rotatedHash, StoredUserRow(*m_engine, userId).value("pin_hash", std::string()))
+        << "a reconcile must not touch a rotated PIN";
+}
+
+TEST_F(AuthLoginTest, PinFixture_UnreadableEmailIndex_SkipsTheSeedWithoutDuplicatingTheRow)
+{
+    const PasswordHash legacy = HashPassword("pin_0000");
+    const std::string  userId = "pin-user-legacy-002";
+    ASSERT_TRUE(m_engine->Put(UserKeyOf(userId), LegacyPinFixtureRow(userId, kAdminRoleIdSeed, legacy).dump()));
+    ASSERT_TRUE(m_engine->Put(EmailKeyOf(kPinFixtureEmail), userId));
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(UserKeyOf(userId), before));
+    const std::vector<std::string> ownersBefore = PinIndexOwners(*m_engine);
+
+    gate.FailNextReadOf(EmailKeyOf(kPinFixtureEmail));
+    init_identity_overrides(&m_pm, m_locator);
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(UserKeyOf(userId), after));
+    EXPECT_EQ(before, after) << "an unreadable index must skip the seed";
+    EXPECT_EQ(1u, CountUsersWithEmail(*m_engine, kPinFixtureEmail))
+        << "a failed read must never create a duplicate fixture row";
+    EXPECT_EQ(ownersBefore, PinIndexOwners(*m_engine));
+
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_EQ(userId, PinSignInAs(m_pm, m_ctx, kPinFixturePin, kTestSecret));
+}
+
+TEST_F(AuthLoginTest, PinFixture_WriteFailure_AbortsTheSeedWithNothingWritten)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+
+    gate.FailNextWriteBatchTouching(EmailKeyOf(kPinFixtureEmail));
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_EQ(0u, CountUsersWithEmail(*m_engine, kPinFixtureEmail))
+        << "a failed batch must leave no partial fixture";
+    EXPECT_TRUE(UserIdOf(*m_engine, kPinFixtureEmail).empty());
+    EXPECT_TRUE(PinIndexOwners(*m_engine).empty());
+
+    init_identity_overrides(&m_pm, m_locator);
+    EXPECT_EQ(UserIdOf(*m_engine, kPinFixtureEmail), PinSignInAs(m_pm, m_ctx, kPinFixturePin, kTestSecret));
+}
+
+TEST_F(AuthLoginTest, PinLogin_IndexKeyspace_CarriesNoPlaintextPin)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string set = SetPinRaw(m_pm, m_ctx, "user-test-001", "4321");
+    EXPECT_TRUE(set.empty()) << set;
+
+    const std::vector<std::string> segments = PinIndexTokenSegments(*m_engine);
+    ASSERT_GE(segments.size(), 2u) << "the fixture PIN and the set PIN must both be indexed";
+    for (const std::string& token : segments)
+    {
+        EXPECT_TRUE(IsLowercaseHex(token)) << token;
+        EXPECT_EQ(64u, token.size()) << token;
+        EXPECT_NE(kPinFixturePin, token);
+        EXPECT_NE("4321", token);
+    }
+}
+
+TEST_F(AuthLoginTest, PinLogin_Responses_CarryNoPinMaterial)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    ASSERT_TRUE(SetPinRaw(m_pm, m_ctx, "user-test-001", "4321").empty());
+    const std::string pinSignedIn = PinLoginRaw(m_pm, m_ctx, "4321");
+    const json        data        = ParseAnswer(pinSignedIn);
+    ASSERT_FALSE(data.is_null());
+    ASSERT_TRUE(data.contains("access_token")) << "a set PIN must sign in its owner";
+    const RequestContext signedIn = CtxFromAccessToken(data.at("access_token").get<std::string>());
+
+    const std::vector<std::pair<std::string, std::string>> bodies = {
+        {"user get", m_pm.Route(m_ctx, "GET", "/api/v1/users/user-test-001", "")},
+        {"user list", m_pm.Route(m_ctx, "GET", "/api/v1/users", "")},
+        {"user patch",
+         m_pm.Route(m_ctx, "PATCH", "/api/v1/users/user-test-001", R"({"display_name":"Renamed"})")},
+        {"pin sign-in", pinSignedIn},
+        {"login", LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword).dump()},
+        {"me", m_pm.Route(signedIn, "GET", "/api/v1/auth/me", "")},
+        {"refresh", RefreshViaRoute(m_pm, m_ctx, data.at("refresh_token").get<std::string>()).dump()},
+    };
+    for (const char* field : {"pin_hash", "pin_salt", "pin_iterations", "pin_index_token"})
+    {
+        for (const auto& body : bodies)
+        {
+            EXPECT_EQ(std::string::npos, body.second.find(field)) << body.first << " leaks " << field;
+        }
+    }
+
+    // A user patch never sets a PIN.
+    SeedUser("third@test.com", kTestPassword, "user-third-003");
+    EXPECT_TRUE(DenialCode(m_pm.Route(m_ctx, "PATCH", "/api/v1/users/user-third-003", R"({"pin":"1234"})")).empty());
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-third-003")))
+        << "a user patch must never set a PIN";
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "1234")));
+}
+
+TEST_F(AuthLoginTest, SetPin_SetsRotatesAndIsIdempotent)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+
+    const std::string set = SetPinRaw(m_pm, m_ctx, "user-second-002", "4321");
+    EXPECT_TRUE(set.empty()) << set;
+    EXPECT_TRUE(RowHasPinFields(StoredUserRow(*m_engine, "user-second-002")));
+    EXPECT_EQ("user-second-002", PinSignInAs(m_pm, m_ctx, "4321", kTestSecret));
+
+    EXPECT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "4321"))) << "the old PIN must be freed";
+    EXPECT_EQ("user-second-002", PinSignInAs(m_pm, m_ctx, "8765", kTestSecret));
+
+    EXPECT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+    EXPECT_EQ("user-second-002", PinSignInAs(m_pm, m_ctx, "8765", kTestSecret))
+        << "the index must survive a repeated set";
+}
+
+TEST_F(AuthLoginTest, SetPin_TakenPin_IsRefusedWithConflict)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-second-002", kPinFixturePin);
+    EXPECT_EQ("CONFLICT", DenialCode(raw)) << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-second-002")));
+    EXPECT_EQ(fixtureId, PinSignInAs(m_pm, m_ctx, kPinFixturePin, kTestSecret));
+}
+
+TEST_F(AuthLoginTest, UsersDelete_PinHolder_FreesThePin)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+    ASSERT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+
+    const std::string deleted = m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-second-002", "");
+    EXPECT_TRUE(deleted.empty()) << deleted;
+    std::string raw;
+    EXPECT_FALSE(m_engine->Get(EmailKeyOf("second@test.com"), raw));
+    const std::vector<std::string> owners = PinIndexOwners(*m_engine);
+    EXPECT_EQ(std::find(owners.begin(), owners.end(), "user-second-002"), owners.end())
+        << "the deleted user must not own a PIN index entry";
+
+    SeedUser("third@test.com", kTestPassword, "user-third-003");
+    const std::string set = SetPinRaw(m_pm, m_ctx, "user-third-003", "8765");
+    EXPECT_TRUE(set.empty()) << "the freed PIN must be reusable: " << set;
+    EXPECT_EQ("user-third-003", PinSignInAs(m_pm, m_ctx, "8765", kTestSecret));
+}
+
+TEST_F(AuthLoginTest, UsersDelete_RacingARotation_LeavesNoDanglingIndex)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+    ASSERT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The rotation parks inside its commit; the delete queues behind the mutex.
+    gate.BlockNextWriteBatchTouching(UserKeyOf("user-second-002"));
+    std::string rotated;
+    std::thread rotation(
+        [&]
+        {
+            rotated = SetPinRaw(m_pm, m_ctx, "user-second-002", "4321");
+        });
+    EXPECT_TRUE(gate.WaitUntilBlocked()) << "the rotation never reached its commit";
+    std::string removed;
+    std::thread removal(
+        [&]
+        {
+            removed = m_pm.Route(m_ctx, "DELETE", "/api/v1/users/user-second-002", "");
+        });
+    gate.Release();
+    rotation.join();
+    removal.join();
+
+    EXPECT_TRUE(rotated.empty()) << rotated;
+    EXPECT_TRUE(removed.empty()) << removed;
+    EXPECT_FALSE(RowExists(*m_engine, "user-second-002"));
+    std::string raw;
+    EXPECT_FALSE(m_engine->Get(EmailKeyOf("second@test.com"), raw));
+    const std::vector<std::string> owners = PinIndexOwners(*m_engine);
+    EXPECT_EQ(std::find(owners.begin(), owners.end(), "user-second-002"), owners.end())
+        << "a deleted user must not keep a PIN index entry";
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "8765")))
+        << "no PIN of the deleted user may still sign in";
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "4321")));
+}
+
+TEST_F(AuthLoginTest, UsersUpdate_RacingARotation_KeepsBothChanges)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("second@test.com", kTestPassword, "user-second-002");
+    ASSERT_TRUE(SetPinRaw(m_pm, m_ctx, "user-second-002", "8765").empty());
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    gate.BlockNextWriteBatchTouching(UserKeyOf("user-second-002"));
+    std::string rotated;
+    std::thread rotation(
+        [&]
+        {
+            rotated = SetPinRaw(m_pm, m_ctx, "user-second-002", "4321");
+        });
+    EXPECT_TRUE(gate.WaitUntilBlocked()) << "the rotation never reached its commit";
+    std::string patched;
+    std::thread update(
+        [&]
+        {
+            patched = m_pm.Route(m_ctx, "PATCH", "/api/v1/users/user-second-002",
+                                 R"({"display_name":"Renamed"})");
+        });
+    gate.Release();
+    rotation.join();
+    update.join();
+
+    EXPECT_TRUE(rotated.empty()) << rotated;
+    ASSERT_FALSE(patched.empty()) << "users_update route is not registered";
+    EXPECT_EQ("Renamed", StoredUserRow(*m_engine, "user-second-002").at("display_name").get<std::string>());
+    EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "8765")));
+    EXPECT_EQ("user-second-002", PinSignInAs(m_pm, m_ctx, "4321", kTestSecret))
+        << "a full-row update must not undo a concurrent rotation";
+}
+
+TEST_F(AuthLoginTest, SetPin_CrossTenantTarget_IsNotFound)
+{
+    SeedCaller("caller-1", "default", "callerrole1", {"identity:users:write"}, "tenant");
+    m_ctx.permissions = {"identity:users:write"};
+    SeedUser("target@other.test", kTestPassword, "user-target-009");
+    OverwriteUserField("user-target-009", "tenant_id", "other-tenant");
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-target-009", "4321");
+    EXPECT_EQ("NOT_FOUND", DenialCode(raw)) << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-target-009")));
+}
+
+TEST_F(AuthLoginTest, SetPin_HigherPrivilegeTarget_IsForbidden)
+{
+    SeedCaller("caller-1", "default", "callerrole1", {"identity:users:write"}, "tenant");
+    m_ctx.permissions = {"identity:users:write"};
+    SeedUserWithLiveRoles("power@test.com", kTestPassword, "user-power-009", {{"powerrole", {"*:*"}}});
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-power-009", "4321");
+    EXPECT_EQ("FORBIDDEN", DenialCode(raw)) << "a users:write caller must not PIN a higher-privilege account: " << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-power-009")));
+
+    m_ctx.permissions = {"*:*"};
+    EXPECT_TRUE(SetPinRaw(m_pm, m_ctx, "user-power-009", "4321").empty()) << "the administrator may PIN anyone";
+    EXPECT_TRUE(RowHasPinFields(StoredUserRow(*m_engine, "user-power-009")));
+}
+
+TEST_F(AuthLoginTest, SetPin_ForeignOrganizationRole_IsForbidden)
+{
+    const std::vector<std::string> grants = {"identity:users:write", "pos:quick_order"};
+    SeedCaller("caller-2", "default", "callerrole2", grants, "tenant");
+    m_ctx.permissions = grants;
+    SeedUserWithLiveRoles("foreign@test.com", kTestPassword, "user-foreign-012", {{"foreignrole", {"pos:quick_order"}}});
+    PutLiveRoleScoped("foreignrole", {"pos:quick_order"}, "tenant", "other-org");
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-foreign-012", "4321");
+    EXPECT_EQ("FORBIDDEN", DenialCode(raw)) << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-foreign-012")));
+}
+
+TEST_F(AuthLoginTest, SetPin_BroaderScopeProvenance_IsForbidden)
+{
+    SeedCaller("caller-3", "default", "callerrole3", {"identity:users:write"}, "location");
+    m_ctx.permissions = {"identity:users:write"};
+    SeedUserWithLiveRoles("broader@test.com", kTestPassword, "user-broader-013",
+                          {{"broaderrole", {"identity:users:write"}}});
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-broader-013", "4321");
+    EXPECT_EQ("FORBIDDEN", DenialCode(raw)) << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-broader-013")));
+}
+
+TEST_F(AuthLoginTest, SetPin_UnreadableTargetRole_DeniesWithStorageError)
+{
+    SeedUserWithLiveRoles("unreadable@test.com", kTestPassword, "user-unreadable-010",
+                          {{"somerole", {"pos:quick_order"}}});
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    gate.FailNextReadOf(KeyBuilder::Build("identity", "roles", "somerole").value());
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-unreadable-010", "4321");
+    EXPECT_EQ("STORAGE_ERROR", DenialCode(raw)) << "an unreadable role record must never pass vacuously";
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-unreadable-010")));
+}
+
+TEST_F(AuthLoginTest, SetPin_GrantlessTarget_SucceedsForAnAuthorizedCaller)
+{
+    SeedCaller("caller-4", "default", "callerrole4", {"identity:users:write"}, "tenant");
+    m_ctx.permissions = {"identity:users:write"};
+    SeedUserWithLiveRoles("grantless@test.com", kTestPassword, "user-grantless-011", {{"emptyrole", {}}});
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-grantless-011", "4321");
+    EXPECT_TRUE(raw.empty()) << raw;
+    EXPECT_TRUE(RowHasPinFields(StoredUserRow(*m_engine, "user-grantless-011")));
+    EXPECT_EQ("user-grantless-011", PinSignInAs(m_pm, m_ctx, "4321", kTestSecret));
+}
+
+TEST_F(AuthLoginTest, SetPin_MissingPermission_IsForbidden)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    m_ctx.permissions = {"identity:users:read"};
+
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-test-001", "4321");
+    EXPECT_EQ("FORBIDDEN", DenialCode(raw)) << raw;
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-test-001")));
+}
+
+TEST_F(AuthLoginTest, SetPin_UnknownTarget_IsNotFound)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_EQ("NOT_FOUND", DenialCode(SetPinRaw(m_pm, m_ctx, "user-missing-404", "4321")));
+}
+
+TEST_F(AuthLoginTest, SetPin_MalformedPin_IsInvalidRequest)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    EXPECT_EQ("INVALID_REQUEST", DenialCode(SetPinRaw(m_pm, m_ctx, "user-test-001", "12a4")));
+    EXPECT_EQ("INVALID_REQUEST", DenialCode(SetPinRaw(m_pm, m_ctx, "user-test-001", "12345")));
+    EXPECT_EQ("INVALID_REQUEST",
+              DenialCode(m_pm.Route(m_ctx, "PUT", "/api/v1/users/user-test-001/pin", "{}")));
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-test-001")));
 }
