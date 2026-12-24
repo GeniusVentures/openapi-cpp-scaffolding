@@ -1405,7 +1405,8 @@ TEST_F(AuthLoginTest, FirstTenantProvisioningPreservesPendingRoleAndNeverAssigns
 {
     init_identity_overrides(&m_pm, m_locator);
     m_ctx.tenantId = "a";
-    const auto created = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor"})"));
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor","scope":"tenant"})"));
     ASSERT_TRUE(created.contains("id")) << created.dump();
     std::string raw;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet("identity/roles/floorrole61", raw));
@@ -1427,7 +1428,8 @@ TEST_F(AuthLoginTest, MalformedUserRowDoesNotBlockOtherTenantProvisioning)
     PutRawUserRecord("corrupt", "not-json{");
     init_identity_overrides(&m_pm, m_locator);
     m_ctx.tenantId = "b";
-    const auto created = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor"})"));
+    const auto created =
+        json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"floor","scope":"tenant"})"));
     ASSERT_TRUE(created.contains("id")) << created.dump();
     std::string raw;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet("identity/roles/floorrole62", raw));
@@ -2556,6 +2558,45 @@ TEST_F(AuthLoginTest, RolesUpdate_UnknownScopeIsInvalidRequestAndWritesNothing)
     EXPECT_EQ(before, after) << "a refused scope may not touch the stored role";
 }
 
+TEST_F(AuthLoginTest, RolesCreate_WithoutScopeIsInvalidRequestAndWritesNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // The contract requires a scope on create; an omitted one must not
+    // reach the authority gate or the write.
+    json body;
+    body["name"] = "front-of-house";
+    body["permissions"] = json::array({"identity:users:read"});
+    const auto scanBefore = m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    const std::string response = m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>()) << response;
+    EXPECT_NE(std::string::npos, data.at("error").at("message").get<std::string>().find("scope")) << response;
+
+    const auto scanAfter = m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size()) << "a role without a scope may write no role row";
+}
+
+TEST_F(AuthLoginTest, RolesUpdate_OmittedScopeKeepsStoredScope)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    PutLiveRoleScoped("role-scope-003", {"identity:users:read"}, "location", "default");
+
+    // A PATCH may omit the scope: only the fields it carries change.
+    const std::string response = m_pm.Route(m_ctx, "PATCH", "/api/v1/roles/role-scope-003", R"({"name":"Renamed"})");
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    EXPECT_EQ("location", data.at("scope").get<std::string>()) << response;
+    EXPECT_EQ("Renamed", data.at("name").get<std::string>()) << response;
+
+    std::string stored;
+    const auto key = KeyBuilder::Build("identity", "roles", "role-scope-003");
+    ASSERT_TRUE(key.has_value());
+    ASSERT_TRUE(m_engine->Get(key.value(), stored));
+    EXPECT_EQ("location", json::parse(stored).at("scope").get<std::string>());
+}
+
 // ============================================================================
 // IN-02 — a client-supplied string cannot inject envelope fields
 // ============================================================================
@@ -2837,7 +2878,7 @@ TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
     init_identity_overrides(&m_pm, m_locator);
     EXPECT_TRUE(m_engine->Scan("").empty());
     EXPECT_FALSE(incomplete.m_writeBatchAttempted);
-    const auto rejected = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"new"})"));
+    const auto rejected = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"new","scope":"tenant"})"));
     EXPECT_EQ("STORAGE_ERROR", rejected.at("error").at("code"));
     EXPECT_TRUE(m_engine->Scan("").empty());
 }

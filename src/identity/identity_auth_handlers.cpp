@@ -2184,9 +2184,13 @@ static HandlerResult roles_create(const RequestContext& ctx,
         json patch = json::parse(body);
         json allowed;
         std::string validationError;
-        if (!ValidatedRolePatch(patch, allowed, validationError) || !allowed.contains("name"))
+        // The contract requires both on create; a PATCH may omit either.
+        if (!ValidatedRolePatch(patch, allowed, validationError) || !allowed.contains("name") ||
+            !allowed.contains("scope"))
         {
-            return InvalidRequestResult(allowed.contains("name") ? validationError : "name is required");
+            return InvalidRequestResult(!allowed.contains("name")    ? "name is required"
+                                        : !allowed.contains("scope") ? "scope is required"
+                                                                     : validationError);
         }
         const std::string id = GenerateUserUuid();
         json role = std::move(allowed);
