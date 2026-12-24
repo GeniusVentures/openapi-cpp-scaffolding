@@ -5726,6 +5726,103 @@ TEST_F(AuthLoginTest, PinLogin_Responses_CarryNoPinMaterial)
     EXPECT_EQ("INVALID_PIN", DenialCode(PinLoginRaw(m_pm, m_ctx, "1234")));
 }
 
+TEST_F(AuthLoginTest, PinLogin_CommitDeniedAfterFailures_LocksFromTheExistingCounter)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+    ASSERT_TRUE(m_engine->Put(stateKey, PinStateRecord(4, 0)));
+
+    // The fifth failure lands at the serialized commit: the account is gone
+    // by then. The four failures before it still count.
+    gate.HideReadsOfAfterNext(UserKeyOf(fixtureId));
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    EXPECT_EQ("PIN_LOCKED", DenialCode(raw)) << raw;
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    const json record = json::parse(state);
+    EXPECT_EQ(5, record.at("attempts").get<int>()) << "the earlier failures must not be forgotten";
+    EXPECT_GT(record.at("locked_until").get<long long>(), NowEpoch());
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_StateRecordTheWriterNeverWrote_FailsClosed)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string stateKey = PinLoginStateKey();
+    const std::vector<std::string> unwritable = {
+        PinStateRecord(5, 0),  // the limit without the lock it comes with
+        PinStateRecord(1, 1),  // a count beside a lock that never existed
+    };
+    for (const auto& record : unwritable)
+    {
+        ASSERT_TRUE(m_engine->Put(stateKey, record));
+        const std::string raw = PinLoginRaw(m_pm, m_ctx, "1111");
+        EXPECT_EQ("STORAGE_ERROR", DenialCode(raw)) << record;
+        std::string after;
+        ASSERT_TRUE(m_engine->Get(stateKey, after));
+        EXPECT_EQ(record, after) << "a refused record must not be rewritten";
+    }
+}
+
+TEST_F(AuthLoginTest, PinLogin_PinFreedBeforeTheDecision_IsASpentWrongPin)
+{
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    const std::string stateKey = PinLoginStateKey();
+
+    // A rotation or a removal frees the PIN's index entry under s_pinMutex.
+    // A sign-in that verified the row before that must not mint on it.
+    gate.BlockNextReadOf(UserKeyOf(fixtureId));
+    std::string answer;
+    std::thread contender(
+        [&]
+        {
+            answer = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+        });
+    ASSERT_TRUE(gate.WaitUntilBlocked());
+    for (const auto& entry : m_engine->Scan(PinIndexPrefix()))
+    {
+        if (entry.second == fixtureId)
+        {
+            EXPECT_TRUE(m_engine->Delete(entry.first));
+        }
+    }
+    gate.Release();
+    contender.join();
+
+    EXPECT_EQ("INVALID_PIN", DenialCode(answer)) << answer;
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(stateKey, state));
+    EXPECT_EQ(1, json::parse(state).at("attempts").get<int>());
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
+TEST_F(AuthLoginTest, PinLogin_NonStringStatus_IsASpentWrongPin)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const std::string fixtureId = UserIdOf(*m_engine, kPinFixtureEmail);
+    ASSERT_FALSE(fixtureId.empty());
+    OverwriteUserField(fixtureId, "status", 1);
+
+    const std::string raw = PinLoginRaw(m_pm, m_ctx, kPinFixturePin);
+    EXPECT_EQ("INVALID_PIN", DenialCode(raw)) << raw;
+    std::string state;
+    ASSERT_TRUE(m_engine->Get(PinLoginStateKey(), state));
+    EXPECT_EQ(1, json::parse(state).at("attempts").get<int>());
+    EXPECT_FALSE(HasSessionRecord(*m_engine, fixtureId));
+}
+
 TEST_F(AuthLoginTest, SetPin_SetsRotatesAndIsIdempotent)
 {
     init_identity_overrides(&m_pm, m_locator);
@@ -5927,6 +6024,20 @@ TEST_F(AuthLoginTest, SetPin_UnreadableTargetRole_DeniesWithStorageError)
     const std::string raw = SetPinRaw(m_pm, m_ctx, "user-unreadable-010", "4321");
     EXPECT_EQ("STORAGE_ERROR", DenialCode(raw)) << "an unreadable role record must never pass vacuously";
     EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-unreadable-010")));
+}
+
+TEST_F(AuthLoginTest, SetPin_UnreadableTarget_IsAStorageError)
+{
+    SeedUser("unreadable-target@test.com", kTestPassword, "user-unreadable-012");
+
+    GateEngine gate(*m_engine);
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &gate);
+    init_identity_overrides(&m_pm, m_locator);
+
+    gate.FailNextReadOf(UserKeyOf("user-unreadable-012"));
+    const std::string raw = SetPinRaw(m_pm, m_ctx, "user-unreadable-012", "4321");
+    EXPECT_EQ("STORAGE_ERROR", DenialCode(raw)) << "an unreadable target is not a missing one";
+    EXPECT_FALSE(RowHasPinFields(StoredUserRow(*m_engine, "user-unreadable-012")));
 }
 
 TEST_F(AuthLoginTest, SetPin_GrantlessTarget_SucceedsForAnAuthorizedCaller)

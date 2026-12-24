@@ -432,7 +432,15 @@ static bool TryReadPinStateLocked(PinLoginState& state)
         }
         const long long attempts = record.at("attempts").get<long long>();
         state.lockedUntilEpoch = record.at("locked_until").get<long long>();
-        if (attempts < 0 || state.lockedUntilEpoch < 0) { return false; }
+        // Only the two shapes the writer produces: a count below the limit
+        // with no lock, or the limit with a lock. Anything else never came
+        // from SpendPinAttemptLocked and fails closed.
+        const bool counting = attempts >= 0 && attempts < kPinMaxAttempts && state.lockedUntilEpoch == 0;
+        const bool armed = attempts == kPinMaxAttempts && state.lockedUntilEpoch > 0;
+        if (!counting && !armed)
+        {
+            return false;
+        }
         state.attempts = static_cast<int>(attempts);
         state.present  = true;
         return true;
@@ -469,15 +477,10 @@ static HandlerResult PinLockedResult(const PinLoginState& state)
                                   ErrorEnvelope("PIN_LOCKED", "Too many incorrect PIN attempts", details));
 }
 
-/// Requires s_pinMutex. Spends one attempt; the fifth writes the lock in the
-/// same Put. An expired lock resets the counter first.
-static HandlerResult SpendPinAttemptLocked()
+/// Requires s_pinMutex. Spends one attempt from the given record; the fifth
+/// writes the lock in the same Put. An expired lock resets the counter first.
+static HandlerResult SpendPinAttemptLocked(PinLoginState state)
 {
-    PinLoginState state;
-    if (!TryReadPinStateLocked(state))
-    {
-        return StorageErrorResult("Failed to store entity");
-    }
     if (IsPinLocked(state))
     {
         return PinLockedResult(state);
@@ -499,6 +502,17 @@ static HandlerResult SpendPinAttemptLocked()
     }
     return state.lockedUntilEpoch != 0 ? PinLockedResult(state)
                                         : InvalidPinResult(kPinMaxAttempts - state.attempts);
+}
+
+/// Requires s_pinMutex. Spends one attempt from the stored record.
+static HandlerResult SpendPinAttemptLocked()
+{
+    PinLoginState state;
+    if (!TryReadPinStateLocked(state))
+    {
+        return StorageErrorResult("Failed to store entity");
+    }
+    return SpendPinAttemptLocked(state);
 }
 
 /// One home for the stored password material: the hex-encoded PBKDF2 fields.
@@ -1430,8 +1444,9 @@ auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::s
  * denial — wrong PIN, unknown PIN, disabled account, a vanished account at
  * the serialized commit — answers the byte-identical INVALID_PIN envelope
  * with the remaining attempts, and the fifth answers PIN_LOCKED with the
- * lock's end. A correct PIN clears the counter before the mint; a failed
- * mint never restores it. Email and password sign-in is untouched.
+ * lock's end. A correct PIN clears the counter before the mint; a commit
+ * the session store refuses puts it back and spends, a failed mint leaves
+ * it cleared. Email and password sign-in is untouched.
  */
 static HandlerResult
 auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
@@ -1487,7 +1502,9 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
 
         // Equal work for an absent PIN and a wrong one (A-19).
         const bool pinOk = VerifyPassword(pin, accountFound ? BuildStoredPinHash(user) : kDummyVerificationHash);
-        if (!accountFound || !pinOk || user.value("status", std::string()) != kUserStatusActive)
+        // A status that is not a string is a denial, never a 400 that skips the count.
+        const json status = accountFound ? user.value("status", json()) : json();
+        if (!accountFound || !pinOk || !status.is_string() || status.get<std::string>() != kUserStatusActive)
         {
             std::lock_guard<std::mutex> pinLock(s_pinMutex);
             return SpendPinAttemptLocked();
@@ -1500,8 +1517,17 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
                 return StorageErrorResult("Failed to store entity");
             if (IsPinLocked(state))
                 return PinLockedResult(state);
-            // The counter dies before the mint; a failed mint never
-            // restores it.
+            // The row was verified outside the mutex. A rotation or a
+            // removal commits its index change under this same mutex, so
+            // a PIN that no longer maps to this user is a wrong PIN.
+            std::string ownerNow;
+            const ReadResult ownerProbe = s_storage->TryGet(indexKey.value(), ownerNow);
+            if (ownerProbe == ReadResult::Error)
+                return StorageErrorResult("Failed to store entity");
+            if (ownerProbe != ReadResult::Found || ownerNow != ownerId)
+                return SpendPinAttemptLocked();
+            // The counter dies before the mint, so a failed clear refuses
+            // without a session.
             if (state.present && !s_storage->Delete(PinStateKey().value()))
                 return StorageErrorResult("Failed to store entity");
         }
@@ -1513,11 +1539,16 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
             return HandlerResult::Ok(minted.body);
         case SessionMintStatus::CommitDenied:
             // The account vanished or was disabled between the check and
-            // the serialized commit — indistinguishable from a wrong PIN.
-        {
-            std::lock_guard<std::mutex> pinLock(s_pinMutex);
-            return SpendPinAttemptLocked();
-        }
+            // the serialized commit — indistinguishable from a wrong PIN,
+            // and it counts together with the failures before the clear. A
+            // record written since that clear is the live counter.
+            {
+                std::lock_guard<std::mutex> pinLock(s_pinMutex);
+                PinLoginState current;
+                if (!TryReadPinStateLocked(current))
+                    return StorageErrorResult("Failed to store entity");
+                return SpendPinAttemptLocked(current.present ? current : state);
+            }
         case SessionMintStatus::MintFailed:
             return TokenMintFailedResult();
         case SessionMintStatus::StorageError:
@@ -2427,7 +2458,12 @@ static HandlerResult users_set_pin(const RequestContext& ctx,
     std::lock_guard<std::mutex> lock(s_roleMutationMutex);
     std::lock_guard<std::mutex> pinLock(s_pinMutex);
     std::string existing;
-    if (!s_storage->Get(key, existing))
+    const ReadResult targetProbe = s_storage->TryGet(key, existing);
+    if (targetProbe == ReadResult::Error)
+    {
+        return StorageErrorResult("Failed to update entity");
+    }
+    if (targetProbe != ReadResult::Found)
     {
         return NotFoundResult("Entity not found");
     }
@@ -3080,7 +3116,13 @@ static void ReconcilePinFixture()
         {
             // A random value nobody knows: the ordinary sign-in is closed for
             // this fixture from here on.
-            const PasswordHash password = HashPassword(GenerateSessionId());
+            const std::string secret = GenerateSessionId();
+            if (secret.empty())
+            {
+                SPDLOG_ERROR("Touch-pos PIN fixture: random generation failed");
+                return;
+            }
+            const PasswordHash password = HashPassword(secret);
             if (password.salt.empty())
             {
                 SPDLOG_ERROR("Touch-pos PIN fixture: password hashing failed");
