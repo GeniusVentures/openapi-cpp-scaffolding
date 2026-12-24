@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kOpenCheckRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateCheckLineRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -290,6 +304,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateDeliveryAssignmentRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -391,7 +411,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateDeliveryAssignmentRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -484,6 +511,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateIngredientRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -585,7 +618,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateIngredientRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -715,6 +755,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateKitchenTicketRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -816,7 +862,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateKitchenTicketRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -909,6 +962,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateMenuCategoryRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1010,7 +1069,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateMenuCategoryRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1103,6 +1169,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateMenuItemRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1204,7 +1276,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateMenuItemRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1297,6 +1376,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateRestaurantMenuRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1398,7 +1483,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateRestaurantMenuRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1491,6 +1583,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateModifierGroupRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1592,7 +1690,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateModifierGroupRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1722,6 +1827,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateRecipeRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1823,7 +1934,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateRecipeRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1916,6 +2034,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateRiderRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -2017,7 +2141,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateRiderRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -2110,6 +2241,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateTableRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -2211,7 +2348,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateTableRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -2501,6 +2645,72 @@ protected:
     }
 
 public:
+    /// Request schema of openCheck from the spec, checked before anything is stored
+    static constexpr const char* kOpenCheckRequestSchema = R"json({"type":"object","required":["order_id","lines"],"properties":{"order_id":{"type":"string"},"table_id":{"type":"string","nullable":true},"lines":{"type":"array","items":{"type":"object","required":["line","line_kind"],"properties":{"line":{"type":"object","required":["line_id"],"properties":{"line_id":{"type":"string"}}},"line_kind":{"type":"string","enum":["standard","custom"]},"name":{"type":"string"},"unit_price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"quantity":{"type":"number"},"seat":{"type":"integer","nullable":true},"note":{"type":"string","nullable":true},"hold":{"type":"boolean"},"course":{"type":"integer","nullable":true},"sent":{"type":"boolean"}}}}}})json";
+
+    /// Request schema of updateCheckLine from the spec, checked before anything is stored
+    static constexpr const char* kUpdateCheckLineRequestSchema = R"json({"type":"object","required":["expected_revision"],"properties":{"expected_revision":{"type":"integer"},"line_kind":{"type":"string","enum":["standard","custom"]},"name":{"type":"string"},"unit_price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"quantity":{"type":"number"},"seat":{"type":"integer","nullable":true},"note":{"type":"string","nullable":true},"hold":{"type":"boolean"},"course":{"type":"integer","nullable":true}}})json";
+
+    /// Request schema of createDeliveryAssignment from the spec, checked before anything is stored
+    static constexpr const char* kCreateDeliveryAssignmentRequestSchema = R"json({"type":"object","required":["order_id","status"],"properties":{"order_id":{"type":"string"},"rider_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["unassigned","assigned","picked_up","en_route","delivered","failed","cancelled"]},"pickup_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"dropoff_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"estimated_delivery_at":{"type":"string","nullable":true,"format":"date-time"}}})json";
+
+    /// Request schema of updateDeliveryAssignment from the spec, checked before anything is stored
+    static constexpr const char* kUpdateDeliveryAssignmentRequestSchema = R"json({"type":"object","properties":{"order_id":{"type":"string"},"rider_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["unassigned","assigned","picked_up","en_route","delivered","failed","cancelled"]},"pickup_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"dropoff_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"estimated_delivery_at":{"type":"string","nullable":true,"format":"date-time"}}})json";
+
+    /// Request schema of createIngredient from the spec, checked before anything is stored
+    static constexpr const char* kCreateIngredientRequestSchema = R"json({"type":"object","required":["name","unit"],"properties":{"inventory_item_id":{"type":"string"},"name":{"type":"string"},"unit":{"type":"string"},"cost":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of updateIngredient from the spec, checked before anything is stored
+    static constexpr const char* kUpdateIngredientRequestSchema = R"json({"type":"object","properties":{"inventory_item_id":{"type":"string"},"name":{"type":"string"},"unit":{"type":"string"},"cost":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of createKitchenTicket from the spec, checked before anything is stored
+    static constexpr const char* kCreateKitchenTicketRequestSchema = R"json({"type":"object","required":["order_id","station","status"],"properties":{"order_id":{"type":"string"},"table_id":{"type":"string","nullable":true},"station":{"type":"string"},"status":{"type":"string","enum":["queued","preparing","ready","served","cancelled"]},"priority":{"type":"string","enum":["normal","rush"]},"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"quantity":{"type":"number"},"menu_item_id":{"type":"string"},"line_id":{"type":"string"},"note":{"type":"string"},"seat":{"type":"integer","nullable":true},"modifiers":{"type":"array","items":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"quantity":{"type":"number"}}}},"hold":{"type":"boolean"},"course":{"type":"integer","nullable":true}}}},"reason_code":{"type":"string","enum":["kitchen_error"],"nullable":true}}})json";
+
+    /// Request schema of updateKitchenTicket from the spec, checked before anything is stored
+    static constexpr const char* kUpdateKitchenTicketRequestSchema = R"json({"type":"object","properties":{"order_id":{"type":"string"},"table_id":{"type":"string","nullable":true},"station":{"type":"string"},"status":{"type":"string","enum":["queued","preparing","ready","served","cancelled"]},"priority":{"type":"string","enum":["normal","rush"]},"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"quantity":{"type":"number"},"menu_item_id":{"type":"string"},"line_id":{"type":"string"},"note":{"type":"string"},"seat":{"type":"integer","nullable":true},"modifiers":{"type":"array","items":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"quantity":{"type":"number"}}}},"hold":{"type":"boolean"},"course":{"type":"integer","nullable":true}}}},"reason_code":{"type":"string","enum":["kitchen_error"],"nullable":true}}})json";
+
+    /// Request schema of createMenuCategory from the spec, checked before anything is stored
+    static constexpr const char* kCreateMenuCategoryRequestSchema = R"json({"type":"object","required":["menu_id","name"],"properties":{"menu_id":{"type":"string"},"name":{"type":"string"},"sort_order":{"type":"integer"},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
+    /// Request schema of updateMenuCategory from the spec, checked before anything is stored
+    static constexpr const char* kUpdateMenuCategoryRequestSchema = R"json({"type":"object","properties":{"menu_id":{"type":"string"},"name":{"type":"string"},"sort_order":{"type":"integer"},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
+    /// Request schema of createMenuItem from the spec, checked before anything is stored
+    static constexpr const char* kCreateMenuItemRequestSchema = R"json({"type":"object","required":["category_id","name","price","status"],"properties":{"category_id":{"type":"string"},"product_id":{"type":"string","nullable":true},"name":{"type":"string"},"description":{"type":"string"},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","sold_out","inactive"]},"allergens":{"type":"array","items":{"type":"string"}},"modifier_group_ids":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of updateMenuItem from the spec, checked before anything is stored
+    static constexpr const char* kUpdateMenuItemRequestSchema = R"json({"type":"object","properties":{"category_id":{"type":"string"},"product_id":{"type":"string","nullable":true},"name":{"type":"string"},"description":{"type":"string"},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","sold_out","inactive"]},"allergens":{"type":"array","items":{"type":"string"}},"modifier_group_ids":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of createRestaurantMenu from the spec, checked before anything is stored
+    static constexpr const char* kCreateRestaurantMenuRequestSchema = R"json({"type":"object","required":["name","status"],"properties":{"name":{"type":"string"},"status":{"type":"string","enum":["draft","active","archived"]},"location_ids":{"type":"array","items":{"type":"string"}},"availability":{"type":"object"}}})json";
+
+    /// Request schema of updateRestaurantMenu from the spec, checked before anything is stored
+    static constexpr const char* kUpdateRestaurantMenuRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"status":{"type":"string","enum":["draft","active","archived"]},"location_ids":{"type":"array","items":{"type":"string"}},"availability":{"type":"object"}}})json";
+
+    /// Request schema of createModifierGroup from the spec, checked before anything is stored
+    static constexpr const char* kCreateModifierGroupRequestSchema = R"json({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"min_selected":{"type":"integer"},"max_selected":{"type":"integer"},"required":{"type":"boolean"},"modifiers":{"type":"array","items":{"type":"object","required":["id","tenant_id","organization_id","created_at","updated_at","name","price_delta"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"organization_id":{"type":"string"},"location_id":{"type":"string","nullable":true},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"deleted_at":{"type":"string","nullable":true,"format":"date-time"},"metadata":{"type":"object"},"name":{"type":"string"},"price_delta":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","inactive"]}}}}}})json";
+
+    /// Request schema of updateModifierGroup from the spec, checked before anything is stored
+    static constexpr const char* kUpdateModifierGroupRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"min_selected":{"type":"integer"},"max_selected":{"type":"integer"},"required":{"type":"boolean"},"modifiers":{"type":"array","items":{"type":"object","required":["id","tenant_id","organization_id","created_at","updated_at","name","price_delta"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"organization_id":{"type":"string"},"location_id":{"type":"string","nullable":true},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"deleted_at":{"type":"string","nullable":true,"format":"date-time"},"metadata":{"type":"object"},"name":{"type":"string"},"price_delta":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","inactive"]}}}}}})json";
+
+    /// Request schema of createRecipe from the spec, checked before anything is stored
+    static constexpr const char* kCreateRecipeRequestSchema = R"json({"type":"object","required":["menu_item_id","ingredients"],"properties":{"menu_item_id":{"type":"string"},"ingredients":{"type":"array","items":{"type":"object","required":["ingredient_id","quantity","unit"],"properties":{"ingredient_id":{"type":"string"},"quantity":{"type":"number"},"unit":{"type":"string"}}}}}})json";
+
+    /// Request schema of updateRecipe from the spec, checked before anything is stored
+    static constexpr const char* kUpdateRecipeRequestSchema = R"json({"type":"object","properties":{"menu_item_id":{"type":"string"},"ingredients":{"type":"array","items":{"type":"object","required":["ingredient_id","quantity","unit"],"properties":{"ingredient_id":{"type":"string"},"quantity":{"type":"number"},"unit":{"type":"string"}}}}}})json";
+
+    /// Request schema of createRider from the spec, checked before anything is stored
+    static constexpr const char* kCreateRiderRequestSchema = R"json({"type":"object","required":["person_id","status"],"properties":{"person_id":{"type":"string"},"status":{"type":"string","enum":["available","busy","offline","disabled"]},"current_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"vehicle_type":{"type":"string"}}})json";
+
+    /// Request schema of updateRider from the spec, checked before anything is stored
+    static constexpr const char* kUpdateRiderRequestSchema = R"json({"type":"object","properties":{"person_id":{"type":"string"},"status":{"type":"string","enum":["available","busy","offline","disabled"]},"current_location":{"type":"object","required":["latitude","longitude"],"properties":{"latitude":{"type":"number"},"longitude":{"type":"number"}}},"vehicle_type":{"type":"string"}}})json";
+
+    /// Request schema of createTable from the spec, checked before anything is stored
+    static constexpr const char* kCreateTableRequestSchema = R"json({"type":"object","required":["name","capacity","status"],"properties":{"name":{"type":"string"},"section":{"type":"string"},"capacity":{"type":"integer"},"status":{"type":"string","enum":["available","occupied","reserved","dirty","disabled"]},"asset_id":{"type":"string","nullable":true},"metadata":{"type":"object"}}})json";
+
+    /// Request schema of updateTable from the spec, checked before anything is stored
+    static constexpr const char* kUpdateTableRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"section":{"type":"string"},"capacity":{"type":"integer"},"status":{"type":"string","enum":["available","occupied","reserved","dirty","disabled"]},"asset_id":{"type":"string","nullable":true},"metadata":{"type":"object"}}})json";
+
     ~RestaurantPlugin() override = default;
 
     std::string GetName() override { return "Restaurant"; }

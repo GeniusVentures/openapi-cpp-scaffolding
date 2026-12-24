@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateInvoiceRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateInvoiceRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -317,6 +331,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateOrderRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -418,7 +438,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateOrderRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -510,7 +537,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateOrderLineRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -603,6 +637,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreatePaymentRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -681,6 +721,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCommitTenderRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -722,6 +768,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kPreviewTenderRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -800,6 +852,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kReceivePaymentWebhookRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -901,7 +959,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdatePaymentRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1042,6 +1107,36 @@ protected:
     }
 
 public:
+    /// Request schema of createInvoice from the spec, checked before anything is stored
+    static constexpr const char* kCreateInvoiceRequestSchema = R"json({"type":"object","required":["customer_id","status","total"],"properties":{"customer_id":{"type":"string"},"status":{"type":"string","enum":["draft","sent","partially_paid","paid","void","overdue"]},"issued_at":{"type":"string","format":"date-time"},"due_at":{"type":"string","format":"date-time"},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"balance_due":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of updateInvoice from the spec, checked before anything is stored
+    static constexpr const char* kUpdateInvoiceRequestSchema = R"json({"type":"object","properties":{"customer_id":{"type":"string"},"status":{"type":"string","enum":["draft","sent","partially_paid","paid","void","overdue"]},"issued_at":{"type":"string","format":"date-time"},"due_at":{"type":"string","format":"date-time"},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"balance_due":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of createOrder from the spec, checked before anything is stored
+    static constexpr const char* kCreateOrderRequestSchema = R"json({"type":"object","required":["status","channel","fulfillment_type","total"],"properties":{"customer_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["draft","pending","confirmed","in_progress","ready","fulfilled","cancelled","refunded"]},"table_id":{"type":"string","nullable":true},"tab_name":{"type":"string"},"channel":{"type":"string","enum":["pos","web","mobile","api","marketplace"]},"fulfillment_type":{"type":"string","enum":["pickup","delivery","dine_in","ship","service"]},"subtotal":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"discount_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tip_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"lines":{"type":"array","items":{"type":"object","required":["product_id","quantity","unit_price","line_total"],"properties":{"id":{"type":"string"},"product_id":{"type":"string"},"description":{"type":"string"},"quantity":{"type":"number"},"unit_price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"discount_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"line_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"modifiers":{"type":"array","items":{"type":"object"}},"seat":{"type":"integer","nullable":true}}}}}})json";
+
+    /// Request schema of updateOrder from the spec, checked before anything is stored
+    static constexpr const char* kUpdateOrderRequestSchema = R"json({"type":"object","properties":{"customer_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["draft","pending","confirmed","in_progress","ready","fulfilled","cancelled","refunded"]},"channel":{"type":"string","enum":["pos","web","mobile","api","marketplace"]},"fulfillment_type":{"type":"string","enum":["pickup","delivery","dine_in","ship","service"]},"subtotal":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"discount_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tip_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"lines":{"type":"array","items":{"type":"object","required":["product_id","quantity","unit_price","line_total"],"properties":{"id":{"type":"string"},"product_id":{"type":"string"},"description":{"type":"string"},"quantity":{"type":"number"},"unit_price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"discount_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"line_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"modifiers":{"type":"array","items":{"type":"object"}},"seat":{"type":"integer","nullable":true}}}}}})json";
+
+    /// Request schema of updateOrderLine from the spec, checked before anything is stored
+    static constexpr const char* kUpdateOrderLineRequestSchema = R"json({"type":"object","required":["revision"],"properties":{"revision":{"type":"integer"},"product_id":{"type":"string"},"description":{"type":"string"},"quantity":{"type":"number"},"unit_price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"modifiers":{"type":"array","items":{"type":"object"}},"discount_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of createPayment from the spec, checked before anything is stored
+    static constexpr const char* kCreatePaymentRequestSchema = R"json({"type":"object","required":["provider","method","status","amount"],"properties":{"order_id":{"type":"string","nullable":true},"invoice_id":{"type":"string","nullable":true},"provider":{"type":"string"},"method":{"type":"string","enum":["card","cash","ach","wallet","gift_card","house_account","comp","other"]},"status":{"type":"string","enum":["requires_action","authorized","captured","failed","voided","refunded"]},"amount":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"provider_reference":{"type":"string"}}})json";
+
+    /// Request schema of commitTender from the spec, checked before anything is stored
+    static constexpr const char* kCommitTenderRequestSchema = R"json({"type":"object","required":["order_id","expected_revision","method","tendered","expected_accepted","expected_captured","expected_remaining_balance"],"properties":{"order_id":{"type":"string"},"expected_revision":{"type":"integer"},"method":{"type":"string","enum":["cash","card","gift_card","house_account"]},"provider_reference":{"type":"string"},"tendered":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"expected_accepted":{"type":"boolean"},"expected_captured":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"expected_remaining_balance":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"expected_tip":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"expected_change":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of previewTender from the spec, checked before anything is stored
+    static constexpr const char* kPreviewTenderRequestSchema = R"json({"type":"object","required":["order_id","revision","method","tendered"],"properties":{"order_id":{"type":"string"},"revision":{"type":"integer"},"method":{"type":"string","enum":["cash","card","gift_card","house_account"]},"provider_reference":{"type":"string"},"tendered":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of receivePaymentWebhook from the spec, checked before anything is stored
+    static constexpr const char* kReceivePaymentWebhookRequestSchema = R"json({"type":"object","required":["provider","webhook_id","event_type","amount","occurred_at"],"properties":{"provider":{"type":"string"},"webhook_id":{"type":"string"},"event_type":{"type":"string"},"attempt_id":{"type":"string","nullable":true},"idempotency_key":{"type":"string","nullable":true},"provider_reference":{"type":"string","nullable":true},"amount":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"occurred_at":{"type":"string","format":"date-time"}}})json";
+
+    /// Request schema of updatePayment from the spec, checked before anything is stored
+    static constexpr const char* kUpdatePaymentRequestSchema = R"json({"type":"object","properties":{"order_id":{"type":"string","nullable":true},"invoice_id":{"type":"string","nullable":true},"provider":{"type":"string"},"method":{"type":"string","enum":["card","cash","ach","wallet","gift_card","other"]},"status":{"type":"string","enum":["requires_action","authorized","captured","failed","voided","refunded"]},"amount":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"provider_reference":{"type":"string"}}})json";
+
     ~CommercePlugin() override = default;
 
     std::string GetName() override { return "Commerce"; }

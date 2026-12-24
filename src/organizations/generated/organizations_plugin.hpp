@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateOrganizationRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateOrganizationRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -293,6 +307,12 @@ protected:
     }
 
 public:
+    /// Request schema of createOrganization from the spec, checked before anything is stored
+    static constexpr const char* kCreateOrganizationRequestSchema = R"json({"type":"object","required":["name","industry"],"properties":{"name":{"type":"string"},"legal_name":{"type":"string"},"industry":{"type":"string"},"tax_id":{"type":"string"},"contact":{"type":"object","properties":{"email":{"type":"string","nullable":true},"phone":{"type":"string","nullable":true},"website":{"type":"string","nullable":true}}},"address":{"type":"object","required":["line1","city","country"],"properties":{"line1":{"type":"string"},"line2":{"type":"string","nullable":true},"city":{"type":"string"},"region":{"type":"string"},"postal_code":{"type":"string"},"country":{"type":"string"},"latitude":{"type":"number","nullable":true},"longitude":{"type":"number","nullable":true}}},"timezone":{"type":"string"},"locale":{"type":"string"},"default_currency":{"type":"string"}}})json";
+
+    /// Request schema of updateOrganization from the spec, checked before anything is stored
+    static constexpr const char* kUpdateOrganizationRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"legal_name":{"type":"string"},"industry":{"type":"string"},"tax_id":{"type":"string"},"contact":{"type":"object","properties":{"email":{"type":"string","nullable":true},"phone":{"type":"string","nullable":true},"website":{"type":"string","nullable":true}}},"address":{"type":"object","required":["line1","city","country"],"properties":{"line1":{"type":"string"},"line2":{"type":"string","nullable":true},"city":{"type":"string"},"region":{"type":"string"},"postal_code":{"type":"string"},"country":{"type":"string"},"latitude":{"type":"number","nullable":true},"longitude":{"type":"number","nullable":true}}},"timezone":{"type":"string"},"locale":{"type":"string"},"default_currency":{"type":"string"}}})json";
+
     ~OrganizationsPlugin() override = default;
 
     std::string GetName() override { return "Organizations"; }

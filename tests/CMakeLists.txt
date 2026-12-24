@@ -78,6 +78,36 @@ target_include_directories(test_generated_plugin_storage_triage PRIVATE
 )
 add_test(NAME test_generated_plugin_storage_triage COMMAND test_generated_plugin_storage_triage)
 
+# Request body checked against the operation's request schema (one helper, every refusal kind)
+add_executable(test_request_schema_check
+    test_request_schema_check.cpp
+)
+target_link_libraries(test_request_schema_check PRIVATE
+    GTest::gtest_main
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_request_schema_check PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_request_schema_check COMMAND test_request_schema_check)
+
+# Generated create/update handlers refuse a body the request schema does not allow
+add_executable(test_generated_plugin_request_schema
+    test_generated_plugin_request_schema.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_generated_plugin_request_schema PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_generated_plugin_request_schema PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_generated_plugin_request_schema COMMAND test_generated_plugin_request_schema)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp

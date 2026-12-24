@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -86,6 +87,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kLoginRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -205,6 +212,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kRefreshTokenRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -283,6 +296,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateRoleRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -384,7 +403,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateRoleRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -477,6 +503,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateUserRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -578,7 +610,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateUserRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -683,6 +722,24 @@ protected:
     }
 
 public:
+    /// Request schema of login from the spec, checked before anything is stored
+    static constexpr const char* kLoginRequestSchema = R"json({"type":"object","required":["email","password"],"properties":{"email":{"type":"string"},"password":{"type":"string"},"mfa_code":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of refreshToken from the spec, checked before anything is stored
+    static constexpr const char* kRefreshTokenRequestSchema = R"json({"type":"object","required":["refresh_token"],"properties":{"refresh_token":{"type":"string"}}})json";
+
+    /// Request schema of createRole from the spec, checked before anything is stored
+    static constexpr const char* kCreateRoleRequestSchema = R"json({"type":"object","required":["name","scope"],"properties":{"name":{"type":"string"},"scope":{"type":"string"},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of updateRole from the spec, checked before anything is stored
+    static constexpr const char* kUpdateRoleRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"scope":{"type":"string"},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of createUser from the spec, checked before anything is stored
+    static constexpr const char* kCreateUserRequestSchema = R"json({"type":"object","required":["email","display_name"],"properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of updateUser from the spec, checked before anything is stored
+    static constexpr const char* kUpdateUserRequestSchema = R"json({"type":"object","properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}}}})json";
+
     ~IdentityPlugin() override = default;
 
     std::string GetName() override { return "Identity"; }

@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -86,6 +87,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kReceiveWebhookRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -124,6 +131,9 @@ protected:
     }
 
 public:
+    /// Request schema of receiveWebhook from the spec, checked before anything is stored
+    static constexpr const char* kReceiveWebhookRequestSchema = R"json({"type":"object","required":["provider","event_type","payload"],"properties":{"provider":{"type":"string"},"event_type":{"type":"string"},"payload":{"type":"object"}}})json";
+
     ~WebhooksPlugin() override = default;
 
     std::string GetName() override { return "Webhooks"; }
