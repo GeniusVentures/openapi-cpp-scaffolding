@@ -8,11 +8,13 @@
  * where the spec has no nullable, missing required field on create, body
  * that is not an object, nested object, array item) and per kind that must
  * pass (32 hex id, null where allowed, second-resolution and zone-less
- * date-times, unknown key, integral float, empty update body).
+ * date-times, a fraction of any length, unknown key, integral float, empty
+ * update body).
  */
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -34,6 +36,7 @@ using json = nlohmann::json;
 constexpr const char* kTaskSchema = R"json({"type":"object","required":["title","status"],"properties":{"title":{"type":"string"},"status":{"type":"string","enum":["todo","done"]},"count":{"type":"integer"},"ratio":{"type":"number"},"flag":{"type":"boolean"},"due_at":{"type":"string","format":"date-time"},"assignee_id":{"type":"string","format":"uuid","nullable":true},"email":{"type":"string","format":"email"},"tags":{"type":"array","items":{"type":"string"}},"price":{"type":"object","required":["amount"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"items":{"type":"array","items":{"type":"object","properties":{"seat":{"type":"integer","nullable":true},"note":{"type":"string"}}}},"meta":{"type":"object"}}})json";
 
 constexpr const char* kHexId = "11111111111111111111111111111111";
+constexpr std::size_t kLongFractionDigits = 100000;  // Exhausts a backtracking matcher's stack
 
 std::optional<std::string> Check(const json& body,
                                  bool requireRequired = false,
@@ -163,6 +166,18 @@ TEST(RequestSchemaCheckTest, DateTimesTheClientCanParsePass)
     ExpectPasses(json{{"due_at", "20260915T132700"}});
     ExpectPasses(json{{"due_at", "2026-09-15 13:27:00,123Z"}});
     ExpectPasses(json{{"due_at", "-123450101 00:00:00 Z"}});
+}
+
+TEST(RequestSchemaCheckTest, LongFractionPasses)
+{
+    ExpectPasses(json{{"due_at", "2026-12-24T10:00:00." + std::string(kLongFractionDigits, '1') + "Z"}});
+}
+
+TEST(RequestSchemaCheckTest, LongFractionWithABadTailIsRefused)
+{
+    const std::string text = "2026-12-24T10:00:00." + std::string(kLongFractionDigits, '1') + "X";
+
+    ExpectRefusal(R"(due_at must be a date-time string; got ")" + text + R"(")", json{{"due_at", text}});
 }
 
 TEST(RequestSchemaCheckTest, UnknownKeyIsIgnored)

@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstddef>
 #include <optional>
-#include <regex>
 #include <sstream>
 #include <string>
 
@@ -30,16 +29,140 @@ namespace genius::os
 namespace detail
 {
 
+constexpr std::size_t kTwoDigits = 2;
+constexpr std::size_t kMinYearDigits = 4;
+constexpr std::size_t kMaxYearDigits = 6;
+
+inline bool IsDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+///
+/// The character at pos, or NUL past the end: NUL is neither a digit, a
+/// separator nor a zone mark, so every check below simply fails there.
+///
+inline char At(const std::string& text, std::size_t pos)
+{
+    return pos < text.size() ? text[pos] : '\0';
+}
+
+inline bool DigitsAt(const std::string& text, std::size_t pos)
+{
+    return IsDigit(At(text, pos)) && IsDigit(At(text, pos + 1u));
+}
+
+///
+/// Everything after the year: an optional hyphen and the two-digit month,
+/// the same for the day, then up to the end an optional time (a space or T,
+/// the two-digit hour, then each optionally a colon and two digits for the
+/// minute and the second, then optionally a dot or comma and the fraction)
+/// and an optional zone (Z, z or a signed two-digit hour, optionally a
+/// colon and two-digit minutes, after an optional space). Each optional
+/// part is taken when its digits are there and left when they are not; what
+/// is left over then fails the end check.
+///
+inline bool RestOfDateTime(const std::string& text, std::size_t pos)
+{
+    if (At(text, pos) == '-')
+    {
+        ++pos;
+    }
+    if (!DigitsAt(text, pos))
+    {
+        return false;
+    }
+    pos += kTwoDigits;
+    if (At(text, pos) == '-')
+    {
+        ++pos;
+    }
+    if (!DigitsAt(text, pos))
+    {
+        return false;
+    }
+    pos += kTwoDigits;
+    const char timeSeparator = At(text, pos);
+    if (timeSeparator != ' ' && timeSeparator != 'T')
+    {
+        return pos == text.size();
+    }
+    ++pos;
+    if (!DigitsAt(text, pos))
+    {
+        return false;
+    }
+    pos += kTwoDigits;
+    std::size_t next = pos + ((At(text, pos) == ':') ? 1u : 0u);
+    if (DigitsAt(text, next))
+    {
+        pos = next + kTwoDigits;
+        next = pos + ((At(text, pos) == ':') ? 1u : 0u);
+        if (DigitsAt(text, next))
+        {
+            pos = next + kTwoDigits;
+            const char dot = At(text, pos);
+            if (dot == '.' || dot == ',')
+            {
+                std::size_t end = pos + 1u;
+                while (IsDigit(At(text, end)))
+                {
+                    ++end;
+                }
+                if (end == pos + 1u)
+                {
+                    return false;
+                }
+                pos = end;
+            }
+        }
+    }
+    const std::size_t zone = pos + ((At(text, pos) == ' ') ? 1u : 0u);
+    const char zoneMark = At(text, zone);
+    if (zoneMark == 'z' || zoneMark == 'Z')
+    {
+        pos = zone + 1u;
+    }
+    else if (zoneMark == '+' || zoneMark == '-')
+    {
+        if (!DigitsAt(text, zone + 1u))
+        {
+            return false;
+        }
+        pos = zone + 1u + kTwoDigits;
+        next = pos + ((At(text, pos) == ':') ? 1u : 0u);
+        if (DigitsAt(text, next))
+        {
+            pos = next + kTwoDigits;
+        }
+    }
+    return pos == text.size();
+}
+
 ///
 /// The date-time grammar of the generated client's parser, so the server
-/// refuses exactly the strings that client cannot read. No calendar range
-/// check: the client has none either, it reads 2026-02-30 as 2026-03-02.
+/// refuses exactly the strings that client cannot read: a signed year of
+/// four to six digits, then RestOfDateTime. The year's length is the only
+/// choice to try, so the work is linear in the text and the stack stays
+/// flat. No calendar range check: the client has none either, it reads
+/// 2026-02-30 as 2026-03-02.
 ///
 inline bool IsDateTime(const std::string& text)
 {
-    static const std::regex kPattern(
-        R"(^([+-]?\d{4,6})-?(\d\d)-?(\d\d)(?:[ T](\d\d)(?::?(\d\d)(?::?(\d\d)(?:[.,](\d+))?)?)?( ?[zZ]| ?([-+])(\d\d)(?::?(\d\d))?)?)?$)");
-    return std::regex_match(text, kPattern);
+    const std::size_t sign = (At(text, 0u) == '+' || At(text, 0u) == '-') ? 1u : 0u;
+    std::size_t digits = sign;
+    while (IsDigit(At(text, digits)))
+    {
+        ++digits;
+    }
+    for (std::size_t year = kMinYearDigits; year <= kMaxYearDigits && sign + year <= digits; ++year)
+    {
+        if (RestOfDateTime(text, sign + year))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 ///

@@ -168,7 +168,7 @@ TEST_F(GeneratedRequestSchemaTest, Create_StoresAValidBody)
     ASSERT_EQ(1u, m_engine.m_puts.size());
     const json stored = json::parse(m_engine.m_puts.front().second, nullptr, false);
     EXPECT_EQ("done", stored.value("status", ""));
-    EXPECT_EQ(32u, stored.value("id", "").size());
+    EXPECT_EQ(std::string(kTaskId).size(), stored.value("id", "").size());
 }
 
 TEST_F(GeneratedRequestSchemaTest, Update_RefusesBadDateTimeAndWritesNothing)
