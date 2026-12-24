@@ -1071,10 +1071,6 @@ static json DefaultAdminRoles()
                              {"scope",            kRoleDefaultScope}}});
 }
 
-using IdentityPuts = std::vector<std::pair<std::string, std::string>>;
-static std::mutex s_roleMutationMutex;
-static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName);
-
 static HandlerResult
 auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::string& /*p*/, const std::string& body)
 {
@@ -1136,20 +1132,6 @@ auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::s
         // precondition is revalidated inside the serialized commit (P-11).
         if (u.value("status", std::string()) != kUserStatusActive)
             return InvalidCredentialsResult();
-
-        // A tenant provisioned outside these handlers gets its POS defaults at
-        // first sign-in, before the token's grants resolve. An empty tenant
-        // names none: the startup backfill covers it.
-        const std::string tenantId = RowTenantId(u);
-        if (!tenantId.empty())
-        {
-            std::lock_guard<std::mutex> roleLock(s_roleMutationMutex);
-            IdentityPuts puts;
-            if (!AppendPosDefaults(puts, tenantId, {}) || (!puts.empty() && !s_storage->WriteBatch(puts, {})))
-            {
-                return StorageErrorResult("Failed to store entity");
-            }
-        }
 
         const std::string sessionId = GenerateSessionId();
         if (sessionId.empty())
@@ -1419,6 +1401,10 @@ static std::string GenerateUserUuid() noexcept
     }
     return result;
 }
+
+using IdentityPuts = std::vector<std::pair<std::string, std::string>>;
+static std::mutex s_roleMutationMutex;
+static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName);
 
 /**
  * @brief      Create a user with contract-required defaults
@@ -2369,33 +2355,13 @@ static json CanonicalAdminRoleRow()
 }
 
 #if __has_include("pos_capabilities.hpp")
-static std::string PosRoleId(const std::string& name, const std::string& tenantId)
-{
-    return name + "role" + HexEncode(tenantId);
-}
-
 // An empty tenant selects startup backfill. Runtime provisioning only seeds a
-// tenant without a role row, so admin deletions survive until restart.
-// ponytail: the floor role row is the "provisioned" marker, so sign-in needs
-// one point read instead of the scan; a tenant whose roles were all deleted is
-// seeded again at its next provisioning or sign-in. Upgrade path: a per-tenant
-// seeded marker.
+// tenant's first identity transaction, so admin deletions survive until restart.
 static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName)
 {
     std::map<std::string, std::set<std::string>> names;
     std::set<std::string> bindings;
     IdentityPuts rows;
-    if (!tenant.empty())
-    {
-        const auto key = KeyBuilder::Build("identity", "roles", PosRoleId("floor", tenant));
-        std::string stored;
-        const auto probe = key.has_value() ? s_storage->TryGet(key.value(), stored) : ReadResult::Error;
-        if (probe != ReadResult::NotFound)
-        {
-            // Found: provisioned. Error: fail closed.
-            return probe == ReadResult::Found;
-        }
-    }
     for (const std::string entity : {"roles", "users"})
     {
         if (s_storage->TryScan(KeyBuilder::MakePrefix("identity", entity), rows) != ScanResult::Complete)
@@ -2431,7 +2397,7 @@ static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, con
     {
         names.try_emplace(kRoleDefaultTenantId);
     }
-    else if (const auto held = names.find(tenant); held != names.end() && !held->second.empty())
+    else if (names.count(tenant) != 0)
     {
         return true;
     }
@@ -2452,7 +2418,7 @@ static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, con
                 permissions.push_back(pos::POS_VIEW_REPORTS);
                 permissions.push_back(pos::POS_CUSTOM_ITEM);
             }
-            const auto id = PosRoleId(name, tenantId);
+            const auto id = name + "role" + HexEncode(tenantId);
             const auto key = KeyBuilder::Build("identity", "roles", id);
             if (!key.has_value())
             {
