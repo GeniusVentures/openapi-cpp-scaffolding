@@ -729,16 +729,16 @@ public:
     static constexpr const char* kRefreshTokenRequestSchema = R"json({"type":"object","required":["refresh_token"],"properties":{"refresh_token":{"type":"string"}}})json";
 
     /// Request schema of createRole from the spec, checked before anything is stored
-    static constexpr const char* kCreateRoleRequestSchema = R"json({"type":"object","required":["name","scope"],"properties":{"name":{"type":"string"},"scope":{"type":"string"},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+    static constexpr const char* kCreateRoleRequestSchema = R"json({"type":"object","required":["name","scope"],"properties":{"name":{"type":"string"},"scope":{"type":"string","enum":["tenant","organization","location"]},"permissions":{"type":"array","items":{"type":"string"}}}})json";
 
     /// Request schema of updateRole from the spec, checked before anything is stored
-    static constexpr const char* kUpdateRoleRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"scope":{"type":"string"},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+    static constexpr const char* kUpdateRoleRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"scope":{"type":"string","enum":["tenant","organization","location"]},"permissions":{"type":"array","items":{"type":"string"}}}})json";
 
     /// Request schema of createUser from the spec, checked before anything is stored
-    static constexpr const char* kCreateUserRequestSchema = R"json({"type":"object","required":["email","display_name"],"properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}}}})json";
+    static constexpr const char* kCreateUserRequestSchema = R"json({"type":"object","required":["email","display_name"],"properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["invited","active","disabled","locked"]}}})json";
 
     /// Request schema of updateUser from the spec, checked before anything is stored
-    static constexpr const char* kUpdateUserRequestSchema = R"json({"type":"object","properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}}}})json";
+    static constexpr const char* kUpdateUserRequestSchema = R"json({"type":"object","properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["invited","active","disabled","locked"]}}})json";
 
     ~IdentityPlugin() override = default;
 

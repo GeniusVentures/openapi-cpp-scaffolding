@@ -308,10 +308,10 @@ protected:
 
 public:
     /// Request schema of createTenant from the spec, checked before anything is stored
-    static constexpr const char* kCreateTenantRequestSchema = R"json({"type":"object","required":["name","slug"],"properties":{"name":{"type":"string"},"slug":{"type":"string"},"plan_id":{"type":"string","nullable":true}}})json";
+    static constexpr const char* kCreateTenantRequestSchema = R"json({"type":"object","required":["name","slug"],"properties":{"name":{"type":"string"},"slug":{"type":"string"},"plan_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["trial","active","past_due","suspended","cancelled"]}}})json";
 
     /// Request schema of updateTenant from the spec, checked before anything is stored
-    static constexpr const char* kUpdateTenantRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"slug":{"type":"string"},"plan_id":{"type":"string","nullable":true}}})json";
+    static constexpr const char* kUpdateTenantRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"slug":{"type":"string"},"plan_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["trial","active","past_due","suspended","cancelled"]}}})json";
 
     ~TenancyPlugin() override = default;
 

@@ -151,6 +151,21 @@ def _request_schema_node(spec: dict, node, where: str, seen: frozenset) -> dict:
     return reduced
 
 
+def _response_schema(spec, node, where, seen=frozenset()):
+    node, seen = _resolve_ref(spec, node, where, seen)
+    merged = {}
+    properties = {}
+    for part in node.get('allOf', []):
+        base = _response_schema(spec, part, where, seen)
+        merged.update(base)
+        properties.update(base.get('properties', {}))
+    merged.update(node)
+    properties.update(node.get('properties', {}))
+    if properties:
+        merged['properties'] = properties
+    return merged
+
+
 def _request_schema(spec: dict, operation: dict):
     """The operation's application/json request schema, reduced to what the
     check enforces; None when the operation takes no body."""
@@ -162,7 +177,27 @@ def _request_schema(spec: dict, operation: dict):
     schema = (body.get('content') or {}).get('application/json', {}).get('schema')
     if schema is None:
         raise ValueError(f'{op_id}: requestBody has no application/json schema')
-    return _request_schema_node(spec, schema, op_id, frozenset())
+    reduced = _request_schema_node(spec, schema, op_id, frozenset())
+    match = re.fullmatch(r'(#/components/schemas/[^/]+)(?:Create|Update)', schema.get('$ref', ''))
+    if not match:
+        return reduced
+    responses = operation.get('responses') or {}
+    response, _ = _resolve_ref(spec, responses.get('201', responses.get('200', {})), op_id, frozenset())
+    record = response.get('content', {}).get('application/json', {}).get('schema', {})
+    if record.get('$ref') != match[1]:
+        record = _response_schema(spec, record, op_id).get('properties', {}).get('data', {})
+        if record.get('$ref') != match[1]:
+            return reduced
+    fields = _response_schema(spec, record, op_id).get('properties', {})
+    for name, field in fields.items():
+        field = _response_schema(spec, field, f'{op_id}.{name}')
+        if 'enum' in field:
+            properties = reduced.setdefault('properties', {})
+            if name in properties:
+                properties[name].setdefault('enum', field['enum'])
+            else:
+                properties[name] = {k: field[k] for k in ('type', 'enum', 'nullable') if k in field}
+    return reduced
 
 
 def _schema_const_name(operation_id: str) -> str:

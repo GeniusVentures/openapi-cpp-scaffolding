@@ -3,7 +3,7 @@
  * @brief      Generated create/update handlers refuse a body the request schema does not allow
  * @date       2026-12-24
  *
- * Drives the generated tasks plugin through RouteTyped and
+ * Drives generated plugins through RouteTyped and
  * HttpStatusForResult with a recording storage engine: a refused body
  * answers 400 INVALID_REQUEST naming the field and the allowed values and
  * writes nothing, a valid body is stored, and a missing row still answers
@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "base/http_status_for_result.hpp"
+#include "locations/generated/locations_plugin.hpp"
 #include "operations/generated/operations_plugin.hpp"
 #include "singleton/CServiceLocator.hpp"
 #include "singleton/HandlerResult.hpp"
@@ -135,6 +136,31 @@ protected:
         EXPECT_EQ(message, doc["error"].value("message", "")) << result.GetBody();
     }
 };
+
+TEST_F(GeneratedRequestSchemaTest, LocationStatusIsCheckedBeforeCreateAndUpdate)
+{
+    LocationsPlugin locations;
+    ASSERT_TRUE(locations.Initialize(m_locator));
+    const std::string path = "/api/v1/locations";
+    const std::string message = R"(status must be one of ["active", "inactive", "coming_soon"]; got "open")";
+
+    ExpectRefused(m_pm.RouteTyped(m_ctx, "POST", path, R"({"name":"X","type":"store","status":"open"})"), message);
+    EXPECT_TRUE(m_engine.m_puts.empty());
+
+    const auto created = m_pm.RouteTyped(m_ctx, "POST", path, R"({"name":"X","type":"store","status":"active"})");
+    ASSERT_EQ(boost::beast::http::status::created, genius::os::HttpStatusForResult(created));
+    ASSERT_EQ(1u, m_engine.m_puts.size());
+    m_engine.m_nextRead = ReadResult::Found;
+    m_engine.m_storedValue = m_engine.m_puts.front().second;
+    const std::string item = path + "/" + json::parse(m_engine.m_storedValue).at("id").get<std::string>();
+
+    ExpectRefused(m_pm.RouteTyped(m_ctx, "PATCH", item, R"({"status":"open"})"), message);
+    EXPECT_EQ(1u, m_engine.m_puts.size());
+    const auto updated = m_pm.RouteTyped(m_ctx, "PATCH", item, R"({"status":"inactive"})");
+    EXPECT_EQ(boost::beast::http::status::ok, genius::os::HttpStatusForResult(updated));
+    ASSERT_EQ(2u, m_engine.m_puts.size());
+    EXPECT_EQ("inactive", json::parse(m_engine.m_puts.back().second).value("status", ""));
+}
 
 TEST_F(GeneratedRequestSchemaTest, Create_RefusesEnumValueOutsideTheSpec)
 {

@@ -108,6 +108,12 @@ target_include_directories(test_generated_plugin_request_schema PRIVATE
 )
 add_test(NAME test_generated_plugin_request_schema COMMAND test_generated_plugin_request_schema)
 
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME test_generate_plugin
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_generate_plugin.py
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp
