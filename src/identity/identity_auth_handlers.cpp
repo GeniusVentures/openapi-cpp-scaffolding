@@ -289,6 +289,13 @@ static HandlerResult ConflictResult(const std::string& message)
     return HandlerResult::Failure(ResultCategory::Conflict, ErrorEnvelope("CONFLICT", message));
 }
 
+/// A duplicate email: CONFLICT's category and message, with a code of its
+/// own so a client can point at the email field instead of reading text.
+static HandlerResult EmailInUseResult(const std::string& message)
+{
+    return HandlerResult::Failure(ResultCategory::Conflict, ErrorEnvelope("EMAIL_IN_USE", message));
+}
+
 static HandlerResult StorageErrorResult(const std::string& message)
 {
     return HandlerResult::Failure(ResultCategory::InternalError, ErrorEnvelope("STORAGE_ERROR", message));
@@ -1535,7 +1542,7 @@ static HandlerResult users_create(const RequestContext& ctx,
         std::string existingId;
         if (s_storage->Get(emailKey.value(), existingId))
         {
-            return ConflictResult("A user with this email already exists");
+            return EmailInUseResult("A user with this email already exists");
         }
         IdentityPuts puts = {{keyResult.value(), user.dump()}, {emailKey.value(), id}};
         if (!AppendPosDefaults(puts, ctx.tenantId, {}) || !s_storage->WriteBatch(puts, {}))
@@ -1916,7 +1923,7 @@ static HandlerResult users_update(const RequestContext& ctx,
                 std::string owner;
                 if (s_storage->Get(newIndexKey.value(), owner) && owner != id)
                 {
-                    return ConflictResult("A user with this email already exists");
+                    return EmailInUseResult("A user with this email already exists");
                 }
                 if (!oldEmail.empty())
                 {

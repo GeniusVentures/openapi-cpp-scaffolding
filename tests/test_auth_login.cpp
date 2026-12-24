@@ -2226,7 +2226,11 @@ TEST_F(AuthLoginTest, UsersCreate_WritesEmailIndexAndRejectsDuplicates)
     auto dup = json::parse(m_pm.Route(
         m_ctx, "POST", "/api/v1/users", R"({"email":"newuser@test.com"})"));
     ASSERT_TRUE(dup.contains("error")) << dup.dump();
-    EXPECT_EQ("CONFLICT", dup.at("error").at("code").get<std::string>());
+    // Its own code, so a client can point at the email field.
+    EXPECT_EQ("EMAIL_IN_USE", dup.at("error").at("code").get<std::string>());
+    // Nothing written: the index still resolves to the first user.
+    ASSERT_TRUE(m_engine->Get(emailKey.value(), resolved));
+    EXPECT_EQ(id, resolved);
 }
 
 TEST_F(AuthLoginTest, UsersCreate_DropsServerOwnedFieldsFromBody)
@@ -2293,13 +2297,18 @@ TEST_F(AuthLoginTest, UsersUpdate_EmailConflictWhenTargetTaken)
         m_ctx, "PATCH", "/api/v1/users/user-changer-001",
         R"({"email":"owner@test.com"})"));
     ASSERT_TRUE(resp.contains("error")) << resp.dump();
-    EXPECT_EQ("CONFLICT", resp.at("error").at("code").get<std::string>());
+    EXPECT_EQ("EMAIL_IN_USE", resp.at("error").at("code").get<std::string>());
     // The owner's index still resolves to the owner.
     std::string resolved;
     ASSERT_TRUE(m_engine->Get(
         KeyBuilder::Build("identity", "users_by_email", "owner@test.com").value(),
         resolved));
     EXPECT_EQ("user-owner-001", resolved);
+    // Nothing written: the changer keeps its own email.
+    ASSERT_TRUE(m_engine->Get(
+        KeyBuilder::Build("identity", "users", "user-changer-001").value(),
+        resolved));
+    EXPECT_EQ("changer@test.com", json::parse(resolved).value("email", std::string()));
 }
 
 TEST_F(AuthLoginTest, UsersCreate_StoresGivenStatus)
@@ -4216,8 +4225,8 @@ TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SecondClaimOnSameEmailRejected)
     init_identity_overrides(&m_pm, m_locator);
 
     // S-05 pin (B-J d): the login index is the uniqueness constraint — a
-    // second create claiming the same email answers the EXISTING CONFLICT
-    // envelope, and the first account is untouched.
+    // second create claiming the same email is refused as a duplicate email
+    // (EMAIL_IN_USE, Conflict category), and the first account is untouched.
     json firstBody;
     firstBody["email"]        = "dup@test.com";
     firstBody["display_name"] = "Dup One";
@@ -4238,7 +4247,7 @@ TEST_F(AuthLoginTest, RealHandler_AssignmentGate_SecondClaimOnSameEmailRejected)
     const auto second =
         json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/users", firstBody.dump()));
     ASSERT_TRUE(second.contains("error")) << second.dump();
-    EXPECT_EQ("CONFLICT", second.at("error").at("code").get<std::string>()) << second.dump();
+    EXPECT_EQ("EMAIL_IN_USE", second.at("error").at("code").get<std::string>()) << second.dump();
 
     std::string recordAfter;
     ASSERT_TRUE(m_engine->Get(userKey.value(), recordAfter));
