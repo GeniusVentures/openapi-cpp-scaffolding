@@ -1316,11 +1316,11 @@ TEST_F(AuthLoginTest, UsersUpdate_ItemRoute_AllowlistProtectsServerOwnedFields)
     init_identity_overrides(&m_pm, m_locator);
     SeedUser("allowlist@test.com", kTestPassword, "user-allow-001");
 
-    // Attempt to rewrite identity, tenancy, roles, status, and credentials.
+    // Attempt to rewrite identity, tenancy, roles, and credentials.
     const std::string body =
         R"({"display_name":"Legit Rename",)"
         R"("id":"forged-id","tenant_id":"other","organization_id":"other",)"
-        R"("roles":[{"name":"admin"}],"role":"admin","status":"disabled",)"
+        R"("roles":[{"name":"admin"}],"role":"admin",)"
         R"("password_hash":"evil","password_salt":"evil","password_iterations":1,)"
         R"("created_at":"1999-01-01T00:00:00Z"})";
     auto resp = json::parse(
@@ -1331,7 +1331,7 @@ TEST_F(AuthLoginTest, UsersUpdate_ItemRoute_AllowlistProtectsServerOwnedFields)
     EXPECT_EQ("Legit Rename", resp.at("display_name").get<std::string>());
     // Server-owned fields keep their stored values on the wire AND in
     // storage — only UserUpdate's fields (email, display_name, person_id,
-    // role_ids) are patchable.
+    // role_ids, status) are patchable.
     auto key = KeyBuilder::Build("identity", "users", "user-allow-001");
     ASSERT_TRUE(key.has_value());
     std::string stored;
@@ -2235,9 +2235,10 @@ TEST_F(AuthLoginTest, UsersCreate_DropsServerOwnedFieldsFromBody)
     auto resp = json::parse(m_pm.Route(
         m_ctx, "POST", "/api/v1/users",
         R"({"email":"crafted@test.com","roles":[{"name":"admin"}],)"
-        R"("tenant_id":"other","status":"disabled","password_hash":"evil"})"));
+        R"("tenant_id":"other","password_hash":"evil"})"));
     ASSERT_FALSE(resp.contains("error")) << resp.dump();
     EXPECT_EQ("default", resp.at("tenant_id").get<std::string>());
+    // Absent from the body, the status takes its default.
     EXPECT_EQ("active", resp.at("status").get<std::string>());
     EXPECT_FALSE(resp.contains("password_hash"));
     // roles arrive only through role_ids resolution — never raw.
@@ -2299,6 +2300,102 @@ TEST_F(AuthLoginTest, UsersUpdate_EmailConflictWhenTargetTaken)
         KeyBuilder::Build("identity", "users_by_email", "owner@test.com").value(),
         resolved));
     EXPECT_EQ("user-owner-001", resolved);
+}
+
+TEST_F(AuthLoginTest, UsersCreate_StoresGivenStatus)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    for (const char* status : {"invited", "active", "disabled", "locked"})
+    {
+        auto resp = json::parse(m_pm.Route(
+            m_ctx, "POST", "/api/v1/users",
+            json{{"email", std::string(status) + "@test.com"},
+                 {"display_name", status},
+                 {"status", status}}
+                .dump()));
+        ASSERT_FALSE(resp.contains("error")) << resp.dump();
+        EXPECT_EQ(status, resp.at("status").get<std::string>());
+
+        std::string stored;
+        ASSERT_TRUE(m_engine->Get(
+            KeyBuilder::Build("identity", "users", resp.at("id").get<std::string>())
+                .value(),
+            stored));
+        EXPECT_EQ(status, json::parse(stored).at("status").get<std::string>());
+    }
+}
+
+TEST_F(AuthLoginTest, UsersCreate_UnknownStatusIsInvalidRequestAndWritesNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    auto resp = json::parse(m_pm.Route(
+        m_ctx, "POST", "/api/v1/users",
+        R"({"email":"bogus@test.com","display_name":"Bogus","status":"bogus"})"));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("INVALID_REQUEST", resp.at("error").at("code").get<std::string>());
+
+    // Nothing written: the email resolves to no user.
+    std::string resolved;
+    EXPECT_FALSE(m_engine->Get(
+        KeyBuilder::Build("identity", "users_by_email", "bogus@test.com").value(),
+        resolved));
+}
+
+TEST_F(AuthLoginTest, UsersUpdate_StoresGivenStatus)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("status@test.com", kTestPassword, "user-status-001");
+
+    auto resp = json::parse(m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-status-001", R"({"status":"disabled"})"));
+    ASSERT_FALSE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("disabled", resp.at("status").get<std::string>());
+
+    std::string stored;
+    ASSERT_TRUE(m_engine->Get(
+        KeyBuilder::Build("identity", "users", "user-status-001").value(), stored));
+    EXPECT_EQ("disabled", json::parse(stored).at("status").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, UsersUpdate_UnknownStatusIsInvalidRequestAndWritesNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("bogus-patch@test.com", kTestPassword, "user-bogus-001");
+
+    auto key = KeyBuilder::Build("identity", "users", "user-bogus-001");
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(key.value(), before));
+
+    auto resp = json::parse(m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-bogus-001", R"({"status":"bogus"})"));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("INVALID_REQUEST", resp.at("error").at("code").get<std::string>());
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(key.value(), after));
+    EXPECT_EQ(before, after) << "a refused patch must not touch the record";
+}
+
+TEST_F(AuthLoginTest, UsersUpdate_CannotDisableYourOwnAccount)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    SeedUser("self@test.com", kTestPassword, "user-self-001");
+    m_ctx.userId = "user-self-001";
+
+    auto key = KeyBuilder::Build("identity", "users", "user-self-001");
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(key.value(), before));
+
+    auto resp = json::parse(m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-self-001", R"({"status":"disabled"})"));
+    ASSERT_TRUE(resp.contains("error")) << resp.dump();
+    EXPECT_EQ("CONFLICT", resp.at("error").at("code").get<std::string>());
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(key.value(), after));
+    EXPECT_EQ(before, after) << "the refusal must not touch the record";
 }
 
 TEST_F(AuthLoginTest, UsersUpdate_ResolvesRoleIdsIntoEmbeddedRoles)
@@ -3527,6 +3624,47 @@ TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_DisabledUserCannotRefresh)
     const json record = json::parse(recordStr);
     EXPECT_EQ(Sha256Hex(issuedRefresh),
               record.at("refresh_digest").get<std::string>())
+        << "the denied refresh must leave the session record untouched";
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_UserDisabledThroughUpdateCannotSignIn)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // Disabled through the admin update, with the correct credentials.
+    const auto patch = json::parse(m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", R"({"status":"disabled"})"));
+    ASSERT_FALSE(patch.contains("error")) << patch.dump();
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_TRUE(login.contains("error")) << login.dump();
+    EXPECT_EQ("INVALID_CREDENTIALS", login.at("error").at("code").get<std::string>());
+    EXPECT_EQ("Invalid email or password",
+              login.at("error").at("message").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RealHandler_StatusEnforcement_UserDisabledThroughUpdateCannotRefresh)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    const auto login = LoginViaRoute(m_pm, m_ctx, kTestEmail, kTestPassword);
+    ASSERT_FALSE(login.contains("error")) << login.dump();
+    const std::string issuedRefresh = login.at("refresh_token").get<std::string>();
+
+    // Then an admin disables the account.
+    const auto patch = json::parse(m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/users/user-test-001", R"({"status":"disabled"})"));
+    ASSERT_FALSE(patch.contains("error")) << patch.dump();
+
+    const auto denied = RefreshViaRoute(m_pm, m_ctx, issuedRefresh);
+    ASSERT_TRUE(denied.contains("error")) << denied.dump();
+    EXPECT_EQ("INVALID_TOKEN", denied.at("error").at("code").get<std::string>())
+        << "a disabled account must not refresh";
+
+    std::string recordStr;
+    ASSERT_TRUE(m_engine->Get(SessionRecordKeyFor("user-test-001"), recordStr));
+    EXPECT_EQ(Sha256Hex(issuedRefresh),
+              json::parse(recordStr).at("refresh_digest").get<std::string>())
         << "the denied refresh must leave the session record untouched";
 }
 

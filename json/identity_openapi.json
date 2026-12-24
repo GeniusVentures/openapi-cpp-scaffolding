@@ -1188,13 +1188,7 @@
             "type": "string"
           },
           "status": {
-            "type": "string",
-            "enum": [
-              "invited",
-              "active",
-              "disabled",
-              "locked"
-            ]
+            "$ref": "#/components/schemas/UserStatus"
           },
           "person_id": {
             "type": "string",
@@ -1244,6 +1238,9 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          "status": {
+            "$ref": "#/components/schemas/UserStatus"
           }
         },
         "required": [
@@ -1289,10 +1286,22 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          "status": {
+            "$ref": "#/components/schemas/UserStatus"
           }
         },
         "required": [
 
+        ]
+      },
+      "UserStatus": {
+        "type": "string",
+        "enum": [
+          "invited",
+          "active",
+          "disabled",
+          "locked"
         ]
       }
     }

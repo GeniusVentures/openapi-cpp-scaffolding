@@ -4,7 +4,7 @@
  * @date       2026-12-04
  * @author     Kenneth L. Hurley
  *
- * One owning module for every write to identity/refresh_tokens/*: login
+ * One owning module for every write under identity/refresh_tokens/: login
  * replace, refresh rotate, logout revoke and administrative revoke all
  * route through this class, and NOTHING else writes that prefix (D-02).
  */
@@ -40,6 +40,15 @@ enum class SessionMutationResult
 /// identity_auth_handlers.cpp consumes this constant.
 ///
 inline constexpr char kUserStatusActive[] = "active";
+
+///
+/// The other UserStatus values of the identity contract. An administrator
+/// sets them through the user create and update routes; none of them may
+/// hold or mint a session, which the auth boundaries read as "not active".
+///
+inline constexpr char kUserStatusInvited[] = "invited";
+inline constexpr char kUserStatusDisabled[] = "disabled";
+inline constexpr char kUserStatusLocked[] = "locked";
 
 ///
 /// The ONE mutex-guarded session-mutation mechanism in the identity domain

@@ -306,11 +306,12 @@ static HandlerResult InvalidRefreshTokenResult()
  * @brief      Allowlist + type-validate a user create/update body
  *
  * Copies ONLY the UserCreate/UserUpdate contract fields (email,
- * display_name, person_id, role_ids) into allowed_out, rejecting type
- * violations: the generated Dart User.fromJson checked-converts
- * email/display_name as required strings, so persisting a non-string
- * would permanently break the admin list parse (the WR-01 lesson,
- * re-applied to the allowlist itself).
+ * display_name, person_id, role_ids, status) into allowed_out, rejecting
+ * type violations and a status outside the UserStatus enum: the generated
+ * Dart User.fromJson checked-converts email/display_name as required
+ * strings and status as the enum, so persisting anything else would
+ * permanently break the admin list parse (the WR-01 lesson, re-applied to
+ * the allowlist itself).
  *
  * @param      patch         Parsed request body
  * @param      allowed_out   Receives the validated allowlisted subset
@@ -330,6 +331,19 @@ static bool ValidatedUserPatch(const json& patch, json& allowed_out, std::string
             }
             allowed_out[field] = patch.at(field);
         }
+    }
+    if (patch.contains("status"))
+    {
+        const std::string status = patch.at("status").is_string()
+                                       ? patch.at("status").get<std::string>()
+                                       : std::string();
+        if (status != kUserStatusInvited && status != kUserStatusActive
+            && status != kUserStatusDisabled && status != kUserStatusLocked)
+        {
+            error_out = "status must be one of invited, active, disabled, locked";
+            return false;
+        }
+        allowed_out["status"] = status;
     }
     if (patch.contains("role_ids"))
     {
@@ -1410,15 +1424,16 @@ static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, con
  * @brief      Create a user with contract-required defaults
  *
  * Injects the fields the generic CRUD handler cannot: status defaults to
- * active (required by the User response schema), display_name falls back
- * to email. Tenant/organization come from the request context.
+ * active when the body omits it (required by the User response schema),
+ * display_name falls back to email. Tenant/organization come from the
+ * request context.
  *
  * The route is write-gated, and the body passes an allowlist + type
  * validation before anything is stored: exactly the UserCreate contract
- * fields survive, so credential material, tenancy and lifecycle are
- * server-owned and cannot be pre-set by a caller. role_ids resolve
- * through the roles store into the embedded roles array (unknown ids
- * rejected) — the contract stores roles, never raw ids.
+ * fields survive, so credential material and tenancy are server-owned
+ * and cannot be pre-set by a caller. role_ids resolve through the roles
+ * store into the embedded roles array (unknown ids rejected) — the
+ * contract stores roles, never raw ids.
  *
  * Login resolves users through the users_by_email index, so that index
  * row is written atomically with the user document. The index is also
@@ -1452,9 +1467,9 @@ static HandlerResult users_create(const RequestContext& ctx,
             return InvalidRequestResult("Email is required");
         }
         // Allowlist + type validation: exactly the UserCreate contract
-        // (email, display_name, person_id, role_ids). Everything else —
-        // roles, credential material, tenancy, lifecycle — is
-        // server-owned and silently dropped.
+        // (email, display_name, person_id, role_ids, status). Everything
+        // else — roles, credential material, tenancy — is server-owned
+        // and silently dropped.
         json allowed;
         std::string validationError;
         if (!ValidatedUserPatch(requestData, allowed, validationError))
@@ -1501,7 +1516,7 @@ static HandlerResult users_create(const RequestContext& ctx,
         if (allowed.contains("person_id")) { user["person_id"] = allowed.at("person_id"); }
         user["tenant_id"] = ctx.tenantId;
         user["organization_id"] = ctx.organizationId;
-        user["status"] = kUserStatusActive;
+        user["status"] = allowed.value("status", std::string(kUserStatusActive));
         user["roles"] = roles;
         user["created_at"] = GetCurrentTimestamp();
         user["updated_at"] = user["created_at"];
@@ -1832,8 +1847,8 @@ static HandlerResult users_update(const RequestContext& ctx,
         }
 
         // Allowlist + type validation: exactly the UserUpdate contract
-        // (email, display_name, person_id, role_ids). Everything else —
-        // id, tenancy, roles, role, status, credential material,
+        // (email, display_name, person_id, role_ids, status). Everything
+        // else — id, tenancy, roles, role, credential material,
         // timestamps — is server-owned and unpatchable here.
         json patch = json::parse(body);
         json allowed;
@@ -1841,6 +1856,15 @@ static HandlerResult users_update(const RequestContext& ctx,
         if (!ValidatedUserPatch(patch, allowed, validationError))
         {
             return InvalidRequestResult(validationError);
+        }
+
+        // A caller cannot deactivate their own account: a status other
+        // than active may not sign in or refresh, so the refusal answers
+        // CONFLICT like the canonical admin role guard, writing nothing.
+        if (allowed.contains("status") && id == ctx.userId
+            && allowed.at("status").get<std::string>() != kUserStatusActive)
+        {
+            return ConflictResult("You cannot deactivate your own account");
         }
 
         // role_ids resolve through the roles store; the stored contract
