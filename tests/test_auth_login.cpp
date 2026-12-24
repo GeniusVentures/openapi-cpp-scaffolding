@@ -2662,14 +2662,19 @@ TEST_F(AuthLoginTest, LoginSeedsPosDefaultsForAnExternallyProvisionedTenant)
     // The tenant arrives after startup, as if provisioned outside these handlers.
     SeedUser("ext@test.com", kTestPassword, "user-ext-001");
     OverwriteUserField("user-ext-001", "tenant_id", "ext");
-    const auto roleKey = [](const std::string& id) {
+    const auto roleKey = [](const std::string& id)
+    {
         return KeyBuilder::Build("identity", "roles", id).value();
     };
-    const auto roleCount = [&] {
+    const auto roleCount = [&]
+    {
         return m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size();
     };
-    const auto login = [&] {
-        return json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/auth/login",
+    const auto login = [&]
+    {
+        return json::parse(m_pm.Route(m_ctx,
+                                      "POST",
+                                      "/api/v1/auth/login",
                                       json({{"email", "ext@test.com"}, {"password", kTestPassword}}).dump()));
     };
     const auto before = roleCount();
@@ -2710,8 +2715,11 @@ TEST_F(AuthLoginTest, LoginSeedingFailsClosedOnlyWhenTheTenantNeedsSeeding)
     SeedUser("ext@test.com", kTestPassword, "user-ext-001");
     OverwriteUserField("user-ext-001", "tenant_id", "ext");
     const auto floorKey = KeyBuilder::Build("identity", "roles", "floorrole657874").value();
-    const auto login = [&] {
-        return json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/auth/login",
+    const auto login = [&]
+    {
+        return json::parse(m_pm.Route(m_ctx,
+                                      "POST",
+                                      "/api/v1/auth/login",
                                       json({{"email", "ext@test.com"}, {"password", kTestPassword}}).dump()));
     };
     const auto rejected = login();
@@ -2719,8 +2727,8 @@ TEST_F(AuthLoginTest, LoginSeedingFailsClosedOnlyWhenTheTenantNeedsSeeding)
     std::string raw;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(floorKey, raw)) << "a failed seed wrote a role";
 
-    ASSERT_TRUE(m_engine->Put(
-        floorKey, R"({"id":"floorrole657874","tenant_id":"ext","name":"floor","permissions":[]})"));
+    ASSERT_TRUE(
+        m_engine->Put(floorKey, R"({"id":"floorrole657874","tenant_id":"ext","name":"floor","permissions":[]})"));
     EXPECT_FALSE(login().contains("error")) << "a provisioned tenant signs in without a scan";
 }
 #endif  // __has_include("pos_capabilities.hpp")
