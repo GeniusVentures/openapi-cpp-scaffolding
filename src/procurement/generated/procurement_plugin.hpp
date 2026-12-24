@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreatePurchaseOrderRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdatePurchaseOrderRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -293,6 +307,12 @@ protected:
     }
 
 public:
+    /// Request schema of createPurchaseOrder from the spec, checked before anything is stored
+    static constexpr const char* kCreatePurchaseOrderRequestSchema = R"json({"type":"object","required":["vendor_id","status"],"properties":{"vendor_id":{"type":"string"},"status":{"type":"string","enum":["draft","sent","received","cancelled"]},"expected_at":{"type":"string","nullable":true,"format":"date-time"},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
+    /// Request schema of updatePurchaseOrder from the spec, checked before anything is stored
+    static constexpr const char* kUpdatePurchaseOrderRequestSchema = R"json({"type":"object","properties":{"vendor_id":{"type":"string"},"status":{"type":"string","enum":["draft","sent","received","cancelled"]},"expected_at":{"type":"string","nullable":true,"format":"date-time"},"total":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}}}})json";
+
     ~ProcurementPlugin() override = default;
 
     std::string GetName() override { return "Procurement"; }

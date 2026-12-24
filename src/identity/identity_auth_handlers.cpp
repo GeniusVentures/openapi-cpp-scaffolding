@@ -10,6 +10,7 @@
  */
 
 #include "identity/identity_auth_handlers.hpp"
+#include "identity_plugin.hpp"
 #include "singleton/PluginRegistration.hpp"
 #include "singleton/IServiceLocator.hpp"
 #include "singleton/fnv1a.hpp"
@@ -2697,6 +2698,11 @@ static HandlerResult roles_create(const RequestContext& ctx,
             return *assignmentDenial;
         }
 
+        if (const auto refusal = genius::os::CheckRequestSchema(IdentityPlugin::kCreateRoleRequestSchema, patch, false))
+        {
+            return InvalidRequestResult(*refusal);
+        }
+
         auto keyResult = KeyBuilder::Build("identity", "roles", id);
         if (!keyResult.has_value())
         {
@@ -2777,6 +2783,10 @@ static HandlerResult roles_update(const RequestContext& ctx,
                                              updated.value("organization_id", std::string())))
         {
             return *assignmentDenial;
+        }
+        if (const auto refusal = genius::os::CheckRequestSchema(IdentityPlugin::kUpdateRoleRequestSchema, patch, false))
+        {
+            return InvalidRequestResult(*refusal);
         }
         if (!s_storage->Put(keyResult.value(), updated.dump()))
         {

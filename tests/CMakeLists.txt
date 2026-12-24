@@ -78,6 +78,42 @@ target_include_directories(test_generated_plugin_storage_triage PRIVATE
 )
 add_test(NAME test_generated_plugin_storage_triage COMMAND test_generated_plugin_storage_triage)
 
+# Request body checked against the operation's request schema (one helper, every refusal kind)
+add_executable(test_request_schema_check
+    test_request_schema_check.cpp
+)
+target_link_libraries(test_request_schema_check PRIVATE
+    GTest::gtest_main
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_request_schema_check PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_request_schema_check COMMAND test_request_schema_check)
+
+# Generated create/update handlers refuse a body the request schema does not allow
+add_executable(test_generated_plugin_request_schema
+    test_generated_plugin_request_schema.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/base/http_error_status.cpp"
+)
+target_link_libraries(test_generated_plugin_request_schema PRIVATE
+    component_factory
+    storage
+    GTest::gtest_main
+    Boost::headers
+    nlohmann_json::nlohmann_json
+)
+target_include_directories(test_generated_plugin_request_schema PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+add_test(NAME test_generated_plugin_request_schema COMMAND test_generated_plugin_request_schema)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME test_generate_plugin
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_generate_plugin.py
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+
 # Auth utilities tests (JWT + PBKDF2)
 add_executable(test_auth
     test_auth.cpp
@@ -253,6 +289,7 @@ foreach(_domain IN ITEMS commerce locations identity)
         set(_${_domain}_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src/${_domain}/generated")
     endif()
 endforeach()
+target_include_directories(test_auth_login PRIVATE "${_identity_GEN_DIR}")
 file(GLOB _GENERATED_COMMERCE_MODEL_SRCS
     "${_commerce_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_LOCATIONS_MODEL_SRCS
@@ -295,5 +332,6 @@ target_link_libraries(test_generated_models PRIVATE nlohmann_json::nlohmann_json
 # this target's compilation prevents a parallel `all` build from racing the
 # model glob's source files.
 if(TARGET identity_api_ep)
+    add_dependencies(test_auth_login identity_api_ep)
     add_dependencies(test_generated_models identity_api_ep)
 endif()

@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateAgentRunRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateAgentRunRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -317,6 +331,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateAgentRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -418,7 +438,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateAgentRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -487,6 +514,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kAiChatRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -528,6 +561,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kGenerateForecastRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -606,6 +645,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateKnowledgeBaseRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -707,7 +752,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateKnowledgeBaseRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -800,6 +852,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreatePromptTemplateRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -901,7 +959,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdatePromptTemplateRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -994,6 +1059,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateToolRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -1095,7 +1166,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateToolRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -1273,6 +1351,42 @@ protected:
     }
 
 public:
+    /// Request schema of createAgentRun from the spec, checked before anything is stored
+    static constexpr const char* kCreateAgentRunRequestSchema = R"json({"type":"object","required":["agent_id","status","input"],"properties":{"agent_id":{"type":"string"},"status":{"type":"string","enum":["queued","running","requires_action","succeeded","failed","cancelled"]},"input":{"type":"object"},"output":{"type":"object"},"started_at":{"type":"string","nullable":true,"format":"date-time"},"completed_at":{"type":"string","nullable":true,"format":"date-time"}}})json";
+
+    /// Request schema of updateAgentRun from the spec, checked before anything is stored
+    static constexpr const char* kUpdateAgentRunRequestSchema = R"json({"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string","enum":["queued","running","requires_action","succeeded","failed","cancelled"]},"input":{"type":"object"},"output":{"type":"object"},"started_at":{"type":"string","nullable":true,"format":"date-time"},"completed_at":{"type":"string","nullable":true,"format":"date-time"}}})json";
+
+    /// Request schema of createAgent from the spec, checked before anything is stored
+    static constexpr const char* kCreateAgentRequestSchema = R"json({"type":"object","required":["name","status","model"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["draft","active","disabled"]},"model":{"type":"string"},"instructions":{"type":"string"},"tool_ids":{"type":"array","items":{"type":"string"}},"knowledge_base_ids":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of updateAgent from the spec, checked before anything is stored
+    static constexpr const char* kUpdateAgentRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["draft","active","disabled"]},"model":{"type":"string"},"instructions":{"type":"string"},"tool_ids":{"type":"array","items":{"type":"string"}},"knowledge_base_ids":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of aiChat from the spec, checked before anything is stored
+    static constexpr const char* kAiChatRequestSchema = R"json({"type":"object","required":["message"],"properties":{"message":{"type":"string"},"context":{"type":"object"},"agent_id":{"type":"string","nullable":true},"stream":{"type":"boolean"}}})json";
+
+    /// Request schema of generateForecast from the spec, checked before anything is stored
+    static constexpr const char* kGenerateForecastRequestSchema = R"json({"type":"object","required":["metric","horizon"],"properties":{"metric":{"type":"string"},"horizon":{"type":"string"},"filters":{"type":"object"}}})json";
+
+    /// Request schema of createKnowledgeBase from the spec, checked before anything is stored
+    static constexpr const char* kCreateKnowledgeBaseRequestSchema = R"json({"type":"object","required":["name","status"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["indexing","ready","error","disabled"]},"document_count":{"type":"integer"}}})json";
+
+    /// Request schema of updateKnowledgeBase from the spec, checked before anything is stored
+    static constexpr const char* kUpdateKnowledgeBaseRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["indexing","ready","error","disabled"]},"document_count":{"type":"integer"}}})json";
+
+    /// Request schema of createPromptTemplate from the spec, checked before anything is stored
+    static constexpr const char* kCreatePromptTemplateRequestSchema = R"json({"type":"object","required":["name","template"],"properties":{"name":{"type":"string"},"purpose":{"type":"string"},"template":{"type":"string"},"variables":{"type":"array","items":{"type":"string"}},"version":{"type":"string"}}})json";
+
+    /// Request schema of updatePromptTemplate from the spec, checked before anything is stored
+    static constexpr const char* kUpdatePromptTemplateRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"purpose":{"type":"string"},"template":{"type":"string"},"variables":{"type":"array","items":{"type":"string"}},"version":{"type":"string"}}})json";
+
+    /// Request schema of createTool from the spec, checked before anything is stored
+    static constexpr const char* kCreateToolRequestSchema = R"json({"type":"object","required":["name","type","schema"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"type":{"type":"string","enum":["http","sql","function","workflow","device","integration"]},"schema":{"type":"object"},"enabled":{"type":"boolean"}}})json";
+
+    /// Request schema of updateTool from the spec, checked before anything is stored
+    static constexpr const char* kUpdateToolRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"type":{"type":"string","enum":["http","sql","function","workflow","device","integration"]},"schema":{"type":"object"},"enabled":{"type":"boolean"}}})json";
+
     ~AIPlugin() override = default;
 
     std::string GetName() override { return "AI"; }

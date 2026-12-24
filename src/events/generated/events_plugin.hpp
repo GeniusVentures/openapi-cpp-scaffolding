@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateEventRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -201,6 +208,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateAuditEventRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -339,7 +352,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateEventRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -420,6 +440,15 @@ protected:
     }
 
 public:
+    /// Request schema of createEvent from the spec, checked before anything is stored
+    static constexpr const char* kCreateEventRequestSchema = R"json({"type":"object","required":["type","object_type","object_id","occurred_at"],"properties":{"type":{"type":"string"},"actor_user_id":{"type":"string","nullable":true},"object_type":{"type":"string"},"object_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"payload":{"type":"object"}}})json";
+
+    /// Request schema of createAuditEvent from the spec, checked before anything is stored
+    static constexpr const char* kCreateAuditEventRequestSchema = R"json({"type":"object","required":["actor_user_id","actor_name","action","object_type","object_id","occurred_at"],"properties":{"actor_user_id":{"type":"string"},"actor_name":{"type":"string"},"manager_user_id":{"type":"string","nullable":true},"action":{"type":"string","enum":["created","updated","deleted","voided","refunded","approved","rejected","exported","login","logout"]},"reason":{"type":"string"},"reason_code":{"type":"string","enum":["customer_request","kitchen_error","order_error","system_error","timeout","other"]},"object_type":{"type":"string"},"object_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"ip_address":{"type":"string","nullable":true},"changes":{"type":"object"}}})json";
+
+    /// Request schema of updateEvent from the spec, checked before anything is stored
+    static constexpr const char* kUpdateEventRequestSchema = R"json({"type":"object","properties":{"type":{"type":"string"},"actor_user_id":{"type":"string","nullable":true},"object_type":{"type":"string"},"object_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"payload":{"type":"object"}}})json";
+
     ~EventsPlugin() override = default;
 
     std::string GetName() override { return "Events"; }

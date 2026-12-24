@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateLedgerAccountRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateLedgerAccountRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -317,6 +331,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateLedgerTransactionRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -418,7 +438,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateLedgerTransactionRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -507,6 +534,18 @@ protected:
     }
 
 public:
+    /// Request schema of createLedgerAccount from the spec, checked before anything is stored
+    static constexpr const char* kCreateLedgerAccountRequestSchema = R"json({"type":"object","required":["name","type"],"properties":{"name":{"type":"string"},"code":{"type":"string"},"type":{"type":"string","enum":["asset","liability","equity","income","expense"]},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
+    /// Request schema of updateLedgerAccount from the spec, checked before anything is stored
+    static constexpr const char* kUpdateLedgerAccountRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"code":{"type":"string"},"type":{"type":"string","enum":["asset","liability","equity","income","expense"]},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
+    /// Request schema of createLedgerTransaction from the spec, checked before anything is stored
+    static constexpr const char* kCreateLedgerTransactionRequestSchema = R"json({"type":"object","required":["account_id","occurred_at","amount","direction"],"properties":{"account_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"description":{"type":"string"},"amount":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"direction":{"type":"string","enum":["debit","credit"]},"related_object_type":{"type":"string"},"related_object_id":{"type":"string"}}})json";
+
+    /// Request schema of updateLedgerTransaction from the spec, checked before anything is stored
+    static constexpr const char* kUpdateLedgerTransactionRequestSchema = R"json({"type":"object","properties":{"account_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"description":{"type":"string"},"amount":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"direction":{"type":"string","enum":["debit","credit"]},"related_object_type":{"type":"string"},"related_object_id":{"type":"string"}}})json";
+
     ~LedgerPlugin() override = default;
 
     std::string GetName() override { return "Ledger"; }
