@@ -18,6 +18,9 @@ else()
     if(POLICY CMP0167)
         cmake_policy(SET CMP0167 OLD)
     endif()
+    # The parent generates pos_capabilities.hpp before this subtree compiles,
+    # so the identity tests fail when the POS role seeding is compiled out here.
+    add_compile_definitions(SCAFFOLD_PARENT_BUILD)
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)

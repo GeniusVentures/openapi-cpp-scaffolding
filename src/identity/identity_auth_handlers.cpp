@@ -15,7 +15,12 @@
 #include "singleton/fnv1a.hpp"
 #include "identity/auth_utils.hpp"
 #include "identity/SessionStore.hpp"
+// The Restaurant spec owns the POS capability vocabulary; the generated header
+// exists wherever the build supplies that spec (always in the parent build)
+// and the POS role seeding below compiles out without it.
+#if __has_include("pos_capabilities.hpp")
 #include "pos_capabilities.hpp"
+#endif
 #include "base/DeploymentMode.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
@@ -2349,6 +2354,7 @@ static json CanonicalAdminRoleRow()
     return r;
 }
 
+#if __has_include("pos_capabilities.hpp")
 // An empty tenant selects startup backfill. Runtime provisioning only seeds a
 // tenant's first identity transaction, so admin deletions survive until restart.
 static bool AppendPosDefaults(IdentityPuts& puts, const std::string& tenant, const std::string& pendingName)
@@ -2448,6 +2454,18 @@ static void SeedPosDefaults()
         SPDLOG_ERROR("Failed to provision POS roles");
     }
 }
+
+#else
+
+// No POS vocabulary in this build: provisioning appends nothing.
+static bool AppendPosDefaults(IdentityPuts&, const std::string&, const std::string&)
+{
+    return true;
+}
+
+static void SeedPosDefaults() {}
+
+#endif  // __has_include("pos_capabilities.hpp")
 
 /**
  * @brief      Validate a stored canonical admin role row before relying on it

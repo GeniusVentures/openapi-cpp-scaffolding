@@ -1351,6 +1351,27 @@ TEST_F(AuthLoginTest, UsersUpdate_ItemRoute_AllowlistProtectsServerOwnedFields)
         << "forged roles must never be stored: " << s.dump();
 }
 
+// The Restaurant spec owns the POS capability vocabulary. Identity compiles
+// the POS role seeding in only where the generated pos_capabilities.hpp is on
+// the include path (a bare standalone clone has no spec); the tests that
+// depend on the seeded roles follow the same switch.
+#if __has_include("pos_capabilities.hpp")
+inline constexpr unsigned int kSeededPosRoles = 2;
+#else
+inline constexpr unsigned int kSeededPosRoles = 0;
+#endif
+
+/// The parent build generates pos_capabilities.hpp before compiling the
+/// scaffold, so its identity plugin must carry the POS role seeding.
+#if defined(SCAFFOLD_PARENT_BUILD)
+TEST(PosRoleSeeding, IsCompiledIntoTheParentBuild)
+{
+    EXPECT_EQ(2u, kSeededPosRoles)
+        << "pos_capabilities.hpp is generated for the parent build: identity must compile the POS role seeding";
+}
+#endif
+
+#if __has_include("pos_capabilities.hpp")
 TEST_F(AuthLoginTest, PosDefaultsRespectTenantNamesCanonicalRowsAndDeletedBindings)
 {
     const auto roleKey = [](const std::string& id) {
@@ -1413,6 +1434,7 @@ TEST_F(AuthLoginTest, MalformedUserRowDoesNotBlockOtherTenantProvisioning)
     ASSERT_TRUE(m_engine->Get("identity/roles/managerrole62", raw));
     EXPECT_EQ("b", json::parse(raw).at("tenant_id"));
 }
+#endif  // __has_include("pos_capabilities.hpp")
 
 TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
 {
@@ -1422,8 +1444,7 @@ TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
     init_identity_overrides(&m_pm, m_locator);
 
     auto scanned = m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
-    ASSERT_EQ(3u, scanned.size())
-        << "exactly one canonical admin role must be seeded";
+    ASSERT_EQ(1u + kSeededPosRoles, scanned.size()) << "exactly one canonical admin role must be seeded";
     std::string admin;
     ASSERT_TRUE(m_engine->Get(KeyBuilder::Build("identity", "roles", kAdminRoleIdSeed).value(), admin));
     json role = json::parse(admin);
@@ -1435,9 +1456,11 @@ TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
 
     // Idempotency: a second init (server restart) must add nothing.
     init_identity_overrides(&m_pm, m_locator);
-    EXPECT_EQ(3u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size())
+    EXPECT_EQ(1u + kSeededPosRoles, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size())
         << "repeated starts must not duplicate the seeded role";
     EXPECT_EQ(scanned, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")));
+
+#if __has_include("pos_capabilities.hpp")
     json expected = json::array({"pos:table_service", "pos:quick_order", "pos:payment_terminal", "pos:view_checks"});
     for (const std::string name : {"floor", "manager"})
     {
@@ -1456,6 +1479,7 @@ TEST_F(AuthLoginTest, RolesSeed_Idempotent_FirstRunThenExisting)
         EXPECT_EQ("tenant", seeded.at("scope"));
         EXPECT_EQ(expected, seeded.at("permissions"));
     }
+#endif  // __has_include("pos_capabilities.hpp")
 }
 
 // ============================================================================
@@ -2602,6 +2626,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_InvalidModeValueRejected)
         << "exact lowercase only — casing must not be forgiven";
 }
 
+#if __has_include("pos_capabilities.hpp")
 TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
 {
     RegisterMode(DeploymentMode::Production);
@@ -2614,6 +2639,7 @@ TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
     EXPECT_EQ("STORAGE_ERROR", rejected.at("error").at("code"));
     EXPECT_TRUE(m_engine->Scan("").empty());
 }
+#endif  // __has_include("pos_capabilities.hpp")
 
 /// Production defaults grant no user access and never complete bootstrap.
 TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsOnlyPosRoles)
@@ -2623,7 +2649,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_ProductionSeedsOnlyPosRoles)
 
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
-    EXPECT_EQ(2u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    EXPECT_EQ(kSeededPosRoles, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string marker;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker))
         << "role provisioning must not mark bootstrap complete";
@@ -2777,7 +2803,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapCreatesAdminRoleAndM
         }
     }
     EXPECT_EQ(1u, usersWithEmail) << "the bootstrap must be idempotent";
-    EXPECT_EQ(3u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    EXPECT_EQ(1u + kSeededPosRoles, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string markerStill;
     EXPECT_EQ(ReadResult::Found, m_engine->TryGet(BootstrapMarkerKey(), markerStill));
 }
@@ -2832,7 +2858,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapWithoutEnvCreatesNot
 
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users")).empty());
     EXPECT_TRUE(m_engine->Scan(KeyBuilder::MakePrefix("identity", "users_by_email")).empty());
-    EXPECT_EQ(2u, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
+    EXPECT_EQ(kSeededPosRoles, m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size());
     std::string marker;
     EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(BootstrapMarkerKey(), marker));
 }
