@@ -433,7 +433,7 @@ static bool ResolveRoleIds(const json& roleIds, json& roles_out, std::string& er
 // the one exemption from the caller-side rules (ceiling, organization,
 // scope establishment, provenance); the tenant rules never exempt anyone.
 
-/// RoleScopeEnum values — the CONTRACT's FULL scope vocabulary
+/// RoleScope values — the CONTRACT's FULL scope vocabulary
 /// (identity_openapi.json): "tenant" included; the canonical admin role's
 /// own scope is a legal grant scope.
 static constexpr const char* kRoleScopeTenant        = "tenant";
@@ -2116,7 +2116,8 @@ static HandlerResult roles_get(const RequestContext& ctx,
 }
 
 /// Validate + allowlist a RoleCreate/RoleUpdate body (name, scope,
-/// permissions — the spec contract); type-violations rejected.
+/// permissions — the spec contract); type violations and a scope outside
+/// the contract's vocabulary are rejected.
 static bool ValidatedRolePatch(const json& patch, json& allowed_out, std::string& error_out)
 {
     allowed_out = json::object();
@@ -2136,7 +2137,14 @@ static bool ValidatedRolePatch(const json& patch, json& allowed_out, std::string
             error_out = "scope must be a string";
             return false;
         }
-        allowed_out["scope"] = patch.at("scope");
+        const std::string scope = patch.at("scope").get<std::string>();
+        if (ScopeRank(scope) == kScopeRankUnsupported)
+        {
+            error_out = std::string("scope must be one of ") + kRoleScopeTenant + ", "
+                        + kRoleScopeOrganization + ", " + kRoleScopeLocation;
+            return false;
+        }
+        allowed_out["scope"] = scope;
     }
     if (patch.contains("permissions"))
     {

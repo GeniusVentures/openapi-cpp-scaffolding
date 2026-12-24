@@ -2451,6 +2451,102 @@ TEST_F(AuthLoginTest, RolesDelete_RefusesCanonicalAdminRole)
     EXPECT_TRUE(m_engine->Get(key.value(), stored));
 }
 
+///
+/// The role scope is a choice of the contract's values, never free text:
+/// the server stores the chosen value and refuses anything else before
+/// the authority gate, so no row is written for a refused scope.
+///
+TEST_F(AuthLoginTest, RolesCreate_StoresGivenScope)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    json body;
+    body["name"]        = "location-clerk";
+    body["scope"]       = "location";
+    body["permissions"] = json::array({"identity:users:read"});
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    EXPECT_EQ("location", data.at("scope").get<std::string>()) << response;
+
+    std::string stored;
+    const auto key =
+        KeyBuilder::Build("identity", "roles", data.at("id").get<std::string>());
+    ASSERT_TRUE(key.has_value());
+    ASSERT_TRUE(m_engine->Get(key.value(), stored));
+    EXPECT_EQ("location", json::parse(stored).at("scope").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RolesCreate_UnknownScopeIsInvalidRequestAndWritesNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+
+    // A free-text description where the contract wants a scope value.
+    json body;
+    body["name"]        = "front-of-house";
+    body["scope"]       = "Front of house staff";
+    body["permissions"] = json::array({"identity:users:read"});
+    const auto scanBefore =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    const std::string response =
+        m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
+    EXPECT_NE(std::string::npos,
+              data.at("error").at("message").get<std::string>().find("scope"))
+        << response;
+
+    const auto scanAfter =
+        m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles"));
+    EXPECT_EQ(scanBefore.size(), scanAfter.size())
+        << "a refused scope may write no role row";
+}
+
+TEST_F(AuthLoginTest, RolesUpdate_StoresGivenScope)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    PutLiveRoleScoped("role-scope-001", {"identity:users:read"}, "location",
+                      "default");
+
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/roles/role-scope-001", R"({"scope":"organization"})");
+    const auto data = json::parse(response);
+    ASSERT_FALSE(data.contains("error")) << response;
+    EXPECT_EQ("organization", data.at("scope").get<std::string>()) << response;
+
+    std::string stored;
+    const auto key = KeyBuilder::Build("identity", "roles", "role-scope-001");
+    ASSERT_TRUE(key.has_value());
+    ASSERT_TRUE(m_engine->Get(key.value(), stored));
+    EXPECT_EQ("organization", json::parse(stored).at("scope").get<std::string>());
+}
+
+TEST_F(AuthLoginTest, RolesUpdate_UnknownScopeIsInvalidRequestAndWritesNothing)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    PutLiveRoleScoped("role-scope-002", {"identity:users:read"}, "tenant",
+                      "default");
+    const auto key = KeyBuilder::Build("identity", "roles", "role-scope-002");
+    ASSERT_TRUE(key.has_value());
+    std::string before;
+    ASSERT_TRUE(m_engine->Get(key.value(), before));
+
+    const std::string response = m_pm.Route(
+        m_ctx, "PATCH", "/api/v1/roles/role-scope-002",
+        R"({"scope":"Front of house staff"})");
+    const auto data = json::parse(response);
+    ASSERT_TRUE(data.contains("error")) << response;
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
+        << response;
+
+    std::string after;
+    ASSERT_TRUE(m_engine->Get(key.value(), after));
+    EXPECT_EQ(before, after) << "a refused scope may not touch the stored role";
+}
+
 // ============================================================================
 // IN-02 — a client-supplied string cannot inject envelope fields
 // ============================================================================
@@ -4314,7 +4410,9 @@ TEST_F(AuthLoginTest, RealHandler_RolesCeiling_UnsupportedScopeValueDenied)
 
     // B-G scope establishment: a role whose effective scope is not in the
     // contract vocabulary {tenant, organization, location} cannot be
-    // established -> deny, with no row written.
+    // established -> deny, with no row written. On create the refusal is
+    // the request validation (it runs before the authority gate), so a
+    // narrow caller gets the same answer as a wildcard one.
     m_ctx.permissions = {"identity:roles:write"};
 
     const auto scanBefore =
@@ -4328,7 +4426,8 @@ TEST_F(AuthLoginTest, RealHandler_RolesCeiling_UnsupportedScopeValueDenied)
         m_pm.Route(m_ctx, "POST", "/api/v1/roles", createBody.dump());
     const auto createData = json::parse(createResponse);
     ASSERT_TRUE(createData.contains("error")) << createResponse;
-    EXPECT_EQ("FORBIDDEN", createData.at("error").at("code").get<std::string>())
+    EXPECT_EQ("INVALID_REQUEST",
+              createData.at("error").at("code").get<std::string>())
         << createResponse;
 
     const auto scanAfter =
