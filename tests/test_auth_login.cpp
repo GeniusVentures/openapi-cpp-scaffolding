@@ -36,6 +36,7 @@
 #include "identity/identity_auth_handlers.hpp"
 #include "base/DeploymentMode.hpp"
 #include "base/http_error_status.hpp"
+#include "base/http_status_for_result.hpp"
 #include "nlohmann/json.hpp"
 
 using json = nlohmann::json;
@@ -4168,6 +4169,48 @@ TEST_F(AuthLoginTest, RealHandler_RolesCeiling_ScopeOnlyExpansionDenied)
     ASSERT_TRUE(m_engine->Get(roleKey.value(), recordAfter));
     EXPECT_EQ(recordBefore, recordAfter)
         << "the denied scope expansion must leave the role row byte-identical";
+}
+
+TEST_F(AuthLoginTest, RoleScopeRejectsInvalidCreateAndUpdate)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    const std::string path = "/api/v1/roles";
+    const auto created = json::parse(m_pm.Route(m_ctx, "POST", path, R"({"name":"valid","scope":"tenant"})"));
+    const auto prefix = KeyBuilder::MakePrefix("identity", "roles");
+    const auto before = m_engine->Scan(prefix);
+    for (const bool create : {true, false})
+    {
+        const auto result = m_pm.RouteTyped(m_ctx,
+                                            create ? "POST" : "PATCH",
+                                            create ? path : path + "/" + created.at("id").get<std::string>(),
+                                            R"({"name":"invalid","scope":"weird"})");
+        EXPECT_EQ(boost::beast::http::status::bad_request, genius::os::HttpStatusForResult(result));
+        EXPECT_EQ(before, m_engine->Scan(prefix));
+        const auto error = json::parse(result.GetBody()).value("error", json::object());
+        EXPECT_EQ("INVALID_REQUEST", error.value("code", ""));
+        EXPECT_NE(std::string::npos,
+                  error.value("message", "").find(R"(scope must be one of ["tenant", "organization", "location"])"));
+    }
+}
+
+TEST_F(AuthLoginTest, RoleScopeAllowsAllValuesAndPartialUpdates)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    const std::string path = "/api/v1/roles";
+    std::string previous = "location";
+    for (const std::string scope : {"tenant", "organization", "location"})
+    {
+        const json body = {{"name", scope}, {"scope", scope}};
+        const auto created = json::parse(m_pm.Route(m_ctx, "POST", path, body.dump()));
+        ASSERT_EQ(scope, created.at("scope"));
+        const auto url = path + "/" + created.at("id").get<std::string>();
+        const json patch = {{"scope", previous}};
+        EXPECT_EQ(previous, json::parse(m_pm.Route(m_ctx, "PATCH", url, patch.dump())).at("scope"));
+        const auto renamed = json::parse(m_pm.Route(m_ctx, "PATCH", url, R"({"name":"renamed"})"));
+        EXPECT_EQ("renamed", renamed.at("name"));
+        EXPECT_EQ(previous, renamed.at("scope"));
+        previous = scope;
+    }
 }
 
 TEST_F(AuthLoginTest, RealHandler_RolesCeiling_UnsupportedScopeValueDenied)

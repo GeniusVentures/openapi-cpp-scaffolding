@@ -289,6 +289,7 @@ foreach(_domain IN ITEMS commerce locations identity)
         set(_${_domain}_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src/${_domain}/generated")
     endif()
 endforeach()
+target_include_directories(test_auth_login PRIVATE "${_identity_GEN_DIR}")
 file(GLOB _GENERATED_COMMERCE_MODEL_SRCS
     "${_commerce_GEN_DIR}/model/*.cpp")
 file(GLOB _GENERATED_LOCATIONS_MODEL_SRCS
@@ -331,5 +332,6 @@ target_link_libraries(test_generated_models PRIVATE nlohmann_json::nlohmann_json
 # this target's compilation prevents a parallel `all` build from racing the
 # model glob's source files.
 if(TARGET identity_api_ep)
+    add_dependencies(test_auth_login identity_api_ep)
     add_dependencies(test_generated_models identity_api_ep)
 endif()
