@@ -2450,6 +2450,7 @@ public:
     bool m_failNextGet = false;         ///< Arm the next read (Get or TryGet) to fail
     bool m_failNextPut = false;         ///< Arm the next Put to fail
     bool m_failNextDelete = false;      ///< Arm the next Delete to fail
+    bool m_failTryScan = false;         ///< Report every prefix scan as incomplete
 
     bool Put(const std::string& key, const std::string& value) noexcept override
     {
@@ -2497,6 +2498,17 @@ public:
         Scan(const std::string& prefix) noexcept override
     {
         return m_wrapped.Scan(prefix);
+    }
+
+    ScanResult TryScan(const std::string& prefix,
+                       std::vector<std::pair<std::string, std::string>>& results_out) noexcept override
+    {
+        if (m_failTryScan)
+        {
+            results_out.clear();
+            return ScanResult::Error;
+        }
+        return m_wrapped.TryScan(prefix, results_out);
     }
 
     bool WriteBatch(
@@ -2631,6 +2643,7 @@ TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
 {
     RegisterMode(DeploymentMode::Production);
     FailingEngine incomplete(*m_engine);
+    incomplete.m_failTryScan = true;
     m_locator.RegisterService(Fnv1a("StorageEngine"), &incomplete);
     init_identity_overrides(&m_pm, m_locator);
     EXPECT_TRUE(m_engine->Scan("").empty());
@@ -2638,6 +2651,77 @@ TEST_F(EmptyDbAuthTest, PosDefaultsFailClosedOnIncompleteScanAndFailedBatch)
     const auto rejected = json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/roles", R"({"name":"new"})"));
     EXPECT_EQ("STORAGE_ERROR", rejected.at("error").at("code"));
     EXPECT_TRUE(m_engine->Scan("").empty());
+}
+
+/// Sign-in is the one identity transaction every externally provisioned tenant
+/// passes through: its POS defaults exist once the first token is minted, and
+/// an admin's later deletion survives the next sign-in.
+TEST_F(AuthLoginTest, LoginSeedsPosDefaultsForAnExternallyProvisionedTenant)
+{
+    init_identity_overrides(&m_pm, m_locator);
+    // The tenant arrives after startup, as if provisioned outside these handlers.
+    SeedUser("ext@test.com", kTestPassword, "user-ext-001");
+    OverwriteUserField("user-ext-001", "tenant_id", "ext");
+    const auto roleKey = [](const std::string& id) {
+        return KeyBuilder::Build("identity", "roles", id).value();
+    };
+    const auto roleCount = [&] {
+        return m_engine->Scan(KeyBuilder::MakePrefix("identity", "roles")).size();
+    };
+    const auto login = [&] {
+        return json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/auth/login",
+                                      json({{"email", "ext@test.com"}, {"password", kTestPassword}}).dump()));
+    };
+    const auto before = roleCount();
+    std::string raw;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(roleKey("floorrole657874"), raw))
+        << "a tenant that holds a user row is not seeded by provisioning";
+
+    const auto first = login();
+    ASSERT_FALSE(first.contains("error")) << first.dump();
+    EXPECT_TRUE(first.at("permissions").empty()) << "defaults are never bound to a user";
+    ASSERT_TRUE(m_engine->Get(roleKey("floorrole657874"), raw));
+    const auto floor = json::parse(raw);
+    EXPECT_EQ("ext", floor.at("tenant_id"));
+    EXPECT_EQ(json::array({"pos:table_service", "pos:quick_order", "pos:payment_terminal", "pos:view_checks"}),
+              floor.at("permissions"));
+    ASSERT_TRUE(m_engine->Get(roleKey("managerrole657874"), raw));
+    EXPECT_EQ(before + 2, roleCount());
+    ASSERT_TRUE(m_engine->Get(KeyBuilder::Build("identity", "users", "user-ext-001").value(), raw));
+    EXPECT_FALSE(json::parse(raw).contains("role_ids")) << raw;
+
+    ASSERT_TRUE(m_engine->Delete(roleKey("managerrole657874")));
+    ASSERT_FALSE(login().contains("error"));
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(roleKey("managerrole657874"), raw))
+        << "an admin's deletion must survive the next sign-in";
+    EXPECT_EQ(before + 1, roleCount());
+}
+
+/// The floor role row is the provisioned marker: one point read keeps sign-in
+/// off the identity scans, so an incomplete scan blocks only a tenant that
+/// still needs seeding, and a blocked seed writes nothing.
+TEST_F(AuthLoginTest, LoginSeedingFailsClosedOnlyWhenTheTenantNeedsSeeding)
+{
+    FailingEngine noScans(*m_engine);
+    noScans.m_failTryScan = true;
+    m_locator.RegisterService(Fnv1a("StorageEngine"), &noScans);
+    init_identity_overrides(&m_pm, m_locator);
+    // The tenant arrives after startup, as if provisioned outside these handlers.
+    SeedUser("ext@test.com", kTestPassword, "user-ext-001");
+    OverwriteUserField("user-ext-001", "tenant_id", "ext");
+    const auto floorKey = KeyBuilder::Build("identity", "roles", "floorrole657874").value();
+    const auto login = [&] {
+        return json::parse(m_pm.Route(m_ctx, "POST", "/api/v1/auth/login",
+                                      json({{"email", "ext@test.com"}, {"password", kTestPassword}}).dump()));
+    };
+    const auto rejected = login();
+    EXPECT_EQ("STORAGE_ERROR", rejected.at("error").at("code")) << rejected.dump();
+    std::string raw;
+    EXPECT_EQ(ReadResult::NotFound, m_engine->TryGet(floorKey, raw)) << "a failed seed wrote a role";
+
+    ASSERT_TRUE(m_engine->Put(
+        floorKey, R"({"id":"floorrole657874","tenant_id":"ext","name":"floor","permissions":[]})"));
+    EXPECT_FALSE(login().contains("error")) << "a provisioned tenant signs in without a scan";
 }
 #endif  // __has_include("pos_capabilities.hpp")
 
@@ -2902,6 +2986,7 @@ TEST_F(EmptyDbAuthTest, RealHandler_DeploymentMode_BootstrapFailedBatchWritesNot
     FailingEngine failingEngine(*m_engine);
     m_locator.RegisterService(Fnv1a("StorageEngine"), &failingEngine);
     failingEngine.m_failNextWriteBatch = true;
+    failingEngine.m_failTryScan = true;  // the POS role backfill is not what this test counts
 
     init_identity_overrides(&m_pm, m_locator);
 
