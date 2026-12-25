@@ -2504,10 +2504,10 @@ TEST_F(AuthLoginTest, RolesCreate_UnknownScopeIsInvalidRequestAndWritesNothing)
         m_pm.Route(m_ctx, "POST", "/api/v1/roles", body.dump());
     const auto data = json::parse(response);
     ASSERT_TRUE(data.contains("error")) << response;
-    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>())
-        << response;
-    EXPECT_NE(std::string::npos,
-              data.at("error").at("message").get<std::string>().find("scope"))
+    EXPECT_EQ("INVALID_REQUEST", data.at("error").at("code").get<std::string>()) << response;
+    // The message names the vocabulary, not a missing field: the admin sent
+    // a scope, just not one of the contract's values.
+    EXPECT_NE(std::string::npos, data.at("error").at("message").get<std::string>().find("scope must be one of"))
         << response;
 
     const auto scanAfter =
