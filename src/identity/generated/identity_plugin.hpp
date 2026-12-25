@@ -49,6 +49,8 @@ protected:
 
     REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/pin-login", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}", "/api/v1/users/{userId}/pin"}))
 
+protected:
+
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
     {
