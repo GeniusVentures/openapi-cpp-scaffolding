@@ -645,8 +645,12 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'')
 
     # REGISTER_PLUGIN references kDefaultPluginPriority (declared above) and
-    # expands to public + private members. Place it after the constants.
+    # expands to public + private members. Place it after the constants, then
+    # reopen the protected section it ends: the helpers, the handler stubs and
+    # the stub registration below are what a derived class overrides and calls.
     lines.append(f'    REGISTER_PLUGIN(kDefaultPluginPriority, ({{{paths_init}}}))')
+    lines.append(f'')
+    lines.append(f'protected:')
     lines.append(f'')
 
     # Helper static methods
