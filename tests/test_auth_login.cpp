@@ -4497,8 +4497,7 @@ TEST_F(AuthLoginTest, RoleScopeRejectsInvalidCreateAndUpdate)
         EXPECT_EQ(before, m_engine->Scan(prefix));
         const auto error = json::parse(result.GetBody()).value("error", json::object());
         EXPECT_EQ("INVALID_REQUEST", error.value("code", ""));
-        EXPECT_NE(std::string::npos,
-                  error.value("message", "").find(R"(scope must be one of ["tenant", "organization", "location"])"));
+        EXPECT_EQ("scope must be one of tenant, organization, location", error.value("message", ""));
     }
 }
 
