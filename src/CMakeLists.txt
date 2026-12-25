@@ -218,13 +218,15 @@ foreach(SPEC_FILE ${SPEC_FILES})
             LOG ON
         )
 
-        # Step 3: Generate plugin wrapper from OpenAPI spec
+        # Step 3: Generate plugin wrapper from OpenAPI spec. The generator is a
+        # dependency too: a changed script changes the wrapper, whatever the
+        # spec says.
         ExternalProject_Add_Step(${PREFIX}_api_ep generate_plugin
             COMMAND ${PYTHON3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_plugin.py
                 ${SPEC_FILE}
                 ${PLUGIN_CPP}
-            DEPENDS ${SPEC_FILE}
+            DEPENDS ${SPEC_FILE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_plugin.py
             DEPENDEES fix_generated
             WORKING_DIRECTORY "${_EP_WORK_DIR}"
             COMMENT "Generating plugin wrapper for ${PREFIX}"
