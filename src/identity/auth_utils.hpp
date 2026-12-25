@@ -143,6 +143,21 @@ std::vector<std::string> ResolveLivePermissions(
     IStorageEngine&       storage) noexcept;
 
 ///
+/// The same live-role resolution as ResolveLivePermissions, for callers that
+/// must tell an unreadable role record apart from a user with no grants:
+/// permissionsOut is replaced and true returned only when every resolvable
+/// role record was read or legitimately absent.
+///
+/// @param  user            Parsed user document (role ids read from role_ids/roles)
+/// @param  storage         Engine owning the identity keys
+/// @param  permissionsOut  Receives the fresh live-role permissions (REPLACE)
+/// @return true when the live roles were readable; false otherwise (never throws)
+///
+bool TryResolveLivePermissions(const nlohmann::json& user,
+                               IStorageEngine&            storage,
+                               std::vector<std::string>&  permissionsOut) noexcept;
+
+///
 /// Validate the caller's session AND replace permissionsOut with the LIVE
 /// role permissions — the middleware's ONE per-request helper (P-10
 /// single-read shape; D-05 item 10). Performs exactly ONE user-record read,

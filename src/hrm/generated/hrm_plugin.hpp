@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateEmployeeRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateEmployeeRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -317,6 +331,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateLeaveRequestRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -418,7 +438,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateLeaveRequestRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -511,6 +538,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateShiftRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -612,7 +645,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateShiftRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -705,6 +745,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateTimeEntryRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -806,7 +852,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateTimeEntryRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -935,6 +988,30 @@ protected:
     }
 
 public:
+    /// Request schema of createEmployee from the spec, checked before anything is stored
+    static constexpr const char* kCreateEmployeeRequestSchema = R"json({"type":"object","required":["person_id","status"],"properties":{"person_id":{"type":"string"},"employee_number":{"type":"string"},"department":{"type":"string"},"designation":{"type":"string"},"hire_date":{"type":"string"},"status":{"type":"string","enum":["active","on_leave","terminated"]},"manager_employee_id":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of updateEmployee from the spec, checked before anything is stored
+    static constexpr const char* kUpdateEmployeeRequestSchema = R"json({"type":"object","properties":{"person_id":{"type":"string"},"employee_number":{"type":"string"},"department":{"type":"string"},"designation":{"type":"string"},"hire_date":{"type":"string"},"status":{"type":"string","enum":["active","on_leave","terminated"]},"manager_employee_id":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of createLeaveRequest from the spec, checked before anything is stored
+    static constexpr const char* kCreateLeaveRequestRequestSchema = R"json({"type":"object","required":["employee_id","type","window","status"],"properties":{"employee_id":{"type":"string"},"type":{"type":"string"},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"status":{"type":"string","enum":["requested","approved","denied","cancelled"]},"reason":{"type":"string"}}})json";
+
+    /// Request schema of updateLeaveRequest from the spec, checked before anything is stored
+    static constexpr const char* kUpdateLeaveRequestRequestSchema = R"json({"type":"object","properties":{"employee_id":{"type":"string"},"type":{"type":"string"},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"status":{"type":"string","enum":["requested","approved","denied","cancelled"]},"reason":{"type":"string"}}})json";
+
+    /// Request schema of createShift from the spec, checked before anything is stored
+    static constexpr const char* kCreateShiftRequestSchema = R"json({"type":"object","required":["employee_id","window","status"],"properties":{"employee_id":{"type":"string"},"role":{"type":"string"},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"status":{"type":"string","enum":["draft","published","accepted","completed","cancelled"]}}})json";
+
+    /// Request schema of updateShift from the spec, checked before anything is stored
+    static constexpr const char* kUpdateShiftRequestSchema = R"json({"type":"object","properties":{"employee_id":{"type":"string"},"role":{"type":"string"},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"status":{"type":"string","enum":["draft","published","accepted","completed","cancelled"]}}})json";
+
+    /// Request schema of createTimeEntry from the spec, checked before anything is stored
+    static constexpr const char* kCreateTimeEntryRequestSchema = R"json({"type":"object","required":["employee_id","clock_in_at"],"properties":{"employee_id":{"type":"string"},"clock_in_at":{"type":"string","format":"date-time"},"clock_out_at":{"type":"string","nullable":true,"format":"date-time"},"source":{"type":"string","enum":["manual","qr","device","mobile"]},"approved":{"type":"boolean"}}})json";
+
+    /// Request schema of updateTimeEntry from the spec, checked before anything is stored
+    static constexpr const char* kUpdateTimeEntryRequestSchema = R"json({"type":"object","properties":{"employee_id":{"type":"string"},"clock_in_at":{"type":"string","format":"date-time"},"clock_out_at":{"type":"string","nullable":true,"format":"date-time"},"source":{"type":"string","enum":["manual","qr","device","mobile"]},"approved":{"type":"boolean"}}})json";
+
     ~HRMPlugin() override = default;
 
     std::string GetName() override { return "HRM"; }

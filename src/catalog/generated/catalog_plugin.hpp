@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateProductRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateProductRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -317,6 +331,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateServiceRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -418,7 +438,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateServiceRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -507,6 +534,18 @@ protected:
     }
 
 public:
+    /// Request schema of createProduct from the spec, checked before anything is stored
+    static constexpr const char* kCreateProductRequestSchema = R"json({"type":"object","required":["name","type","status","price"],"properties":{"name":{"type":"string"},"sku":{"type":"string"},"type":{"type":"string","enum":["physical","digital","service","menu_item","bundle"]},"description":{"type":"string"},"status":{"type":"string","enum":["draft","active","archived"]},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_category_id":{"type":"string","nullable":true},"image":{"type":"object","required":["id","url"],"properties":{"id":{"type":"string"},"url":{"type":"string"},"mime_type":{"type":"string"},"size_bytes":{"type":"integer"},"checksum":{"type":"string","nullable":true}}}}})json";
+
+    /// Request schema of updateProduct from the spec, checked before anything is stored
+    static constexpr const char* kUpdateProductRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"sku":{"type":"string"},"type":{"type":"string","enum":["physical","digital","service","menu_item","bundle"]},"description":{"type":"string"},"status":{"type":"string","enum":["draft","active","archived"]},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"tax_category_id":{"type":"string","nullable":true},"image":{"type":"object","required":["id","url"],"properties":{"id":{"type":"string"},"url":{"type":"string"},"mime_type":{"type":"string"},"size_bytes":{"type":"integer"},"checksum":{"type":"string","nullable":true}}}}})json";
+
+    /// Request schema of createService from the spec, checked before anything is stored
+    static constexpr const char* kCreateServiceRequestSchema = R"json({"type":"object","required":["name","duration_minutes","price"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"duration_minutes":{"type":"integer"},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
+    /// Request schema of updateService from the spec, checked before anything is stored
+    static constexpr const char* kUpdateServiceRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"duration_minutes":{"type":"integer"},"price":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"status":{"type":"string","enum":["active","inactive"]}}})json";
+
     ~CatalogPlugin() override = default;
 
     std::string GetName() override { return "Catalog"; }

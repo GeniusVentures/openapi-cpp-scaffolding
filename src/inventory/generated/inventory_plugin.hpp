@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -86,6 +87,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kAdjustInventoryRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -164,6 +171,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateInventoryItemRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -265,7 +278,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateInventoryItemRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -338,6 +358,15 @@ protected:
     }
 
 public:
+    /// Request schema of adjustInventory from the spec, checked before anything is stored
+    static constexpr const char* kAdjustInventoryRequestSchema = R"json({"type":"object","required":["inventory_item_id","quantity_delta","reason"],"properties":{"inventory_item_id":{"type":"string"},"quantity_delta":{"type":"number"},"reason":{"type":"string"},"reference":{"type":"string"}}})json";
+
+    /// Request schema of createInventoryItem from the spec, checked before anything is stored
+    static constexpr const char* kCreateInventoryItemRequestSchema = R"json({"type":"object","required":["name","unit"],"properties":{"product_id":{"type":"string","nullable":true},"name":{"type":"string"},"sku":{"type":"string"},"unit":{"type":"string"},"reorder_point":{"type":"number"},"cost":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"vendor_id":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of updateInventoryItem from the spec, checked before anything is stored
+    static constexpr const char* kUpdateInventoryItemRequestSchema = R"json({"type":"object","properties":{"product_id":{"type":"string","nullable":true},"name":{"type":"string"},"sku":{"type":"string"},"unit":{"type":"string"},"reorder_point":{"type":"number"},"cost":{"type":"object","required":["amount","currency"],"properties":{"amount":{"type":"integer"},"currency":{"type":"string"}}},"vendor_id":{"type":"string","nullable":true}}})json";
+
     ~InventoryPlugin() override = default;
 
     std::string GetName() override { return "Inventory"; }

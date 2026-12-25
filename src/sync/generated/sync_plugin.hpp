@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kSyncPushRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -165,6 +172,9 @@ protected:
     }
 
 public:
+    /// Request schema of syncPush from the spec, checked before anything is stored
+    static constexpr const char* kSyncPushRequestSchema = R"json({"type":"object","required":["events","node_id"],"properties":{"events":{"type":"array","items":{"type":"object","required":["id","tenant_id","organization_id","created_at","updated_at","type","object_type","object_id","occurred_at"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"organization_id":{"type":"string"},"location_id":{"type":"string","nullable":true},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"deleted_at":{"type":"string","nullable":true,"format":"date-time"},"metadata":{"type":"object"},"type":{"type":"string"},"actor_user_id":{"type":"string","nullable":true},"object_type":{"type":"string"},"object_id":{"type":"string"},"occurred_at":{"type":"string","format":"date-time"},"payload":{"type":"object"}}}},"node_id":{"type":"string"}}})json";
+
     ~SyncPlugin() override = default;
 
     std::string GetName() override { return "Sync"; }

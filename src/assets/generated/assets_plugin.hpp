@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateAssetRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateAssetRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -293,6 +307,12 @@ protected:
     }
 
 public:
+    /// Request schema of createAsset from the spec, checked before anything is stored
+    static constexpr const char* kCreateAssetRequestSchema = R"json({"type":"object","required":["name","type","status"],"properties":{"name":{"type":"string"},"type":{"type":"string"},"serial_number":{"type":"string"},"status":{"type":"string","enum":["active","maintenance","retired"]},"location_id":{"type":"string"},"assigned_to_person_id":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of updateAsset from the spec, checked before anything is stored
+    static constexpr const char* kUpdateAssetRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"serial_number":{"type":"string"},"status":{"type":"string","enum":["active","maintenance","retired"]},"location_id":{"type":"string"},"assigned_to_person_id":{"type":"string","nullable":true}}})json";
+
     ~AssetsPlugin() override = default;
 
     std::string GetName() override { return "Assets"; }

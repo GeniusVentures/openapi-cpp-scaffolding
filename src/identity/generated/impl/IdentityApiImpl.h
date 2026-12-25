@@ -31,11 +31,13 @@
 
 #include "ErrorResponse.h"
 #include "LoginRequest.h"
+#include "PinLoginRequest.h"
 #include "RefreshTokenRequest.h"
 #include "Role.h"
 #include "RoleCreate.h"
 #include "RolePage.h"
 #include "RoleUpdate.h"
+#include "SetPinRequest.h"
 #include "TokenResponse.h"
 #include "User.h"
 #include "UserCreate.h"
@@ -64,7 +66,9 @@ public:
     void list_users(const HttpBearerToken &bearerToken, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, const std::optional<int32_t> &limit, const std::optional<std::string> &cursor, const std::optional<std::string> &q, const std::optional<std::string> &sort, const std::optional<std::string> &locationId, Pistache::Http::ResponseWriter &response);
     void login(const LoginRequest &loginRequest, Pistache::Http::ResponseWriter &response);
     void logout(const HttpBearerToken &bearerToken, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response);
+    void pin_login(const PinLoginRequest &pinLoginRequest, Pistache::Http::ResponseWriter &response);
     void refresh_token(const RefreshTokenRequest &refreshTokenRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, Pistache::Http::ResponseWriter &response);
+    void set_user_pin(const HttpBearerToken &bearerToken, const std::string &userId, const SetPinRequest &setPinRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response);
     void update_role(const HttpBearerToken &bearerToken, const std::string &roleId, const RoleUpdate &roleUpdate, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response);
     void update_user(const HttpBearerToken &bearerToken, const std::string &userId, const UserUpdate &userUpdate, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response);
 

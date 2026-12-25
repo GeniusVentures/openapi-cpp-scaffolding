@@ -30,11 +30,13 @@
 
 #include "ErrorResponse.h"
 #include "LoginRequest.h"
+#include "PinLoginRequest.h"
 #include "RefreshTokenRequest.h"
 #include "Role.h"
 #include "RoleCreate.h"
 #include "RolePage.h"
 #include "RoleUpdate.h"
+#include "SetPinRequest.h"
 #include "TokenResponse.h"
 #include "User.h"
 #include "UserCreate.h"
@@ -67,7 +69,9 @@ private:
     void list_users_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void login_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void logout_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
+    void pin_login_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void refresh_token_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
+    void set_user_pin_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void update_role_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void update_user_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
     void identity_api_default_handler(const Pistache::Rest::Request &request, Pistache::Http::ResponseWriter response);
@@ -230,6 +234,14 @@ private:
     /// <param name="xLocationId">Location context. (optional, default to &quot;&quot;)</param>
     virtual void logout(const HttpBearerToken &accessToken,  const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response) = 0;
     /// <summary>
+    /// Sign in with a PIN
+    /// </summary>
+    /// <remarks>
+    /// Signs in the one user who holds the submitted PIN and opens the same session shape as the login. Every failed submission spends one attempt of a site-wide counter; after five attempts PIN sign-in is locked for 60 seconds. A successful sign-in clears the counter.
+    /// </remarks>
+    /// <param name="pinLoginRequest"></param>
+    virtual void pin_login( const org::openapitools::server::model::PinLoginRequest &pinLoginRequest, Pistache::Http::ResponseWriter &response) = 0;
+    /// <summary>
     /// Refresh token
     /// </summary>
     /// <remarks>
@@ -238,6 +250,19 @@ private:
     /// <param name="refreshTokenRequest"></param>
     /// <param name="idempotencyKey">Idempotency key for safe retries. (optional, default to &quot;&quot;)</param>
     virtual void refresh_token( const org::openapitools::server::model::RefreshTokenRequest &refreshTokenRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, Pistache::Http::ResponseWriter &response) = 0;
+    /// <summary>
+    /// Set a user&#39;s sign-in PIN
+    /// </summary>
+    /// <remarks>
+    /// Sets or replaces the PIN the user signs in with. Requires identity:users:write and the same role-assignment authority as changing the user&#39;s roles. A PIN held by another user is refused with CONFLICT. No endpoint ever returns a stored PIN.
+    /// </remarks>
+    /// <param name="userId"></param>
+    /// <param name="setPinRequest"></param>
+    /// <param name="idempotencyKey">Idempotency key for safe retries. (optional, default to &quot;&quot;)</param>
+    /// <param name="xTenantId">Tenant context for multi-tenant deployments. (optional, default to &quot;&quot;)</param>
+    /// <param name="xOrganizationId">Organization context. (optional, default to &quot;&quot;)</param>
+    /// <param name="xLocationId">Location context. (optional, default to &quot;&quot;)</param>
+    virtual void set_user_pin(const HttpBearerToken &accessToken,  const std::string &userId, const org::openapitools::server::model::SetPinRequest &setPinRequest, const std::optional<Pistache::Http::Header::Raw> &idempotencyKey, const std::optional<Pistache::Http::Header::Raw> &xTenantId, const std::optional<Pistache::Http::Header::Raw> &xOrganizationId, const std::optional<Pistache::Http::Header::Raw> &xLocationId, Pistache::Http::ResponseWriter &response) = 0;
     /// <summary>
     /// Update Role
     /// </summary>

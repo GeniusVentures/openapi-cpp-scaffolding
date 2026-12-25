@@ -412,6 +412,28 @@ std::vector<std::string> ResolveLivePermissions(const nlohmann::json& user,
     }
 }
 
+bool TryResolveLivePermissions(const nlohmann::json& user,
+                               IStorageEngine&            storage,
+                               std::vector<std::string>&  permissionsOut) noexcept
+{
+    try
+    {
+        bool ok = false;
+        std::vector<std::string> permissions =
+            LivePermissionsFromRoleIds(CollectRoleIds(user), storage, ok);
+        if (!ok)
+        {
+            return false;
+        }
+        permissionsOut = std::move(permissions);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 bool ValidateSessionAndResolvePermissions(const RequestContext&     ctx,
                                            IStorageEngine&           storage,
                                            std::vector<std::string>& permissionsOut) noexcept

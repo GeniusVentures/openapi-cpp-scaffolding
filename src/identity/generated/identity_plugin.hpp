@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -46,7 +47,7 @@ protected:
 
     IStorageEngine* m_storage = nullptr;
 
-    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}"}))
+    REGISTER_PLUGIN(kDefaultPluginPriority, ({"/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/me", "/api/v1/auth/pin-login", "/api/v1/auth/refresh", "/api/v1/roles", "/api/v1/roles/{roleId}", "/api/v1/users", "/api/v1/users/{userId}", "/api/v1/users/{userId}/pin"}))
 
     /// Generate a random UUID (32 hex characters, no hyphens)
     static std::string GenerateUuid()
@@ -86,6 +87,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kLoginRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -194,6 +201,53 @@ protected:
     }
 
 ///
+/// CRUD handler for pinLogin — create a new pin-login entity
+///
+    virtual HandlerResult pinLogin(
+        const RequestContext& ctx,
+        const std::string& /*method*/,
+        const std::string& /*urlPath*/,
+        const std::string& body)
+    {
+        try
+        {
+            json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kPinLoginRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            std::string id = GenerateUuid();
+            requestData["id"] = id;
+            requestData["tenant_id"] = ctx.tenantId;
+            requestData["organization_id"] = ctx.organizationId;
+            requestData["created_at"] = GetCurrentTimestamp();
+            requestData["updated_at"] = requestData["created_at"];
+
+            auto keyResult = KeyBuilder::Build("identity", "pin-login", id);
+            if (!keyResult.has_value())
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"INVALID_KEY","message":"Failed to build storage key"}})");
+            }
+            std::string key = keyResult.value();
+
+            if (!m_storage->Put(key, requestData.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to store entity"}})");
+            }
+            return HandlerResult::Ok(requestData.dump());
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
+///
 /// CRUD handler for refreshToken — create a new refresh entity
 ///
     virtual HandlerResult refreshToken(
@@ -205,6 +259,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kRefreshTokenRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -283,6 +343,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateRoleRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -384,7 +450,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateRoleRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -477,6 +550,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateUserRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -578,7 +657,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateUserRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -622,6 +708,65 @@ protected:
         return HandlerResult::NoContent();
     }
 
+///
+/// CRUD handler for setUserPin — update an existing pin entity
+///
+    virtual HandlerResult setUserPin(
+        const RequestContext& /*ctx*/,
+        const std::string& /*method*/,
+        const std::string& urlPath,
+        const std::string& body)
+    {
+        std::string id = urlPath.substr(urlPath.rfind(kPathSeparator) + 1);
+
+        auto keyResult = KeyBuilder::Build("identity", "pin", id);
+        if (!keyResult.has_value())
+        {
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"INVALID_KEY","message":"Invalid entity ID"}})");
+        }
+        std::string key = keyResult.value();
+
+        std::string existing;
+        switch (m_storage->TryGet(key, existing))
+        {
+        case ReadResult::Found:
+            break;
+        case ReadResult::NotFound:
+            return HandlerResult::Failure(ResultCategory::NotFound,
+                R"({"error":{"code":"NOT_FOUND","message":"Entity not found"}})");
+        case ReadResult::Error:
+            return HandlerResult::Failure(ResultCategory::InternalError,
+                R"({"error":{"code":"STORAGE_ERROR","message":"Failed to read entity"}})");
+        }
+
+        try
+        {
+            json updated = json::parse(existing);
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kSetUserPinRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
+            updated["updated_at"] = GetCurrentTimestamp();
+
+            if (!m_storage->Put(key, updated.dump()))
+            {
+                return HandlerResult::Failure(ResultCategory::InternalError,
+                    R"({"error":{"code":"STORAGE_ERROR","message":"Failed to update entity"}})");
+            }
+            return HandlerResult::NoContent();
+        }
+        catch (const json::parse_error&)
+        {
+            return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                R"({"error":{"code":"PARSE_ERROR","message":"Invalid JSON body"}})");
+        }
+    }
+
     virtual void RegisterStubHandlers(PluginManager* pm)
     {
         pm->RegisterTypedHandler("POST", "/api/v1/auth/login", "login",
@@ -635,6 +780,10 @@ protected:
         pm->RegisterTypedHandler("GET", "/api/v1/auth/me", "getCurrentUser",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return getCurrentUser(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("POST", "/api/v1/auth/pin-login", "pinLogin",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return pinLogin(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
         pm->RegisterTypedHandler("POST", "/api/v1/auth/refresh", "refreshToken",
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
@@ -680,9 +829,37 @@ protected:
             [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
                 return deleteUser(ctx, m, p, b);
             }, GetName(), kStubHandlerPriority);
+        pm->RegisterTypedHandler("PUT", "/api/v1/users/{userId}/pin", "setUserPin",
+            [this](const RequestContext& ctx, const std::string& m, const std::string& p, const std::string& b) {
+                return setUserPin(ctx, m, p, b);
+            }, GetName(), kStubHandlerPriority);
     }
 
 public:
+    /// Request schema of login from the spec, checked before anything is stored
+    static constexpr const char* kLoginRequestSchema = R"json({"type":"object","required":["email","password"],"properties":{"email":{"type":"string"},"password":{"type":"string"},"mfa_code":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of pinLogin from the spec, checked before anything is stored
+    static constexpr const char* kPinLoginRequestSchema = R"json({"type":"object","required":["pin"],"properties":{"pin":{"type":"string"}}})json";
+
+    /// Request schema of refreshToken from the spec, checked before anything is stored
+    static constexpr const char* kRefreshTokenRequestSchema = R"json({"type":"object","required":["refresh_token"],"properties":{"refresh_token":{"type":"string"}}})json";
+
+    /// Request schema of createRole from the spec, checked before anything is stored
+    static constexpr const char* kCreateRoleRequestSchema = R"json({"type":"object","required":["name","scope"],"properties":{"name":{"type":"string"},"scope":{"type":"string","enum":["tenant","organization","location"]},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of updateRole from the spec, checked before anything is stored
+    static constexpr const char* kUpdateRoleRequestSchema = R"json({"type":"object","properties":{"name":{"type":"string"},"scope":{"type":"string","enum":["tenant","organization","location"]},"permissions":{"type":"array","items":{"type":"string"}}}})json";
+
+    /// Request schema of createUser from the spec, checked before anything is stored
+    static constexpr const char* kCreateUserRequestSchema = R"json({"type":"object","required":["email","display_name"],"properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["invited","active","disabled","locked"]}}})json";
+
+    /// Request schema of updateUser from the spec, checked before anything is stored
+    static constexpr const char* kUpdateUserRequestSchema = R"json({"type":"object","properties":{"email":{"type":"string"},"display_name":{"type":"string"},"person_id":{"type":"string"},"role_ids":{"type":"array","items":{"type":"string"}},"status":{"type":"string","enum":["invited","active","disabled","locked"]}}})json";
+
+    /// Request schema of setUserPin from the spec, checked before anything is stored
+    static constexpr const char* kSetUserPinRequestSchema = R"json({"type":"object","required":["pin"],"properties":{"pin":{"type":"string"}}})json";
+
     ~IdentityPlugin() override = default;
 
     std::string GetName() override { return "Identity"; }

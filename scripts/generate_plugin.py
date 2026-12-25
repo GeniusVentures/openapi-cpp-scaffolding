@@ -18,7 +18,10 @@ individual handlers or the registration order without text-mangling the
 generated file.
 
 Plugins register via IServiceLocator — no singletons, no void* context.
-Generated handlers perform real CRUD operations against IStorageEngine.
+Generated handlers perform real CRUD operations against IStorageEngine. A
+create or update handler refuses a body its request schema does not allow
+(k<Operation>RequestSchema, checked by CheckRequestSchema) before anything is
+stored.
 """
 
 import json
@@ -110,24 +113,139 @@ def _success_return(variant: str, body_expr: str) -> str:
     return f'return HandlerResult::{variant}({body_expr});'
 
 
+def _resolve_ref(spec: dict, node, where: str, seen: frozenset):
+    """Follow a local $ref chain to the schema it names. `seen` holds the
+    schema names on the current path, so a cycle fails instead of looping.
+    Siblings of a $ref are descriptions in these specs and are ignored."""
+    while isinstance(node, dict) and '$ref' in node:
+        ref = node['$ref']
+        target = spec
+        for segment in ref[2:].split('/'):
+            target = target.get(segment) if isinstance(target, dict) else None
+        name = ref.rsplit('/', 1)[-1]
+        if not ref.startswith('#/') or not isinstance(target, dict) or name in seen:
+            raise ValueError(f'{where}: request schema $ref {ref!r} cannot be resolved')
+        seen = seen | {name}
+        node = target
+    return node, seen
+
+
+def _request_schema_node(spec: dict, node, where: str, seen: frozenset) -> dict:
+    """Reduce a schema node to the keywords the request check enforces."""
+    schema, seen = _resolve_ref(spec, node, where, seen)
+    if any(k in schema for k in ('allOf', 'oneOf', 'anyOf', 'not')) or isinstance(schema.get('type'), list):
+        raise ValueError(f'{where}: request schema uses a combinator or a type list, which the check does not support')
+    reduced = {key: schema[key] for key in ('type', 'enum') if key in schema}
+    if schema.get('nullable'):
+        reduced['nullable'] = True
+    if schema.get('required'):
+        reduced['required'] = schema['required']
+    if schema.get('format') == 'date-time':
+        reduced['format'] = 'date-time'
+    if 'properties' in schema:
+        reduced['properties'] = {
+            name: _request_schema_node(spec, sub, f'{where}.{name}', seen)
+            for name, sub in schema['properties'].items()}
+    if schema.get('type') == 'array' and isinstance(schema.get('items'), dict):
+        reduced['items'] = _request_schema_node(spec, schema['items'], f'{where}[]', seen)
+    return reduced
+
+
+def _response_schema(spec, node, where, seen=frozenset()):
+    node, seen = _resolve_ref(spec, node, where, seen)
+    merged = {}
+    properties = {}
+    for part in node.get('allOf', []):
+        base = _response_schema(spec, part, where, seen)
+        merged.update(base)
+        properties.update(base.get('properties', {}))
+    merged.update(node)
+    properties.update(node.get('properties', {}))
+    if properties:
+        merged['properties'] = properties
+    return merged
+
+
+def _request_schema(spec: dict, operation: dict):
+    """The operation's application/json request schema, reduced to what the
+    check enforces; None when the operation takes no body."""
+    body = operation.get('requestBody')
+    if body is None:
+        return None
+    op_id = operation['operationId']
+    body, _ = _resolve_ref(spec, body, op_id, frozenset())
+    schema = (body.get('content') or {}).get('application/json', {}).get('schema')
+    if schema is None:
+        raise ValueError(f'{op_id}: requestBody has no application/json schema')
+    reduced = _request_schema_node(spec, schema, op_id, frozenset())
+    match = re.fullmatch(r'(#/components/schemas/[^/]+)(?:Create|Update)', schema.get('$ref', ''))
+    if not match:
+        return reduced
+    responses = operation.get('responses') or {}
+    response, _ = _resolve_ref(spec, responses.get('201', responses.get('200', {})), op_id, frozenset())
+    record = response.get('content', {}).get('application/json', {}).get('schema', {})
+    if record.get('$ref') != match[1]:
+        record = _response_schema(spec, record, op_id).get('properties', {}).get('data', {})
+        if record.get('$ref') != match[1]:
+            return reduced
+    fields = _response_schema(spec, record, op_id).get('properties', {})
+    for name, field in fields.items():
+        field = _response_schema(spec, field, f'{op_id}.{name}')
+        if 'enum' in field:
+            properties = reduced.setdefault('properties', {})
+            if name in properties:
+                properties[name].setdefault('enum', field['enum'])
+            else:
+                properties[name] = {k: field[k] for k in ('type', 'enum', 'nullable') if k in field}
+    return reduced
+
+
+def _schema_const_name(operation_id: str) -> str:
+    """Name of the constant holding an operation's request schema.
+
+    'createTask'          -> 'kCreateTaskRequestSchema'
+    'menu_items_create'   -> 'kMenuItemsCreateRequestSchema'
+    """
+    parts = re.split(r'[_\-]+', slugify(operation_id))
+    return 'k' + ''.join(p[:1].upper() + p[1:] for p in parts if p) + 'RequestSchema'
+
+
+def _request_check(const: str, body_var: str, require_required: str) -> str:
+    """Statements that refuse a body the request schema does not allow, before
+    anything is stored. Empty when the operation has no request schema."""
+    if not const:
+        return ''
+    return (
+        '            const std::optional<std::string> refusal = '
+        f'genius::os::CheckRequestSchema({const}, {body_var}, {require_required});\n'
+        '            if (refusal)\n'
+        '            {\n'
+        '                return HandlerResult::Failure(ResultCategory::InvalidArgument,\n'
+        '                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());\n'
+        '            }\n')
+
+
 def generate_handler_method(operation_id: str, method: str, path: str,
                             domain: str, entity: str,
-                            success_variant: str = 'Ok') -> str:
+                            success_variant: str = 'Ok',
+                            request_schema_const: str = '') -> str:
     """Generate a CRUD handler instance method for an endpoint.
 
     Returns the body of a protected virtual instance method (no leading
     'static'). Storage access is via the m_storage instance member.
+    request_schema_const names the operation's request schema constant; the
+    create and update handlers refuse a body it does not allow before storing.
     """
     op_type = classify_operation(method, path)
 
     if op_type == 'create':
-        return _generate_create_handler(operation_id, domain, entity, success_variant)
+        return _generate_create_handler(operation_id, domain, entity, success_variant, request_schema_const)
     elif op_type == 'list':
         return _generate_list_handler(operation_id, domain, entity, success_variant)
     elif op_type == 'get':
         return _generate_get_handler(operation_id, domain, entity, success_variant)
     elif op_type == 'update':
-        return _generate_update_handler(operation_id, domain, entity, success_variant)
+        return _generate_update_handler(operation_id, domain, entity, success_variant, request_schema_const)
     elif op_type == 'delete':
         return _generate_delete_handler(operation_id, domain, entity, success_variant)
     else:
@@ -161,9 +279,11 @@ def _handler_decl_create(operation_id: str) -> str:
 
 
 def _generate_create_handler(operation_id: str, domain: str, entity: str,
-                             success_variant: str = 'Ok') -> str:
+                             success_variant: str = 'Ok',
+                             request_schema_const: str = '') -> str:
     decl = _handler_decl_create(operation_id)
     success_return = _success_return(success_variant, 'requestData.dump()')
+    request_check = _request_check(request_schema_const, 'requestData', 'true')
     return f'''///
 /// CRUD handler for {operation_id} — create a new {entity} entity
 ///
@@ -172,7 +292,7 @@ def _generate_create_handler(operation_id: str, domain: str, entity: str,
         try
         {{
             json requestData = json::parse(body);
-            std::string id = GenerateUuid();
+{request_check}            std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
             requestData["organization_id"] = ctx.organizationId;
@@ -279,9 +399,11 @@ def _generate_get_handler(operation_id: str, domain: str, entity: str,
 
 
 def _generate_update_handler(operation_id: str, domain: str, entity: str,
-                             success_variant: str = 'Ok') -> str:
+                             success_variant: str = 'Ok',
+                             request_schema_const: str = '') -> str:
     decl = _handler_decl(operation_id)
     success_return = _success_return(success_variant, 'updated.dump()')
+    request_check = _request_check(request_schema_const, 'requestBody', 'false')
     return f'''///
 /// CRUD handler for {operation_id} — update an existing {entity} entity
 ///
@@ -313,7 +435,8 @@ def _generate_update_handler(operation_id: str, domain: str, entity: str,
         try
         {{
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+{request_check}            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -427,6 +550,7 @@ def generate(spec_path: str, output_path: str):
                         'operationId': op_id,
                         'entity': entity,
                         'responses': op.get('responses', {}),
+                        'requestBody': op.get('requestBody'),
                     })
 
     # Build URL path strings for REGISTER_PLUGIN
@@ -434,6 +558,15 @@ def generate(spec_path: str, output_path: str):
     for op in operations:
         url_path_set.add(op['path'])
     url_path_list = sorted(url_path_set)
+
+    # The request schema of every create and update operation, reduced to the
+    # keywords the check enforces, keyed by operationId.
+    request_schemas = {}
+    for op in operations:
+        if classify_operation(op['method'], op['path']) in ('create', 'update'):
+            schema = _request_schema(spec, op)
+            if schema is not None:
+                request_schemas[op['operationId']] = schema
 
     # Class name: PascalCase the slug + 'Plugin'
     class_name = f'{pascal_case(tag_slug)}Plugin'
@@ -474,6 +607,8 @@ def generate(spec_path: str, output_path: str):
     lines.append(f'#include "singleton/PluginManager.hpp"')
     lines.append(f'#include "storage/IStorageEngine.hpp"')
     lines.append(f'#include "storage/KeyBuilder.hpp"')
+    if request_schemas:
+        lines.append(f'#include "base/request_schema_check.hpp"')
     lines.append(f'#include "nlohmann/json.hpp"')
     lines.append(f'')
     lines.append(f'#include <chrono>')
@@ -546,7 +681,8 @@ def generate(spec_path: str, output_path: str):
     for op in operations:
         fn_body = generate_handler_method(
             op['operationId'], op['method'], op['path'], domain, op['entity'],
-            _success_variant(op))
+            _success_variant(op),
+            _schema_const_name(op['operationId']) if op['operationId'] in request_schemas else '')
         lines.append(fn_body)
         lines.append(f'')
 
@@ -554,8 +690,21 @@ def generate(spec_path: str, output_path: str):
     lines.append(_generate_register_stub_handlers(operations))
     lines.append(f'')
 
-    # Public lifecycle
+    # Request schemas — public so a derived plugin's overridden handlers
+    # refuse the same bodies as the generated one.
     lines.append(f'public:')
+    for op in operations:
+        schema = request_schemas.get(op['operationId'])
+        if schema is None:
+            continue
+        text = json.dumps(schema, separators=(',', ':'))
+        if ')json"' in text:
+            raise ValueError(f'{op["operationId"]}: request schema contains the raw string delimiter')
+        lines.append(f'    /// Request schema of {op["operationId"]} from the spec, checked before anything is stored')
+        lines.append(f'    static constexpr const char* {_schema_const_name(op["operationId"])} = R"json({text})json";')
+        lines.append(f'')
+
+    # Public lifecycle
     lines.append(f'    ~{class_name}() override = default;')
     lines.append(f'')
     lines.append(f'    std::string GetName() override {{ return "{tag_slug}"; }}')

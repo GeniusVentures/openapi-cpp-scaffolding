@@ -17,6 +17,8 @@ model/LoginRequest.cpp
 model/LoginRequest.h
 model/Pagination.cpp
 model/Pagination.h
+model/PinLoginRequest.cpp
+model/PinLoginRequest.h
 model/RefreshTokenRequest.cpp
 model/RefreshTokenRequest.h
 model/Role.cpp
@@ -27,6 +29,8 @@ model/RolePage.cpp
 model/RolePage.h
 model/RoleUpdate.cpp
 model/RoleUpdate.h
+model/SetPinRequest.cpp
+model/SetPinRequest.h
 model/TokenResponse.cpp
 model/TokenResponse.h
 model/User.cpp

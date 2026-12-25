@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateTaskRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateTaskRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -293,6 +307,12 @@ protected:
     }
 
 public:
+    /// Request schema of createTask from the spec, checked before anything is stored
+    static constexpr const char* kCreateTaskRequestSchema = R"json({"type":"object","required":["title","status","priority"],"properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["todo","in_progress","blocked","done","cancelled"]},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"assignee_user_id":{"type":"string","nullable":true},"due_at":{"type":"string","nullable":true,"format":"date-time"},"source_event_id":{"type":"string","nullable":true}}})json";
+
+    /// Request schema of updateTask from the spec, checked before anything is stored
+    static constexpr const char* kUpdateTaskRequestSchema = R"json({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["todo","in_progress","blocked","done","cancelled"]},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"assignee_user_id":{"type":"string","nullable":true},"due_at":{"type":"string","nullable":true,"format":"date-time"},"source_event_id":{"type":"string","nullable":true}}})json";
+
     ~OperationsPlugin() override = default;
 
     std::string GetName() override { return "Operations"; }

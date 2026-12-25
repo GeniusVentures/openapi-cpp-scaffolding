@@ -43,7 +43,9 @@ void IdentityApi::setupRoutes() {
     Routes::Get(*router, base + "/api/v1/users", Routes::bind(&IdentityApi::list_users_handler, this));
     Routes::Post(*router, base + "/api/v1/auth/login", Routes::bind(&IdentityApi::login_handler, this));
     Routes::Post(*router, base + "/api/v1/auth/logout", Routes::bind(&IdentityApi::logout_handler, this));
+    Routes::Post(*router, base + "/api/v1/auth/pin-login", Routes::bind(&IdentityApi::pin_login_handler, this));
     Routes::Post(*router, base + "/api/v1/auth/refresh", Routes::bind(&IdentityApi::refresh_token_handler, this));
+    Routes::Put(*router, base + "/api/v1/users/:userId/pin", Routes::bind(&IdentityApi::set_user_pin_handler, this));
     Routes::Patch(*router, base + "/api/v1/roles/:roleId", Routes::bind(&IdentityApi::update_role_handler, this));
     Routes::Patch(*router, base + "/api/v1/users/:userId", Routes::bind(&IdentityApi::update_user_handler, this));
 
@@ -998,6 +1000,48 @@ void IdentityApi::logout_handler(const Pistache::Rest::Request& request, Pistach
 
 }
 
+void IdentityApi::pin_login_handler(const Pistache::Rest::Request& request, Pistache::Http::ResponseWriter response) {
+    try {
+
+        
+        // Getting the body param
+        
+        PinLoginRequest pinLoginRequest;
+        
+        
+        
+    
+
+        try {
+            nlohmann::json::parse(request.body()).get_to(pinLoginRequest);
+            pinLoginRequest.validate();
+        } catch (std::exception& e) {
+            this->handleParsingException(e, response);
+            return;
+        }
+
+        try {
+
+
+
+
+
+            this->pin_login(pinLoginRequest, response);
+            } catch (Pistache::Http::HttpError &e) {
+                response.send(static_cast<Pistache::Http::Code>(e.code()), e.what());
+                return;
+            } catch (std::exception &e) {
+                this->handleOperationException(e, response);
+                return;
+            }
+
+    } catch (std::exception &e) {
+        response.send(Pistache::Http::Code::Internal_Server_Error, e.what());
+    }
+
+
+}
+
 void IdentityApi::refresh_token_handler(const Pistache::Rest::Request& request, Pistache::Http::ResponseWriter response) {
     try {
 
@@ -1039,6 +1083,97 @@ void IdentityApi::refresh_token_handler(const Pistache::Rest::Request& request, 
         response.send(Pistache::Http::Code::Internal_Server_Error, e.what());
     }
 
+
+}
+
+void IdentityApi::set_user_pin_handler(const Pistache::Rest::Request& request, Pistache::Http::ResponseWriter response) {
+    try {
+
+        // Getting the path params
+        auto userId = request.param(":userId").as<std::string>();
+        
+        // Getting the body param
+        
+        SetPinRequest setPinRequest;
+        
+        
+        
+    
+        // Getting the header params
+        auto idempotencyKey = request.headers().tryGetRaw("Idempotency-Key");
+        auto xTenantId = request.headers().tryGetRaw("X-Tenant-Id");
+        auto xOrganizationId = request.headers().tryGetRaw("X-Organization-Id");
+        auto xLocationId = request.headers().tryGetRaw("X-Location-Id");
+
+        try {
+            nlohmann::json::parse(request.body()).get_to(setPinRequest);
+            setPinRequest.validate();
+        } catch (std::exception& e) {
+            this->handleParsingException(e, response);
+            return;
+        }
+
+        try {
+#ifndef HTTP_BASIC_AUTH_DEFINED
+#define HTTP_BASIC_AUTH_DEFINED 0
+#endif
+#ifndef HTTP_BEARER_AUTH_DEFINED
+#define HTTP_BEARER_AUTH_DEFINED 0
+#endif
+
+
+
+
+#undef HTTP_BEARER_AUTH_DEFINED
+#define HTTP_BEARER_AUTH_DEFINED 1
+
+            auto bearerAuthHeader = request.headers().tryGet<Pistache::Http::Header::Authorization>();
+
+            if (!bearerAuthHeader || (bearerAuthHeader->getMethod() != Pistache::Http::Header::Authorization::Method::Bearer))
+            {
+                response.send(Pistache::Http::Code::Unauthorized, "");
+                return;
+            }
+
+            std::string completeHeaderValue = bearerAuthHeader->value();
+            const std::string tokenAsString(completeHeaderValue.begin() + std::string("Bearer ").length(), completeHeaderValue.end());
+
+            HttpBearerToken bearerToken{tokenAsString};
+
+            if (!this->bearerTokenAuthenticator.has_value() || !this->bearerTokenAuthenticator.value()(bearerToken))
+            {
+                response.send(Pistache::Http::Code::Unauthorized, "");
+                return;
+            }
+
+            this->set_user_pin(bearerToken,userId, setPinRequest, idempotencyKey, xTenantId, xOrganizationId, xLocationId, response);
+            } catch (Pistache::Http::HttpError &e) {
+                response.send(static_cast<Pistache::Http::Code>(e.code()), e.what());
+                return;
+            } catch (std::exception &e) {
+                this->handleOperationException(e, response);
+                return;
+            }
+
+    } catch (std::exception &e) {
+        response.send(Pistache::Http::Code::Internal_Server_Error, e.what());
+    }
+
+#ifndef HTTP_BASIC_AUTH_DEFINED
+#define HTTP_BASIC_AUTH_DEFINED 0
+#endif
+#ifndef HTTP_BEARER_AUTH_DEFINED
+#define HTTP_BEARER_AUTH_DEFINED 0
+#endif
+#define REST_PATH "/api/v1/users/:userId/pin" 
+    static_assert(HTTP_BASIC_AUTH_DEFINED + HTTP_BEARER_AUTH_DEFINED < 2, "Path '" REST_PATH "' has more than one security scheme specified, and the Pistache server generator does not support that.");
+#undef REST_PATH
+#ifdef HTTP_BEARER_AUTH_DEFINED
+#undef HTTP_BEARER_AUTH_DEFINED
+#endif
+#ifdef HTTP_BASIC_AUTH_DEFINED
+#undef HTTP_BASIC_AUTH_DEFINED
+#endif
 
 }
 

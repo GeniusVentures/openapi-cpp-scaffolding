@@ -18,6 +18,7 @@
 #include "singleton/PluginManager.hpp"
 #include "storage/IStorageEngine.hpp"
 #include "storage/KeyBuilder.hpp"
+#include "base/request_schema_check.hpp"
 #include "nlohmann/json.hpp"
 
 #include <chrono>
@@ -123,6 +124,12 @@ protected:
         try
         {
             json requestData = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kCreateBookingRequestSchema, requestData, true);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
             std::string id = GenerateUuid();
             requestData["id"] = id;
             requestData["tenant_id"] = ctx.tenantId;
@@ -224,7 +231,14 @@ protected:
         try
         {
             json updated = json::parse(existing);
-            updated.update(json::parse(body));
+            json requestBody = json::parse(body);
+            const std::optional<std::string> refusal = genius::os::CheckRequestSchema(kUpdateBookingRequestSchema, requestBody, false);
+            if (refusal)
+            {
+                return HandlerResult::Failure(ResultCategory::InvalidArgument,
+                    json{{"error", {{"code", "INVALID_REQUEST"}, {"message", *refusal}}}}.dump());
+            }
+            updated.update(requestBody);
             updated["updated_at"] = GetCurrentTimestamp();
 
             if (!m_storage->Put(key, updated.dump()))
@@ -293,6 +307,12 @@ protected:
     }
 
 public:
+    /// Request schema of createBooking from the spec, checked before anything is stored
+    static constexpr const char* kCreateBookingRequestSchema = R"json({"type":"object","required":["status","window"],"properties":{"resource_id":{"type":"string","nullable":true},"customer_id":{"type":"string","nullable":true},"service_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["requested","confirmed","checked_in","completed","cancelled","no_show"]},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"party_size":{"type":"integer","nullable":true},"notes":{"type":"string"}}})json";
+
+    /// Request schema of updateBooking from the spec, checked before anything is stored
+    static constexpr const char* kUpdateBookingRequestSchema = R"json({"type":"object","properties":{"resource_id":{"type":"string","nullable":true},"customer_id":{"type":"string","nullable":true},"service_id":{"type":"string","nullable":true},"status":{"type":"string","enum":["requested","confirmed","checked_in","completed","cancelled","no_show"]},"window":{"type":"object","required":["starts_at","ends_at"],"properties":{"starts_at":{"type":"string","format":"date-time"},"ends_at":{"type":"string","format":"date-time"}}},"party_size":{"type":"integer","nullable":true},"notes":{"type":"string"}}})json";
+
     ~SchedulingPlugin() override = default;
 
     std::string GetName() override { return "Scheduling"; }
