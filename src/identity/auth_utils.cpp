@@ -504,15 +504,18 @@ bool HasPermission(const RequestContext& ctx, std::string_view permission) noexc
 static constexpr unsigned char kDummyHashFill = 0x5A;
 static constexpr unsigned char kDummySaltFill = 0xA5;
 
-/// A-19/WR-11/IN-05: the fixed dummy hash the login path verifies against
-/// when the account does not exist (see the header contract). Defined
-/// BESIDE the hashing parameters it mirrors so the sizes and iteration
-/// count have one home — if kSaltLength/kHashLength/kDefaultIterations
-/// change, the dummy's equal-work guarantee changes with them.
-extern const PasswordHash kDummyVerificationHash = {
-    std::vector<unsigned char>(kSaltLength, kDummySaltFill),
-    std::vector<unsigned char>(kHashLength, kDummyHashFill),
-    kDefaultIterations};
+/// A-19/WR-11/IN-05: the dummy hash the login path verifies against when
+/// the account does not exist (see the header contract). Defined BESIDE the
+/// hashing parameters it mirrors so the sizes and iteration count have one
+/// home — if kSaltLength/kHashLength/kDefaultIterations change, the dummy's
+/// equal-work guarantee changes with them.
+PasswordHash DummyVerificationHash()
+{
+    return PasswordHash{
+        std::vector<unsigned char>(kSaltLength, kDummySaltFill),
+        std::vector<unsigned char>(kHashLength, kDummyHashFill),
+        kDefaultIterations};
+}
 
 PasswordHash HashPassword(const std::string& password) noexcept
 {

@@ -1421,7 +1421,7 @@ auth_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const std::s
         // the account exists.
         json u = accountFound ? json::parse(userStr) : json::object();
         const bool passwordOk = VerifyPassword(
-            pass, accountFound ? BuildStoredHash(u) : kDummyVerificationHash);
+            pass, accountFound ? BuildStoredHash(u) : DummyVerificationHash());
         if (!accountFound || !passwordOk)
             return InvalidCredentialsResult();
 
@@ -1525,7 +1525,7 @@ auth_pin_login(const RequestContext& /*ctx*/, const std::string& /*m*/, const st
         }
 
         // Equal work for an absent PIN and a wrong one (A-19).
-        const bool pinOk = VerifyPassword(pin, accountFound ? BuildStoredPinHash(user) : kDummyVerificationHash);
+        const bool pinOk = VerifyPassword(pin, accountFound ? BuildStoredPinHash(user) : DummyVerificationHash());
         // A status that is not a string is a denial, never a 400 that skips the count.
         const json status = accountFound ? user.value("status", json()) : json();
         if (!accountFound || !pinOk || !status.is_string() || status.get<std::string>() != kUserStatusActive)

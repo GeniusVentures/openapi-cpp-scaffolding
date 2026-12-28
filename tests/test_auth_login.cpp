@@ -4678,7 +4678,7 @@ TEST_F(AuthLoginTest, RealHandler_InfraGates_ArchiveAdminProceedsWithArchiveWrit
 /// The missing-account login and the wrong-password login answer the
 /// BYTE-IDENTICAL INVALID_CREDENTIALS envelope — the observable half of
 /// the equal-work fix. (Both branches also share one PBKDF2 path via
-/// kDummyVerificationHash; a timing assertion is flaky by nature and is
+/// DummyVerificationHash(); a timing assertion is flaky by nature and is
 /// not attempted — the shared path is the design assurance.)
 ///
 TEST_F(AuthLoginTest, RealHandler_CredentialHygiene_MissingAccountAndWrongPasswordEnvelopesIdentical)
