@@ -251,17 +251,20 @@ bool VerifyPassword(
     const PasswordHash&   stored) noexcept;
 
 ///
-/// Fixed NON-credential hash the login path verifies against when the
-/// account does not exist (A-19/WR-11/IN-05 equal-work discipline): the
+/// NON-credential hash the login path verifies against when the account
+/// does not exist (A-19/WR-11/IN-05 equal-work discipline): the
 /// missing-account login performs the same PBKDF2 work as a wrong password
 /// and answers the byte-identical INVALID_CREDENTIALS envelope, so neither
 /// the response body nor the work performed reveals whether an account
 /// exists. Defined in auth_utils.cpp beside the hashing parameters it
 /// mirrors (salt/hash sizes and iteration count — one home); its bytes are
 /// arbitrary and the verify result against it is discarded — only the work
-/// is performed.
+/// is performed. Built per call rather than kept in a global: auth_utils is
+/// linked into several plugins loaded with RTLD_GLOBAL, and each of them
+/// would destroy that one global at exit.
+/// @return a fresh value on every call; same bytes, sizes and iteration count
 ///
-extern const PasswordHash kDummyVerificationHash;
+PasswordHash DummyVerificationHash();
 
 ///
 /// SHA-256 digest of an input string, hex-encoded (64 lowercase hex chars).

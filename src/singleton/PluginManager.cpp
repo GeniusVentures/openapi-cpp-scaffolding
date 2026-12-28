@@ -202,7 +202,7 @@ void PluginManager::InitializeAll(IServiceLocator& manager)
     }
 }
 
-void PluginManager::ShutdownAll()
+void PluginManager::ShutdownAll(std::function<void()> beforeUnload)
 {
     SPDLOG_INFO("Shutting down {} plugin(s)...", m_plugins.size());
 
@@ -215,6 +215,13 @@ void PluginManager::ShutdownAll()
             pit->second.plugin->Shutdown();
             pit->second.plugin->DeInit();
         }
+    }
+
+    if (beforeUnload)
+    {
+        beforeUnload();
+        // Drop it before the plugins go: its code may live in one of them.
+        beforeUnload = nullptr;
     }
 
     for (auto& kv : m_handlers)

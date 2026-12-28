@@ -881,7 +881,11 @@ int main(int argc, char* argv[])
     ioc.run();
 
     SPDLOG_INFO("Shutting down plugins...");
-    pluginManager.ShutdownAll();
+    pluginManager.ShutdownAll(
+        [&storageEngine]
+        {
+            storageEngine->ClearChangeCallbacks();
+        });
 
     SPDLOG_INFO("Goodbye.");
     return 0;

@@ -5,6 +5,7 @@
  */
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -417,6 +418,82 @@ TEST_F(PluginManagerTest, ShutdownAll_Idempotent)
 
     pm.ShutdownAll();
     EXPECT_EQ(pm.GetPluginCount(), 0);
+}
+
+TEST_F(PluginManagerTest, ShutdownAll_BeforeUnloadRunsOnceAfterDeInitBeforeDestruction)
+{
+    auto p10 = MakeMock("BeforeUnload10", 10);
+    auto p50 = MakeMock("BeforeUnload50", 50);
+    // The manager is the only owner of this plugin, so its death is observable
+    std::shared_ptr<MockPlugin> temp = MakeMock("BeforeUnload100", 100);
+    std::weak_ptr<MockPlugin> ownedByManagerOnly = temp;
+    pm.RegisterPlugin(temp, 100, {"/api/b100"});
+    temp.reset();
+    ASSERT_FALSE(ownedByManagerOnly.expired());
+
+    pm.RegisterPlugin(p10, 10, {"/api/b10"});
+    pm.RegisterPlugin(p50, 50, {"/api/b50"});
+    pm.InitializeAll(locator);
+
+    int calls = 0;
+    pm.ShutdownAll(
+        [&]
+        {
+            ++calls;
+            // Every plugin had its Shutdown and DeInit ...
+            EXPECT_TRUE(p10->IsShutdown());
+            EXPECT_TRUE(p10->IsDeInit());
+            EXPECT_TRUE(p50->IsShutdown());
+            EXPECT_TRUE(p50->IsDeInit());
+            // ... and no plugin object is destroyed yet
+            auto locked = ownedByManagerOnly.lock();
+            ASSERT_NE(locked, nullptr);
+            EXPECT_TRUE(locked->IsShutdown());
+            EXPECT_TRUE(locked->IsDeInit());
+            EXPECT_EQ(pm.GetPluginCount(), 3);
+        });
+
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(ownedByManagerOnly.expired());
+    EXPECT_EQ(pm.GetPluginCount(), 0);
+}
+
+///
+/// A plugin only the manager owns; it checks, as it is destroyed, that the
+/// shutdown hook is already gone.
+///
+class HookWatcherPlugin final : public MockPlugin
+{
+public:
+    HookWatcherPlugin(const std::string& name, std::weak_ptr<int> hookCapture)
+        : MockPlugin(name), m_hookCapture(std::move(hookCapture))
+    {
+    }
+
+    ~HookWatcherPlugin() override { EXPECT_TRUE(m_hookCapture.expired()); }
+
+private:
+    std::weak_ptr<int> m_hookCapture;
+};
+
+TEST_F(PluginManagerTest, ShutdownAll_DropsTheHookBeforePluginsAreDestroyed)
+{
+    // Once moved into ShutdownAll, only the hook holds the capture
+    auto hookCapture = std::make_shared<int>(1);
+    std::weak_ptr<int> watcher = hookCapture;
+    std::function<void()> hook = [hookCapture] {};
+    hookCapture.reset();
+
+    std::shared_ptr<MockPlugin> temp = std::make_shared<HookWatcherPlugin>("HookWatcher", watcher);
+    std::weak_ptr<MockPlugin> ownedByManagerOnly = temp;
+    pm.RegisterPlugin(temp, 100, {"/api/hook"});
+    temp.reset();
+    ASSERT_FALSE(ownedByManagerOnly.expired());
+
+    pm.ShutdownAll(std::move(hook));
+
+    EXPECT_TRUE(ownedByManagerOnly.expired());
+    EXPECT_TRUE(watcher.expired());
 }
 
 // ============================================================================

@@ -315,7 +315,39 @@ bool RocksDBEngine::WriteBatch(
 
 void RocksDBEngine::RegisterChangeCallback(ChangeCallback callback) noexcept
 {
-    m_changeCallbacks.push_back( std::move( callback ) );
+    // Built before the lock and shared, never copied: a running callback may
+    // register, and its own state must stay with the one object it is.
+    auto added = std::make_shared<ChangeCallback>( std::move( callback ) );
+    std::lock_guard<std::mutex> lock( m_changeCallbackMutex );
+    // Dropped, not fired: the code behind a callback that registers while a
+    // clear runs may already be on its way out.
+    if ( m_clearingChangeCallbacks )
+    {
+        return;
+    }
+    auto list = m_changeCallbacks
+        ? std::make_shared<ChangeCallbackList>( *m_changeCallbacks )
+        : std::make_shared<ChangeCallbackList>();
+    list->push_back( std::move( added ) );
+    m_changeCallbacks = std::move( list );
+}
+
+void RocksDBEngine::ClearChangeCallbacks() noexcept
+{
+    std::unique_lock<std::mutex> lock( m_changeCallbackMutex );
+    // What the runs it waits for still register is dropped, so the clear ends.
+    m_clearingChangeCallbacks = true;
+    std::shared_ptr<const ChangeCallbackList> old = std::move( m_changeCallbacks );
+    m_changeCallbacksCv.wait( lock,
+        [this]
+        {
+            return m_runningChangeCallbacks == 0;
+        } );
+    m_clearingChangeCallbacks = false;
+    // The functions die here, outside the lock and before the caller
+    // unloads the code they may hold.
+    lock.unlock();
+    old.reset();
 }
 
 void RocksDBEngine::FireChangeCallbacks(
@@ -323,11 +355,22 @@ void RocksDBEngine::FireChangeCallbacks(
     const std::string& value,
     bool isDelete) noexcept
 {
-    for ( const auto& callback : m_changeCallbacks )
+    std::shared_ptr<const ChangeCallbackList> callbacks;
+    {
+        std::lock_guard<std::mutex> lock( m_changeCallbackMutex );
+        callbacks = m_changeCallbacks;
+        if ( !callbacks )
+        {
+            return;
+        }
+        ++m_runningChangeCallbacks;
+    }
+
+    for ( const auto& callback : *callbacks )
     {
         try
         {
-            callback( key, value, isDelete );
+            (*callback)( key, value, isDelete );
         }
         catch ( const std::exception& ex )
         {
@@ -339,5 +382,15 @@ void RocksDBEngine::FireChangeCallbacks(
             spdlog::error( "ChangeCallback threw unknown exception for key '{}'",
                            key );
         }
+    }
+
+    // The snapshot must be gone before the count goes down: ClearChangeCallbacks
+    // lets the caller unload the code behind the functions once the count is zero.
+    callbacks.reset();
+    {
+        std::lock_guard<std::mutex> lock( m_changeCallbackMutex );
+        --m_runningChangeCallbacks;
+        // Under the lock, else ClearChangeCallbacks can return and the engine be destroyed first.
+        m_changeCallbacksCv.notify_all();
     }
 }

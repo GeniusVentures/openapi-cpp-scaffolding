@@ -26,6 +26,8 @@ add_unittest(test_plugin_manager test_plugin_manager.cpp)
 add_unittest(test_mock_plugin test_mock_plugin.cpp)
 add_unittest(test_storage_engine test_storage_engine.cpp)
 add_unittest(test_change_callback test_change_callback.cpp)
+# A deadlocked callback test must fail, not hang the whole run
+set_tests_properties(test_change_callback PROPERTIES TIMEOUT 60)
 
 # HTTP error-envelope status mapping (auth failures answered 200 — walk B1)
 add_executable(test_http_error_status

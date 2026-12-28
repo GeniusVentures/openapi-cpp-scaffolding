@@ -8,6 +8,7 @@
 #define PLUGINMANAGER_HPP
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -147,8 +148,11 @@ public:
     ///
     /// Calls Shutdown() then DeInit() on every plugin in reverse priority
     /// order, then dlclose each handle.
+    /// @param  beforeUnload  Runs once after every DeInit and before the
+    ///                        first plugin object is destroyed or its
+    ///                        library unloaded
     ///
-    void ShutdownAll();
+    void ShutdownAll(std::function<void()> beforeUnload = {});
 
     ///
     /// Looks up the handler for the given HTTP method and URL path and dispatches
