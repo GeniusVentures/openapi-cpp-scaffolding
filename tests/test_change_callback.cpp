@@ -7,9 +7,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -311,6 +314,422 @@ TEST_F(ChangeCallbackTest, RegisterCallback_CallbackExceptionDoesNotCrash)
     EXPECT_EQ(goodRecords[0].key, kTestKey);
     EXPECT_EQ(goodRecords[0].value, kTestValue);
     EXPECT_FALSE(goodRecords[0].isDelete);
+}
+
+///
+/// Verify that a callback keeps its own state when it registers another
+/// callback while it runs: the registry shares the callback objects instead
+/// of copying them, so the second run sees the first run's changes.
+///
+TEST_F(ChangeCallbackTest, RegisterChangeCallback_KeepsTheStateOfARunningCallback)
+{
+    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000009";
+    std::vector<int> reported;
+    int secondFired = 0;
+
+    // The counter is 0 on the first run, which is when it registers the second callback
+    m_engine->RegisterChangeCallback(
+        [this, counter = 0, &reported, &secondFired](const std::string& /*key*/,
+                                                     const std::string& /*value*/,
+                                                     bool /*isDelete*/) mutable
+        {
+            reported.push_back(counter);
+            if (counter == 0)
+            {
+                m_engine->RegisterChangeCallback(
+                    [&secondFired](const std::string& /*key*/,
+                                   const std::string& /*value*/,
+                                   bool /*isDelete*/)
+                    {
+                        ++secondFired;
+                    });
+            }
+            ++counter;
+        });
+
+    ASSERT_TRUE(m_engine->Put(kTestKey, R"({"name":"Mia"})"));
+    ASSERT_EQ(reported.size(), 1u);
+    EXPECT_EQ(reported.back(), 0);
+
+    ASSERT_TRUE(m_engine->Put(kTestKey, R"({"name":"Mia"})"));
+    ASSERT_EQ(reported.size(), 2u);
+    EXPECT_EQ(reported.back(), 1);
+    EXPECT_EQ(secondFired, 1);
+}
+
+// ============================================================================
+// ClearChangeCallbacks
+// ============================================================================
+
+namespace
+{
+
+/// Bound for every "must happen" wait below; a stuck engine fails instead of hanging.
+constexpr auto kWaitBound = std::chrono::seconds(5);
+
+///
+/// Releases a callback parked on a promise, also when an assertion fails.
+/// Declare it after the futures that wait for the parked thread, so it runs
+/// before their destructors block on that thread.
+///
+class ParkReleaser
+{
+public:
+    explicit ParkReleaser(std::promise<void>& release) noexcept : m_release(release) {}
+
+    ParkReleaser(const ParkReleaser&)            = delete;
+    ParkReleaser& operator=(const ParkReleaser&) = delete;
+
+    ~ParkReleaser() { Release(); }
+
+    void Release()
+    {
+        if (!m_released)
+        {
+            m_released = true;
+            m_release.set_value();
+        }
+    }
+
+private:
+    std::promise<void>& m_release;
+    bool                 m_released = false;
+};
+
+///
+/// Puts on a key no callback parks on until the probe stops counting: from
+/// then on no callback fires any more, so a concurrent ClearChangeCallbacks
+/// has taken the list.
+/// @return false when the probe still counted after kWaitBound
+///
+bool PutUntilNoCallbackFires(RocksDBEngine& engine, const char* key, const std::atomic<int>& probe)
+{
+    const auto deadline = std::chrono::steady_clock::now() + kWaitBound;
+    int reached = probe;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (!engine.Put(key, R"({"name":"Probe"})"))
+        {
+            return false;
+        }
+        if (probe == reached)
+        {
+            return true;
+        }
+        reached = probe;
+    }
+    return false;
+}
+
+} // namespace
+
+///
+/// Verify that after ClearChangeCallbacks no callback fires any more and
+/// what the callbacks captured is released.
+///
+TEST_F(ChangeCallbackTest, ClearChangeCallbacks_DropsCallbacksAndTheirCaptures)
+{
+    auto capture = std::make_shared<int>(1);
+    std::weak_ptr<int> watcher = capture;
+    int fired = 0;
+
+    m_engine->RegisterChangeCallback(
+        [&fired, capture](const std::string& /*key*/,
+                          const std::string& /*value*/,
+                          bool /*isDelete*/)
+        {
+            ++fired;
+        });
+    capture.reset();
+    ASSERT_FALSE(watcher.expired());
+
+    m_engine->ClearChangeCallbacks();
+
+    EXPECT_TRUE(watcher.expired());
+    EXPECT_TRUE(m_engine->Put("hrm/employees/cccc0000000000000000000000000001", R"({"name":"Ivan"})"));
+    EXPECT_EQ(fired, 0);
+}
+
+///
+/// Verify that ClearChangeCallbacks returns only once a callback running on
+/// another thread has ended and its capture was released, so the caller may
+/// unload the code behind the callbacks.
+///
+TEST_F(ChangeCallbackTest, ClearChangeCallbacks_WaitsForARunningCallback)
+{
+    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000002";
+    constexpr auto* kProbeKey = "hrm/employees/cccc0000000000000000000000000006";
+
+    auto capture = std::make_shared<int>(1);
+    std::weak_ptr<int> watcher = capture;
+    std::promise<void> entered;
+    std::promise<void> release;
+    const auto go = release.get_future().share();
+    std::atomic<bool> ended{false};
+    std::atomic<int> probeCount{0};
+
+    m_engine->RegisterChangeCallback(
+        [capture, &entered, go, &ended](const std::string& key,
+                                        const std::string& /*value*/,
+                                        bool /*isDelete*/)
+        {
+            if (key != kTestKey)
+            {
+                return;
+            }
+            entered.set_value();
+            go.wait();
+            ended = true;
+        });
+    m_engine->RegisterChangeCallback(
+        [&probeCount](const std::string& /*key*/, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            ++probeCount;
+        });
+    capture.reset();
+
+    bool endedBeforeClearReturned   = false;
+    bool expiredBeforeClearReturned = false;
+    // Destroyed last, after the releaser below has set the parked callback free
+    std::future<void> clear;
+    auto put = std::async(std::launch::async,
+                          [&]
+                          {
+                              return m_engine->Put(kTestKey, R"({"name":"Judith"})");
+                          });
+    // Declared after the futures: on a failed assertion it releases the parked
+    // callback first, so the futures' destructors do not wait for ever
+    ParkReleaser releaser(release);
+
+    // The callback is running and parked until released
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(kWaitBound));
+
+    clear = std::async(std::launch::async,
+                       [&]
+                       {
+                           m_engine->ClearChangeCallbacks();
+                           endedBeforeClearReturned   = ended;
+                           expiredBeforeClearReturned = watcher.expired();
+                       });
+
+    // Clear has taken the list, so it must be waiting for the parked callback
+    ASSERT_TRUE(PutUntilNoCallbackFires(*m_engine, kProbeKey, probeCount));
+    EXPECT_EQ(std::future_status::timeout, clear.wait_for(std::chrono::milliseconds(200)));
+
+    releaser.Release();
+
+    ASSERT_EQ(std::future_status::ready, clear.wait_for(kWaitBound));
+    // Order of events: the callback ended and its capture was released before Clear returned
+    EXPECT_TRUE(endedBeforeClearReturned);
+    EXPECT_TRUE(expiredBeforeClearReturned);
+
+    ASSERT_EQ(std::future_status::ready, put.wait_for(kWaitBound));
+    EXPECT_TRUE(put.get());
+}
+
+///
+/// Verify that a callback a running callback registers while the clear waits
+/// for it is dropped as well: nothing of it survives the clear, and it never
+/// fires, not even while the clear still waits.
+///
+TEST_F(ChangeCallbackTest, ClearChangeCallbacks_DropsCallbackRegisteredWhileItWaits)
+{
+    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000007";
+    constexpr auto* kProbeKey = "hrm/employees/cccc0000000000000000000000000008";
+
+    auto capture = std::make_shared<int>(1);
+    std::weak_ptr<int> watcher = capture;
+    std::promise<void> entered;
+    std::promise<void> release;
+    const auto go = release.get_future().share();
+    std::promise<void> registered;
+    std::promise<void> releaseAgain;
+    const auto goAgain = releaseAgain.get_future().share();
+    std::atomic<bool> ended{false};
+    std::atomic<int> probeCount{0};
+
+    // What the parked callback registers; only this function holds its capture
+    auto lateCapture = std::make_shared<int>(1);
+    std::weak_ptr<int> lateWatcher = lateCapture;
+    int lateFired = 0;
+    IStorageEngine::ChangeCallback late = [lateCapture, &lateFired](const std::string& /*key*/,
+                                                                    const std::string& /*value*/,
+                                                                    bool /*isDelete*/)
+    {
+        ++lateFired;
+    };
+    lateCapture.reset();
+
+    m_engine->RegisterChangeCallback(
+        [capture, &entered, go, &ended, &late, &registered, goAgain, this](const std::string& key,
+                                                                           const std::string& /*value*/,
+                                                                           bool /*isDelete*/)
+        {
+            if (key != kTestKey)
+            {
+                return;
+            }
+            entered.set_value();
+            go.wait();
+            m_engine->RegisterChangeCallback(std::move(late));
+            registered.set_value();
+            goAgain.wait();
+            ended = true;
+        });
+    m_engine->RegisterChangeCallback(
+        [&probeCount](const std::string& /*key*/, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            ++probeCount;
+        });
+    capture.reset();
+
+    // Destroyed last, after the releasers below have set the parked callback free
+    std::future<void> clear;
+    auto put = std::async(std::launch::async,
+                          [&]
+                          {
+                              return m_engine->Put(kTestKey, R"({"name":"Abel"})");
+                          });
+    // Declared after the futures: on a failed assertion they release the parked
+    // callback first, so the futures' destructors do not wait for ever
+    ParkReleaser releaser(release);
+    ParkReleaser releaserAgain(releaseAgain);
+
+    // The callback is running and parked until released
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(kWaitBound));
+
+    clear = std::async(std::launch::async, [&] { m_engine->ClearChangeCallbacks(); });
+
+    // Only now the parked callback registers, with the clear waiting
+    ASSERT_TRUE(PutUntilNoCallbackFires(*m_engine, kProbeKey, probeCount));
+    EXPECT_EQ(std::future_status::timeout, clear.wait_for(std::chrono::milliseconds(200)));
+    releaser.Release();
+    ASSERT_EQ(std::future_status::ready, registered.get_future().wait_for(kWaitBound));
+
+    // Registered while the clear waits: dropped, so nothing fires for it
+    ASSERT_TRUE(m_engine->Put(kProbeKey, R"({"name":"Probe"})"));
+    EXPECT_EQ(lateFired, 0) << "while the clear waits";
+    releaserAgain.Release();
+
+    ASSERT_EQ(std::future_status::ready, clear.wait_for(kWaitBound));
+    EXPECT_TRUE(ended);
+    EXPECT_TRUE(watcher.expired());
+    EXPECT_TRUE(lateWatcher.expired());
+
+    ASSERT_EQ(std::future_status::ready, put.wait_for(kWaitBound));
+    EXPECT_TRUE(put.get());
+    ASSERT_TRUE(m_engine->Put(kProbeKey, R"({"name":"Probe"})"));
+    EXPECT_EQ(lateFired, 0);
+}
+
+///
+/// Verify that a callback may write to the engine, also while another thread
+/// clears the callbacks: nothing deadlocks and nothing fires after the clear.
+///
+TEST_F(ChangeCallbackTest, ClearChangeCallbacks_CallbackWritingToEngineDoesNotDeadlock)
+{
+    constexpr auto* kOuterKey = "hrm/employees/cccc0000000000000000000000000003";
+    constexpr auto* kInnerKey = "hrm/employees/cccc0000000000000000000000000004";
+    constexpr auto* kProbeKey = "hrm/employees/cccc0000000000000000000000000009";
+    constexpr auto* kTestValue = R"({"name":"Karen"})";
+    std::vector<CallbackRecord> records;
+    std::mutex recordsMutex;
+    std::promise<void> entered;
+    std::promise<void> release;
+    const auto go = release.get_future().share();
+    bool parkBeforeInnerWrite = false;
+    bool innerWriteOk = false;
+    std::atomic<int> probeCount{0};
+
+    m_engine->RegisterChangeCallback(
+        [&records, &recordsMutex](const std::string& key,
+                                  const std::string& value,
+                                  bool isDelete)
+        {
+            std::lock_guard<std::mutex> lock(recordsMutex);
+            records.push_back({key, value, isDelete});
+        });
+    m_engine->RegisterChangeCallback(
+        [&](const std::string& key, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            if (key != kOuterKey)
+            {
+                return;
+            }
+            if (parkBeforeInnerWrite)
+            {
+                entered.set_value();
+                go.wait();
+            }
+            innerWriteOk = m_engine->Put(kInnerKey, kTestValue);
+        });
+    m_engine->RegisterChangeCallback(
+        [&probeCount](const std::string& /*key*/, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            ++probeCount;
+        });
+
+    // Alone: the nested write fires the callbacks for the inner key too
+    auto nested = std::async(std::launch::async, [&] { return m_engine->Put(kOuterKey, kTestValue); });
+    ASSERT_EQ(std::future_status::ready, nested.wait_for(kWaitBound));
+    ASSERT_TRUE(nested.get());
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].key, kOuterKey);
+    EXPECT_EQ(records[1].key, kInnerKey);
+
+    // Concurrent: the clear takes the list while the outer callback is parked
+    // before its inner write, which must still go through
+    parkBeforeInnerWrite = true;
+    // Destroyed last, after the releaser below has set the parked callback free
+    std::future<void> clear;
+    auto write = std::async(std::launch::async, [&] { return m_engine->Put(kOuterKey, kTestValue); });
+    // Declared after the futures: on a failed assertion it releases the parked
+    // callback first, so the futures' destructors do not wait for ever
+    ParkReleaser releaser(release);
+
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(kWaitBound));
+    clear = std::async(std::launch::async, [&] { m_engine->ClearChangeCallbacks(); });
+    ASSERT_TRUE(PutUntilNoCallbackFires(*m_engine, kProbeKey, probeCount));
+    releaser.Release();
+
+    ASSERT_EQ(std::future_status::ready, write.wait_for(kWaitBound));
+    ASSERT_EQ(std::future_status::ready, clear.wait_for(kWaitBound));
+    EXPECT_TRUE(write.get());
+    EXPECT_TRUE(innerWriteOk);
+
+    {
+        std::lock_guard<std::mutex> lock(recordsMutex);
+        records.clear();
+    }
+    ASSERT_TRUE(m_engine->Put(kOuterKey, kTestValue));
+    std::lock_guard<std::mutex> lock(recordsMutex);
+    EXPECT_TRUE(records.empty());
+}
+
+///
+/// Verify that a callback registered after a clear fires again.
+///
+TEST_F(ChangeCallbackTest, ClearChangeCallbacks_CallbackRegisteredAfterClearFires)
+{
+    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000005";
+    int oldFired = 0;
+    int newFired = 0;
+
+    m_engine->RegisterChangeCallback(
+        [&oldFired](const std::string& /*key*/, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            ++oldFired;
+        });
+    m_engine->ClearChangeCallbacks();
+    m_engine->RegisterChangeCallback(
+        [&newFired](const std::string& /*key*/, const std::string& /*value*/, bool /*isDelete*/)
+        {
+            ++newFired;
+        });
+
+    ASSERT_TRUE(m_engine->Put(kTestKey, R"({"name":"Liam"})"));
+    EXPECT_EQ(oldFired, 0);
+    EXPECT_EQ(newFired, 1);
 }
 
 // ============================================================================

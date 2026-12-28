@@ -7,8 +7,11 @@
 #ifndef ROCKSDBENGINE_HPP
 #define ROCKSDBENGINE_HPP
 
+#include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -108,10 +111,22 @@ public:
 
     ///
     /// Register a callback to be invoked after every successful Put, Delete,
-    /// or WriteBatch operation. Multiple callbacks can be registered.
+    /// or WriteBatch operation. Multiple callbacks can be registered. What is
+    /// registered while ClearChangeCallbacks runs is dropped and never fires.
     /// @param  callback  The callback function to register
     ///
     void RegisterChangeCallback(ChangeCallback callback) noexcept override;
+
+    ///
+    /// Remove every registered change callback and return only when no
+    /// callback is running any more, so the caller may then unload the code
+    /// behind them. What is registered while it runs is dropped and never
+    /// fires. Never call it from inside a change callback: it would wait for
+    /// its own end. Only one thread may clear at a time, and code that is
+    /// about to be unloaded must not register any more once the clear has
+    /// returned.
+    ///
+    void ClearChangeCallbacks() noexcept;
 
 private:
     ///
@@ -149,7 +164,20 @@ private:
     std::unique_ptr<rocksdb::DB> m_db;          ///< Owned RocksDB instance
     rocksdb::ReadOptions m_readOptions;          ///< Default read options
     rocksdb::WriteOptions m_writeOptions;        ///< Default write options (sync=true)
-    std::vector<ChangeCallback> m_changeCallbacks; ///< Registered change callbacks
+    /// Registered change callbacks; one shared object per callback, so a run
+    /// that changes its own state is seen by every later list.
+    using ChangeCallbackList = std::vector<std::shared_ptr<ChangeCallback>>;
+
+    std::mutex m_changeCallbackMutex;            ///< Guards the four members below
+    /// The list of registered change callbacks, null when there are none.
+    /// Replaced whole under the lock, never mutated, so a snapshot stays
+    /// valid while its callbacks run unlocked.
+    std::shared_ptr<const ChangeCallbackList> m_changeCallbacks;
+    /// Set while ClearChangeCallbacks runs: what is registered then is dropped,
+    /// so a run that registers cannot keep the clear waiting.
+    bool m_clearingChangeCallbacks = false;
+    std::size_t m_runningChangeCallbacks = 0;    ///< Callback runs in progress on all threads
+    std::condition_variable m_changeCallbacksCv; ///< Notified when a callback run ends
 };
 
 #endif // ROCKSDBENGINE_HPP
