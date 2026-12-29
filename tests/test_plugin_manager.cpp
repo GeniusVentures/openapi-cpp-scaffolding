@@ -478,11 +478,9 @@ private:
 
 TEST_F(PluginManagerTest, ShutdownAll_DropsTheHookBeforePluginsAreDestroyed)
 {
-    // Once moved into ShutdownAll, only the hook holds the capture
+    // No std::function variable: a moved-from one may still hold the capture (libc++)
     auto hookCapture = std::make_shared<int>(1);
     std::weak_ptr<int> watcher = hookCapture;
-    std::function<void()> hook = [hookCapture] {};
-    hookCapture.reset();
 
     std::shared_ptr<MockPlugin> temp = std::make_shared<HookWatcherPlugin>("HookWatcher", watcher);
     std::weak_ptr<MockPlugin> ownedByManagerOnly = temp;
@@ -490,7 +488,7 @@ TEST_F(PluginManagerTest, ShutdownAll_DropsTheHookBeforePluginsAreDestroyed)
     temp.reset();
     ASSERT_FALSE(ownedByManagerOnly.expired());
 
-    pm.ShutdownAll(std::move(hook));
+    pm.ShutdownAll([capture = std::move(hookCapture)] {});
 
     EXPECT_TRUE(ownedByManagerOnly.expired());
     EXPECT_TRUE(watcher.expired());

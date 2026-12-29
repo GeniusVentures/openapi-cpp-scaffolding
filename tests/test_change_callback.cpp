@@ -457,7 +457,7 @@ TEST_F(ChangeCallbackTest, ClearChangeCallbacks_DropsCallbacksAndTheirCaptures)
 ///
 TEST_F(ChangeCallbackTest, ClearChangeCallbacks_WaitsForARunningCallback)
 {
-    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000002";
+    static constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000002";
     constexpr auto* kProbeKey = "hrm/employees/cccc0000000000000000000000000006";
 
     auto capture = std::make_shared<int>(1);
@@ -534,7 +534,7 @@ TEST_F(ChangeCallbackTest, ClearChangeCallbacks_WaitsForARunningCallback)
 ///
 TEST_F(ChangeCallbackTest, ClearChangeCallbacks_DropsCallbackRegisteredWhileItWaits)
 {
-    constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000007";
+    static constexpr auto* kTestKey = "hrm/employees/cccc0000000000000000000000000007";
     constexpr auto* kProbeKey = "hrm/employees/cccc0000000000000000000000000008";
 
     auto capture = std::make_shared<int>(1);
